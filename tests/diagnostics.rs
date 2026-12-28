@@ -885,3 +885,193 @@ fn stale_cleanup_from_stopping_run_cannot_drop_failed_shared_hold() {
     assert_eq!(after.held_inputs[0].input, HeldInput::Key { evdev: 18 });
     assert!(after.held_inputs[0].intentional);
 }
+
+#[test]
+fn external_release_clears_failed_marker_and_keeps_stopping_cleanup_observed() {
+    let monitor = RunMonitor::new();
+    let now = Instant::now();
+    let stopping = monitor.start_run(run_meta("stopping", PlaybackType::PlayOnce, 0));
+    stopping.begin_iteration(1);
+    stopping.record_event(
+        1,
+        0,
+        0,
+        now,
+        InputAction::Key {
+            evdev: 18,
+            pressed: true,
+        },
+    );
+
+    monitor.settle_held(&[HeldInput::Key { evdev: 18 }]);
+    let barrier = monitor.snapshot();
+    assert_eq!(barrier.held_inputs.len(), 1);
+    assert!(barrier.held_inputs[0].intentional);
+
+    monitor.release_inputs(&[HeldInput::Key { evdev: 18 }]);
+    assert!(monitor.snapshot().held_inputs.is_empty());
+
+    stopping.record_cleanup_release(
+        1,
+        now + Duration::from_millis(25),
+        HeldInput::Key { evdev: 18 },
+    );
+    let observation = stopping
+        .finish(
+            RunFinish {
+                iterations: 1,
+                injected: 1,
+                skipped: 0,
+                cancelled: true,
+            },
+            None,
+        )
+        .expect("stopping run publishes its observation");
+    assert_eq!(observation.events_total, 2);
+    assert_eq!(observation.events.len(), 2);
+    assert_eq!(
+        observation.events[1].action,
+        InputAction::Key {
+            evdev: 18,
+            pressed: false
+        }
+    );
+    assert_eq!(observation.events[1].plan_index, None);
+    assert_eq!(observation.holds_total, 1);
+    assert_eq!(observation.holds.len(), 1);
+    assert_eq!(observation.holds[0].input, HeldInput::Key { evdev: 18 });
+    assert_eq!(observation.holds[0].duration_ms, 25.0);
+    assert!(observation.held_at_end.is_empty());
+}
+
+struct FailOnceDeviceState {
+    fail_next_release: bool,
+    events: Vec<MockEvent>,
+}
+
+struct FailOnceDevice {
+    state: std::sync::Arc<std::sync::Mutex<FailOnceDeviceState>>,
+}
+
+impl Injector for FailOnceDevice {
+    fn key(&mut self, evdev_code: i32, pressed: bool) -> anyhow::Result<()> {
+        let mut state = self.state.lock().unwrap();
+        if !pressed && evdev_code == 18 && state.fail_next_release {
+            state.fail_next_release = false;
+            anyhow::bail!("simulated release failure");
+        }
+        state.events.push(MockEvent::Key {
+            code: evdev_code,
+            pressed,
+        });
+        Ok(())
+    }
+
+    fn button(&mut self, _evdev_code: i32, _pressed: bool) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn wheel(&mut self, _axis: WheelAxis, _delta: i32) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn sync(&mut self) -> anyhow::Result<()> {
+        self.state.lock().unwrap().events.push(MockEvent::Sync);
+        Ok(())
+    }
+
+    fn describe(&self) -> &str {
+        "fail-once"
+    }
+}
+
+#[test]
+fn stopping_run_cleanup_is_observed_after_shared_release_clears_failed_hold() {
+    let monitor = RunMonitor::new();
+    let keymap = Keymap::load_embedded().unwrap();
+    let device_state = std::sync::Arc::new(std::sync::Mutex::new(FailOnceDeviceState {
+        fail_next_release: true,
+        events: Vec::new(),
+    }));
+    let shared = std::sync::Arc::new(SharedInjector::new(Box::new(FailOnceDevice {
+        state: device_state.clone(),
+    })));
+    let cancel = CancelToken::new();
+    let tracker = monitor.start_run(run_meta("stopping", PlaybackType::PlayOnce, 60_000));
+    let worker_cancel = cancel.clone();
+    let worker_shared = std::sync::Arc::clone(&shared);
+    let worker_tracker = tracker.clone();
+    let handle = thread::spawn(move || {
+        let mut injection = worker_shared.run();
+        let mut wait = RealWait;
+        let mut runner = Runner::new(&mut injection, &keymap, &mut wait)
+            .with_cancel(worker_cancel)
+            .with_monitor(worker_tracker);
+        let events = hold_events(8, 60_000);
+        let stats = runner
+            .execute(&events, &play_once(), &mut |_| false)
+            .unwrap();
+        let observation = runner.last_observation().cloned();
+        (stats, observation)
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if !monitor.snapshot().held_inputs.is_empty() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "press never appeared");
+        thread::sleep(Duration::from_millis(2));
+    }
+
+    shared.release_all();
+    let remaining: Vec<HeldInput> = shared
+        .remaining_held()
+        .into_iter()
+        .map(HeldInput::from)
+        .collect();
+    assert_eq!(remaining, vec![HeldInput::Key { evdev: 18 }]);
+    monitor.settle_held(&remaining);
+    assert!(monitor.snapshot().held_inputs[0].intentional);
+
+    let mut later = shared.run();
+    later.key(18, true).unwrap();
+    later.sync().unwrap();
+    later.key(18, false).unwrap();
+    later.sync().unwrap();
+    monitor.release_inputs(&[HeldInput::Key { evdev: 18 }]);
+    assert!(monitor.snapshot().held_inputs.is_empty());
+    cancel.cancel();
+
+    let (stats, observation) = handle.join().unwrap();
+    assert!(stats.cancelled);
+    let observation = observation.expect("cancelled observation");
+    let key_events = |events: &[MockEvent]| {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                MockEvent::Key { code, pressed } => Some((*code, *pressed)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        key_events(&device_state.lock().unwrap().events),
+        vec![(18, true), (18, true), (18, false)],
+        "the later run emitted the only physical key-up"
+    );
+    assert_eq!(observation.events_total, 2);
+    assert_eq!(observation.events.len(), 2);
+    assert_eq!(
+        observation.events[1].action,
+        InputAction::Key {
+            evdev: 18,
+            pressed: false
+        }
+    );
+    assert_eq!(observation.events[1].plan_index, None);
+    assert_eq!(observation.holds_total, 1);
+    assert_eq!(observation.holds.len(), 1);
+    assert_eq!(observation.holds[0].input, HeldInput::Key { evdev: 18 });
+    assert!(observation.held_at_end.is_empty());
+}
