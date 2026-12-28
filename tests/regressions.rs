@@ -56,6 +56,65 @@ fn macro_row(id: &str, is_deleted: i64) -> Macro {
     }
 }
 
+fn readme_worked_example() -> (&'static str, ProfileFile) {
+    let readme: &'static str = include_str!("../README.md");
+    let example = readme
+        .split_once("Worked example.")
+        .expect("README has a worked example")
+        .1;
+    let (_, block) = example
+        .split_once("```json\n")
+        .expect("worked example has a json block");
+    let (json, _) = block
+        .split_once("\n```")
+        .expect("worked example json block ends");
+    let profile = serde_json::from_str(json).expect("worked example parses as a profile");
+    (example, profile)
+}
+
+#[test]
+fn readme_worked_example_binds_real_keys() {
+    let (prose, profile) = readme_worked_example();
+    profile.validate().expect("worked example validates");
+
+    let km = keymap();
+    let trigger = &profile.bindings[0].trigger_data;
+    let f9 = km
+        .lookup(trigger.page, trigger.hid_code)
+        .expect("worked example trigger resolves in the keymap");
+    assert_eq!(f9.name, "KEY_F9");
+    assert_eq!(f9.code, 66, "F9 is HID usage 66");
+    assert!(
+        prose.contains(&format!(
+            "`hidCode` {} is F9, HID usage `0x{:02X}`",
+            f9.code, f9.code
+        )),
+        "worked example prose disagrees with the keymap"
+    );
+
+    let events: Vec<(&str, u32)> = profile.macros[0]
+        .events
+        .iter()
+        .map(|event| {
+            let key = km
+                .lookup(event.page, event.code)
+                .unwrap_or_else(|| panic!("event code {} is not in the keymap", event.code));
+            (key.name.as_str(), event.extra_data)
+        })
+        .collect();
+    assert_eq!(
+        events,
+        [
+            ("KEY_LEFTCTRL", 1),
+            ("KEY_LEFTSHIFT", 1),
+            ("KEY_V", 1),
+            ("KEY_V", 0),
+            ("KEY_LEFTSHIFT", 0),
+            ("KEY_LEFTCTRL", 0),
+        ]
+    );
+}
+
 #[test]
 fn hotkey_is_matched_in_hid_space_not_evdev_space() {
     // The bug: the loop compared an HID usage (0x44 for F11) against an evdev code (87).

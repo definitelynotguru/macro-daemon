@@ -183,7 +183,7 @@ Field names are the recovered ones, so a config can be diffed against real engin
 
 Worked example. `ctrl+shift+v`, once, bound to F9.
 
-`hidCode` 56 is F9, HID usage `0x38`. Modifiers are `0xE0` and `0xE1`. `V` is `0x19`.
+`hidCode` 66 is F9, HID usage `0x42`. Modifiers are `0xE0` and `0xE1`. `V` is `0x19`.
 
 ```json
 {
@@ -204,7 +204,7 @@ Worked example. `ctrl+shift+v`, once, bound to F9.
   "bindings": [{
     "type": "customAction",
     "macro_id": "m-paste-plain",
-    "trigger_data": { "hidCode": 56, "page": 1, "type": 2, "direction": 1 },
+    "trigger_data": { "hidCode": 66, "page": 1, "type": 2, "direction": 1 },
     "playback_options_data": { "type": 0, "num_repeat": 1, "repeat_delay": 15 }
   }]
 }
@@ -231,6 +231,7 @@ Both are modelled by one `#[repr(u8)]` enum whose discriminants are the wire val
 
 `cargo test` runs 63 tests in the daemon package, including `macro-mcp`, with no root and no devices. The regression suite pins bugs found by running the daemon, not by reading the spec.
 
+- `readme_worked_example_binds_real_keys`. The README worked example parses and resolves through the keymap, so the F9 trigger is `KEY_F9` and not `KEY_SLASH`.
 - `hotkey_is_matched_in_hid_space_not_evdev_space`. The toggle hotkey resolves in HID usage space, like every other key reference.
 - `synthetic_devices_are_recognised_by_name`. `ydotoold`, `wtype`, and the daemon's own virtual device are excluded from autodiscovery, so injected output cannot feed back in as input.
 - `locked_injector_does_not_hold_the_device_across_a_macro`. The device lock releases between macros, so a long macro cannot block the next one.
