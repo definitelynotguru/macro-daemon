@@ -2,12 +2,16 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use macro_daemon::config::{EventType, Macro, MacroEvent, ProfileFile, TriggerData};
-use rune::TextEdit;
+use rune::{PhysicalInput, TextEdit, Tx};
 
 use crate::persist::{disk_state, resolve_write_path, write_atomic, DiskState, ProfileLock};
+use crate::recorder::{
+    hid_usage, Capture, PushOutcome, RecordTarget, RecordedTake, MAX_RECORD_MS,
+};
 use crate::schema::{
-    append_key_event, delete_event, effective_gap_ms, human_trigger, insert_delay_after, key_name,
-    move_event, new_macro_id, parse_interval_ms, set_interval_ms, IntervalError, DEFAULT_DELAY_MS,
+    append_key_event, can_trim_events, delete_event, effective_gap_ms, human_trigger,
+    insert_delay_after, key_name, move_event, new_macro_id, parse_interval_ms, set_interval_ms,
+    trim_events, IntervalError, DEFAULT_DELAY_MS,
 };
 
 pub struct ProfileDoc {
@@ -128,7 +132,26 @@ pub struct Workspace {
     pub draft: Option<MacroDraft>,
     pub picker: Option<PickerKind>,
     pub picker_query: TextEdit,
+    pub recording: Option<ActiveRecording>,
     pub status: Status,
+}
+
+const RECORD_POLL_S: f64 = 0.1;
+
+#[derive(Debug, Clone)]
+pub struct ActiveRecording {
+    pub target: RecordTarget,
+    pub capture: Capture,
+    pub elapsed_ms: u64,
+    pub next_poll_at: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopReason {
+    Stop,
+    FocusLost,
+    Timeout,
+    EventLimit,
 }
 
 impl Workspace {
@@ -145,11 +168,13 @@ impl Workspace {
             draft: None,
             picker: None,
             picker_query: TextEdit::default(),
+            recording: None,
             status: Status::Idle,
         }
     }
 
     pub fn load_dir(&mut self, dir: &Path) {
+        self.recording = None;
         self.dir = dir.to_path_buf();
         self.interval_edit = None;
         self.interval_draft = TextEdit::default();
@@ -322,6 +347,7 @@ impl Workspace {
         if !self.commit_interval_edit() {
             return;
         }
+        self.recording = None;
         self.draft = None;
         self.close_picker();
         self.open_profile = Some(file_name.to_string());
@@ -342,6 +368,7 @@ impl Workspace {
         if !self.commit_interval_edit() {
             return;
         }
+        self.recording = None;
         self.draft = None;
         self.close_picker();
         self.selected_macro = Some(id.to_string());
@@ -391,6 +418,7 @@ impl Workspace {
             id = format!("{base}-{suffix}");
             suffix += 1;
         }
+        self.recording = None;
         self.draft = Some(MacroDraft {
             id: id.clone(),
             name: "new-macro".to_string(),
@@ -780,6 +808,57 @@ impl Workspace {
         }
     }
 
+    pub fn can_trim_selected(&self) -> bool {
+        self.selected_events().is_some_and(can_trim_events)
+    }
+
+    pub fn trim_selected(&mut self) -> bool {
+        if !self.commit_interval_edit() {
+            return false;
+        }
+        if let Some(draft) = self.draft.as_mut() {
+            let changed = trim_events(&mut draft.events);
+            if changed {
+                self.selected_event = None;
+                self.status = Status::Info("trimmed boundary delays".to_string());
+                self.materialize_draft();
+            } else {
+                self.status = Status::Info("nothing to trim".to_string());
+            }
+            return changed;
+        }
+        let Some(id) = self.selected_macro.clone() else {
+            self.status = Status::Error("select a macro first".to_string());
+            return false;
+        };
+        let changed = {
+            let Some(doc) = self.open_mut() else {
+                return false;
+            };
+            let Some(macro_def) = doc
+                .file
+                .macros
+                .iter_mut()
+                .find(|m| m.id == id && m.is_deleted == 0)
+            else {
+                self.status = Status::Error("no macro selected".to_string());
+                return false;
+            };
+            let changed = trim_events(&mut macro_def.events);
+            if changed {
+                doc.dirty = true;
+            }
+            changed
+        };
+        if changed {
+            self.selected_event = None;
+            self.status = Status::Info("trimmed boundary delays".to_string());
+        } else {
+            self.status = Status::Info("nothing to trim".to_string());
+        }
+        changed
+    }
+
     pub fn duplicate_macro(&mut self, id: &str, new_id: String) {
         if !self.commit_interval_edit() {
             return;
@@ -814,6 +893,7 @@ impl Workspace {
             doc.file.bindings.push(binding);
         }
         doc.dirty = true;
+        self.recording = None;
         self.draft = None;
         self.close_picker();
         self.selected_macro = Some(new_id);
@@ -825,6 +905,7 @@ impl Workspace {
         if !self.commit_interval_edit() {
             return;
         }
+        self.recording = None;
         if self.draft.as_ref().is_some_and(|draft| draft.id == id) {
             self.draft = None;
             self.close_picker();
@@ -1082,6 +1163,316 @@ impl Workspace {
         }
     }
 
+    fn recording_target(&self) -> Option<(RecordTarget, String)> {
+        if let Some(draft) = &self.draft {
+            return Some((
+                RecordTarget::Draft {
+                    macro_id: draft.id.clone(),
+                },
+                draft.name.clone(),
+            ));
+        }
+        let doc = self.open()?;
+        let id = self.selected_macro.as_ref()?;
+        let macro_def = doc.file.macro_by_id(id)?;
+        if macro_def.is_deleted != 0 {
+            return None;
+        }
+        Some((
+            RecordTarget::Macro {
+                file_name: doc.file_name.clone(),
+                macro_id: id.clone(),
+            },
+            macro_def.name.clone(),
+        ))
+    }
+
+    pub fn start_recording(&mut self, tx: &mut Tx) -> bool {
+        if !self.commit_interval_edit() {
+            return false;
+        }
+        if self.recording.is_some() {
+            return false;
+        }
+        self.close_picker();
+        let Some((target, _)) = self.recording_target() else {
+            self.status = Status::Error("select a macro before recording".to_string());
+            return false;
+        };
+        let next_poll_at = tx.clock() + RECORD_POLL_S;
+        self.recording = Some(ActiveRecording {
+            target,
+            capture: Capture::new(tx.clock(), tx.input_time()),
+            elapsed_ms: 0,
+            next_poll_at,
+        });
+        self.status = Status::Info(
+            "recording: focused window only; press keys, then STOP or CANCEL".to_string(),
+        );
+        tx.focus("record-panel", false);
+        tx.wake_at(next_poll_at);
+        true
+    }
+
+    pub fn toggle_recording(&mut self, tx: &mut Tx) -> bool {
+        if self.recording.is_some() {
+            self.stop_recording(tx)
+        } else {
+            self.start_recording(tx)
+        }
+    }
+
+    pub fn stop_recording(&mut self, tx: &mut Tx) -> bool {
+        let Some(active) = self.recording.as_ref() else {
+            return false;
+        };
+        let now_ms = active.capture.sample_ms(tx.clock(), tx.input_time());
+        self.finish_recording(tx, StopReason::Stop, now_ms, true)
+    }
+
+    pub fn cancel_recording(&mut self, tx: &mut Tx) -> bool {
+        let Some(active) = self.recording.take() else {
+            return false;
+        };
+        let count = active.capture.key_count();
+        self.status = Status::Info(if count == 0 {
+            "recording cancelled; macro unchanged".to_string()
+        } else {
+            format!(
+                "recording cancelled; {count} captured key event{} discarded",
+                plural(count)
+            )
+        });
+        tx.blur();
+        true
+    }
+
+    fn ignore_recording_key(&mut self, elapsed: u64) {
+        let Some(active) = self.recording.as_mut() else {
+            return;
+        };
+        active.elapsed_ms = elapsed;
+        active.capture.note_ignored();
+        let ignored = active.capture.ignored();
+        self.status = Status::Info(format!(
+            "recording: unsupported key ignored ({ignored} ignored)"
+        ));
+    }
+
+    pub fn record_physical_input(&mut self, event: &PhysicalInput, tx: &mut Tx) -> bool {
+        let Some(active) = self.recording.as_ref() else {
+            return false;
+        };
+        let elapsed = active.capture.sample_ms(tx.clock(), tx.input_time());
+        match event {
+            PhysicalInput::Key {
+                key,
+                pressed,
+                repeat,
+                ..
+            } => {
+                if *repeat {
+                    return true;
+                }
+                let Some(code) = hid_usage(*key) else {
+                    self.ignore_recording_key(elapsed);
+                    return true;
+                };
+                if self
+                    .keymap
+                    .lookup(macro_daemon::keymap::PAGE_KEYBOARD, code)
+                    .is_none()
+                {
+                    self.ignore_recording_key(elapsed);
+                    return true;
+                }
+                let label =
+                    key_name(macro_daemon::keymap::PAGE_KEYBOARD, code, &self.keymap);
+                let outcome = {
+                    let Some(active) = self.recording.as_mut() else {
+                        return true;
+                    };
+                    active.elapsed_ms = elapsed;
+                    active.capture.push_key(code, *pressed, elapsed)
+                };
+                match outcome {
+                    PushOutcome::Added => {
+                        let count = self
+                            .recording
+                            .as_ref()
+                            .map(|active| active.capture.key_count())
+                            .unwrap_or(0);
+                        self.status = Status::Info(format!(
+                            "recording: {label} {} captured ({count} event{})",
+                            if *pressed { "press" } else { "release" },
+                            plural(count)
+                        ));
+                    }
+                    PushOutcome::Ignored => {
+                        self.status = Status::Info(format!(
+                            "recording: {label} release ignored (press was not captured)"
+                        ));
+                    }
+                    PushOutcome::LimitReached => {
+                        self.finish_recording(tx, StopReason::EventLimit, elapsed, true);
+                    }
+                }
+                true
+            }
+            PhysicalInput::FocusLost => {
+                self.finish_recording(tx, StopReason::FocusLost, elapsed, false);
+                true
+            }
+            PhysicalInput::Modifiers(_) => {
+                if let Some(active) = self.recording.as_mut() {
+                    active.elapsed_ms = elapsed;
+                }
+                true
+            }
+        }
+    }
+
+    fn finish_recording(
+        &mut self,
+        tx: &mut Tx,
+        reason: StopReason,
+        now_ms: u64,
+        release_focus: bool,
+    ) -> bool {
+        let Some(active) = self.recording.take() else {
+            return false;
+        };
+        if release_focus {
+            tx.blur();
+        }
+        let RecordedTake {
+            events,
+            key_events,
+            planned_ms,
+            synthesized_releases,
+            ignored,
+        } = active.capture.finalize(now_ms);
+        let prefix = match reason {
+            StopReason::Stop => None,
+            StopReason::FocusLost => Some("recording stopped (focus lost)"),
+            StopReason::Timeout => Some("recording stopped (2 min limit)"),
+            StopReason::EventLimit => Some("recording stopped (event limit)"),
+        };
+        if events.is_empty() {
+            let mut message = String::new();
+            if let Some(prefix) = prefix {
+                message.push_str(prefix);
+                message.push_str(": ");
+            }
+            message.push_str("nothing captured");
+            self.status = Status::Info(message);
+            return true;
+        }
+        let Some(name) = self.apply_recorded(&active.target, events) else {
+            self.status =
+                Status::Error("recording stopped; target macro is no longer open".to_string());
+            return true;
+        };
+        let draft_pending =
+            matches!(active.target, RecordTarget::Draft { .. }) && self.draft.is_some();
+        let mut message = String::new();
+        if let Some(prefix) = prefix {
+            message.push_str(prefix);
+            message.push_str(": ");
+        }
+        message.push_str(&format!(
+            "recorded {key_events} key event{} into {name}, {planned_ms} planned ms",
+            plural(key_events)
+        ));
+        if synthesized_releases > 0 {
+            message.push_str(&format!(
+                "; released {synthesized_releases} held key{}",
+                plural(synthesized_releases)
+            ));
+        }
+        if ignored > 0 {
+            message.push_str(&format!(
+                "; ignored {ignored} unsupported key event{}",
+                plural(ignored)
+            ));
+        }
+        if draft_pending {
+            message.push_str("; choose a trigger for the draft");
+        } else {
+            message.push_str("; edit intervals or TRIM before saving");
+        }
+        self.status = Status::Info(message);
+        true
+    }
+
+    fn apply_recorded(&mut self, target: &RecordTarget, events: Vec<MacroEvent>) -> Option<String> {
+        match target {
+            RecordTarget::Draft { macro_id } => {
+                let draft = self.draft.as_ref()?;
+                if draft.id != *macro_id {
+                    return None;
+                }
+                let (id, name) = (draft.id.clone(), draft.name.clone());
+                self.draft.as_mut()?.events = events;
+                self.selected_event = None;
+                self.selected_macro = Some(id);
+                self.materialize_draft();
+                Some(name)
+            }
+            RecordTarget::Macro {
+                file_name,
+                macro_id,
+            } => {
+                let name = {
+                    let doc = self
+                        .profiles
+                        .iter_mut()
+                        .find(|doc| doc.file_name == *file_name)?;
+                    let macro_def = doc
+                        .file
+                        .macros
+                        .iter_mut()
+                        .find(|m| m.id == *macro_id && m.is_deleted == 0)?;
+                    macro_def.events = events;
+                    doc.dirty = true;
+                    macro_def.name.clone()
+                };
+                if self.open_profile.as_deref() == Some(file_name.as_str())
+                    && self.selected_macro.as_deref() == Some(macro_id.as_str())
+                {
+                    self.selected_event = None;
+                }
+                Some(name)
+            }
+        }
+    }
+
+    pub fn poll_recording(&mut self, tx: &mut Tx) -> bool {
+        let Some(active) = self.recording.as_ref() else {
+            return false;
+        };
+        let elapsed = active.capture.sample_ms(tx.clock(), tx.input_time());
+        if elapsed >= MAX_RECORD_MS {
+            self.finish_recording(tx, StopReason::Timeout, MAX_RECORD_MS, true);
+            return true;
+        }
+        let now = tx.clock();
+        let Some(active) = self.recording.as_mut() else {
+            return false;
+        };
+        if active.next_poll_at <= now {
+            while active.next_poll_at <= now {
+                active.next_poll_at += RECORD_POLL_S;
+            }
+            tx.wake_at(active.next_poll_at);
+        }
+        if active.elapsed_ms == elapsed {
+            return false;
+        }
+        active.elapsed_ms = elapsed;
+        true
+    }
+
     pub fn save_conflict(&self) -> Option<&SaveConflict> {
         self.open().and_then(|doc| doc.conflict.as_ref())
     }
@@ -1153,6 +1544,7 @@ impl Workspace {
     }
 
     pub fn reload_open_profile(&mut self) -> bool {
+        self.recording = None;
         let Some(file_name) = self.open_profile.clone() else {
             self.status = Status::Error("no profile open".to_string());
             return false;
@@ -1333,6 +1725,16 @@ impl Default for Workspace {
     }
 }
 
-pub fn poll_interval_edit(ws: &mut Workspace, _t: f64, _tx: &mut rune::Tx) -> bool {
-    ws.commit_interval_on_blur()
+fn plural(count: usize) -> &'static str {
+    if count == 1 {
+        ""
+    } else {
+        "s"
+    }
+}
+
+pub fn poll_interval_edit(ws: &mut Workspace, _t: f64, tx: &mut rune::Tx) -> bool {
+    let mut changed = ws.commit_interval_on_blur();
+    changed |= ws.poll_recording(tx);
+    changed
 }
