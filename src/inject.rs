@@ -11,7 +11,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{bail, Context, Result};
 use evdev::EventType as EvType;
@@ -269,7 +269,7 @@ impl SharedInjector {
         }
     }
 
-    pub fn run(&self) -> RunInjector<'_> {
+    pub fn run(self: &Arc<Self>) -> RunInjector {
         let run_id = self.next_run.fetch_add(1, Ordering::Relaxed);
         self.lock().runs.insert(
             run_id,
@@ -280,7 +280,7 @@ impl SharedInjector {
             },
         );
         RunInjector {
-            shared: self,
+            shared: Arc::clone(self),
             run_id,
         }
     }
@@ -402,12 +402,12 @@ fn emit_up(state: &mut SharedState, input: HeldInput) -> Result<()> {
 }
 
 /// Device handle for one macro run. See [`SharedInjector`].
-pub struct RunInjector<'a> {
-    shared: &'a SharedInjector,
+pub struct RunInjector {
+    shared: Arc<SharedInjector>,
     run_id: u64,
 }
 
-impl Injector for RunInjector<'_> {
+impl Injector for RunInjector {
     fn key(&mut self, evdev_code: i32, pressed: bool) -> Result<()> {
         let input = HeldInput::Key(evdev_code);
         if pressed {
@@ -457,7 +457,7 @@ impl Injector for RunInjector<'_> {
     }
 }
 
-impl Drop for RunInjector<'_> {
+impl Drop for RunInjector {
     fn drop(&mut self) {
         let mut state = self.shared.lock();
         let remove = match state.runs.get_mut(&self.run_id) {

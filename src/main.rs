@@ -650,7 +650,6 @@ fn fire(
         }
     };
 
-    let injector = injector.clone();
     let keymap = keymap.clone();
     let inflight = inflight.clone();
     let held_worker = held.clone();
@@ -663,13 +662,13 @@ fn fire(
     // spawn-failure path.
     let label_worker = label.clone();
     let inflight_worker = inflight.clone();
+    let mut injection = injector.run();
 
     let spawn = thread::Builder::new()
         .name(format!("macro:{}", label))
         .spawn(move || {
             // Claim ownership per emission, not per run: a looping macro sleeps between
             // events and must not hold the device for its whole lifetime.
-            let mut injection = injector.run();
             let mut wait = macro_daemon::clock::RealWait;
             let mut runner = Runner::new(&mut injection, &keymap, &mut wait).with_jitter(jitter);
 

@@ -442,7 +442,7 @@ fn wait_macro() -> Vec<MacroEvent> {
 fn overlapping_runs_suppress_intermediate_release_until_last_owner() {
     let km = keymap();
     let recorder = SharedRecorder::new();
-    let shared = SharedInjector::new(Box::new(recorder.clone()));
+    let shared = Arc::new(SharedInjector::new(Box::new(recorder.clone())));
     let a_entered = Arc::new(Latch::new());
     let a_release = Arc::new(Latch::new());
     let b_entered = Arc::new(Latch::new());
@@ -510,7 +510,7 @@ fn injector_error_in_one_owner_does_not_release_another_owners_key() {
     let km = keymap();
     let recorder = SharedRecorder::new();
     recorder.fail_on(KEY_B, true);
-    let shared = SharedInjector::new(Box::new(recorder.clone()));
+    let shared = Arc::new(SharedInjector::new(Box::new(recorder.clone())));
     let a_entered = Arc::new(Latch::new());
     let a_release = Arc::new(Latch::new());
     let a_events = vec![
@@ -575,7 +575,7 @@ fn injector_error_in_one_owner_does_not_release_another_owners_key() {
 fn intentional_hold_release_all_and_shutdown_barrier() {
     let km = keymap();
     let recorder = SharedRecorder::new();
-    let shared = SharedInjector::new(Box::new(recorder.clone()));
+    let shared = Arc::new(SharedInjector::new(Box::new(recorder.clone())));
 
     {
         let mut injection = shared.run();
@@ -613,6 +613,13 @@ fn intentional_hold_release_all_and_shutdown_barrier() {
         "release_all releases active presses and blocks later presses"
     );
 
+    let mut pending = shared.run();
+    shared.release_all();
+    assert!(
+        pending.key(KEY_A, true).is_err(),
+        "a run handle created before disable is closed too"
+    );
+
     let mut fresh = shared.run();
     fresh.key(KEY_B, true).unwrap();
     fresh.key(KEY_B, false).unwrap();
@@ -635,7 +642,7 @@ fn intentional_hold_release_all_and_shutdown_barrier() {
 fn release_all_mid_hold_releases_and_prevents_repress() {
     let km = keymap();
     let recorder = SharedRecorder::new();
-    let shared = SharedInjector::new(Box::new(recorder.clone()));
+    let shared = Arc::new(SharedInjector::new(Box::new(recorder.clone())));
     let entered = Arc::new(Latch::new());
     let release = Arc::new(Latch::new());
     let events = vec![
@@ -685,7 +692,7 @@ fn release_all_mid_hold_releases_and_prevents_repress() {
 fn release_only_macro_clears_an_intentional_hold() {
     let km = keymap();
     let recorder = SharedRecorder::new();
-    let shared = SharedInjector::new(Box::new(recorder.clone()));
+    let shared = Arc::new(SharedInjector::new(Box::new(recorder.clone())));
 
     {
         let mut injection = shared.run();
