@@ -369,6 +369,11 @@ fn device_qualifier_validation_rejects_malformed_and_event_paths() {
         (json!(""), "must not be empty"),
         (json!("   "), "must not be empty"),
         (json!("/dev/input/event10"), "must not be a /dev/input path"),
+        (json!("/dev/input"), "must not be a /dev/input path"),
+        (
+            json!({"name": "Keyboard\tA"}),
+            "must not contain control characters",
+        ),
         (json!({"name": ""}), "must not be empty"),
         (json!({"name": 7}), "must be a non-empty string"),
         (
@@ -568,6 +573,71 @@ fn device_scoped_tap_hold_and_disjoint_conflict_checks() {
 }
 
 #[test]
+fn overlapping_partial_selectors_conflict_while_disjoint_vendor_scopes_do_not() {
+    let tap = |device: Value| {
+        with_device(
+            json!({
+                "type": "customAction",
+                "id": "b-caps",
+                "trigger_data": {
+                    "kind": "tap_hold",
+                    "hidCode": HID_CAPSLOCK,
+                    "page": 1,
+                    "type": 2,
+                    "tapping_term_ms": 400,
+                    "tap": {"macro_id": "m-tap"},
+                    "hold": {"hidCode": HID_LEFTCTRL, "page": 1, "type": 2}
+                },
+                "playback_options_data": {"type": 0, "num_repeat": 1, "repeat_delay": 15}
+            }),
+            device,
+        )
+    };
+    let plain = |device: Value| {
+        with_device(
+            binding_json("b-plain", "m-plain", key_obj(HID_CAPSLOCK)),
+            device,
+        )
+    };
+    let profile = |tap_device: Value, plain_device: Value| {
+        profile_json(
+            json!([
+                macro_json("m-tap", key_events(8)),
+                macro_json("m-plain", key_events(9))
+            ]),
+            json!([tap(tap_device), plain(plain_device)]),
+        )
+    };
+
+    for (tap_device, plain_device) in [
+        (json!({"vendor": 0x046d}), json!({"name": "Keyboard A"})),
+        (
+            json!({"name": "Keyboard A"}),
+            json!({"name": "Keyboard A", "phys": "usb-0000:00:14.0-1/input0"}),
+        ),
+    ] {
+        let err = preflight::parse_profile(&profile(tap_device, plain_device).to_string())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("single-key trigger conflicts with tap_hold"),
+            "{err}"
+        );
+    }
+
+    for (tap_device, plain_device) in [
+        (json!({"vendor": 0x046d}), json!({"vendor": 0x1234})),
+        (
+            json!({"name": "Keyboard A"}),
+            json!({"name": "Keyboard B", "phys": "usb-0000:00:14.0-2/input0"}),
+        ),
+    ] {
+        preflight::parse_profile(&profile(tap_device, plain_device).to_string())
+            .expect("disjoint selectors do not conflict");
+    }
+}
+
+#[test]
 fn device_scoped_chord_routes_and_defers_only_on_its_device() {
     let chord = json!({
         "kind": "chord",
@@ -744,6 +814,40 @@ fn list_devices_selector_is_valid_config_text_and_matches_the_device() {
     assert!(file.bindings[0].matches_device(Some(&identity)));
     let other_name = keyboard_identity("Keyboard D", "usb-0000:00:14.0-8/input0");
     assert!(!file.bindings[0].matches_device(Some(&other_name)));
+}
+
+#[test]
+fn list_devices_escapes_controls_and_omits_invalid_selector_fields() {
+    let identity = DeviceIdentity {
+        name: "Keyboard\tA\nB".into(),
+        uniq: Some("serial\u{7}1".into()),
+        phys: Some("/dev/input/event10".into()),
+        vendor: 0x046d,
+        product: 0xc31c,
+    };
+    let line = trigger::format_device_entry(Path::new("/dev/input/event11"), &identity);
+    assert!(!line.contains('\n') && !line.contains('\r'), "{line:?}");
+    let columns: Vec<&str> = line.split('\t').collect();
+    assert_eq!(columns.len(), 3, "{line:?}");
+    assert!(
+        columns
+            .iter()
+            .all(|column| !column.chars().any(char::is_control)),
+        "{line:?}"
+    );
+    assert_eq!(columns[0], "/dev/input/event11");
+    assert_eq!(columns[1], r"Keyboard\tA\nB");
+
+    let selector_value: Value = serde_json::from_str(columns[2]).expect("selector column is JSON");
+    let selector: DeviceSelector =
+        serde_json::from_value(selector_value).expect("selector column parses");
+    selector.validate().expect("listed selector validates");
+    assert!(selector.matches(&identity));
+    assert_eq!(selector.name, None);
+    assert_eq!(selector.uniq, None);
+    assert_eq!(selector.phys, None);
+    assert_eq!(selector.vendor, Some(identity.vendor));
+    assert_eq!(selector.product, Some(identity.product));
 }
 
 #[test]
@@ -924,6 +1028,61 @@ fn mcp_bind_does_not_displace_device_scoped_binding_on_same_key() {
     let repeat_updated = mcp_tool("bind_hold", args("R", 75));
     assert_eq!(repeat_updated["isError"], false, "{repeat_updated}");
     assert_eq!(std::fs::read(&path).unwrap(), updated_bytes);
+}
+
+#[test]
+fn mcp_bind_hold_rejects_global_plain_conflict_with_scoped_tap_hold() {
+    let tmp = tempfile::tempdir().unwrap();
+    let profiles = tmp.path().join("profiles");
+    std::fs::create_dir_all(&profiles).unwrap();
+    let tap_macro = macro_json("m-tap", key_events(HID_A));
+    let initial = profile_json(
+        json!([tap_macro.clone()]),
+        json!([with_device(
+            json!({
+                "type": "customAction",
+                "id": "b-v-tap",
+                "trigger_data": {
+                    "kind": "tap_hold",
+                    "hidCode": HID_V,
+                    "page": 1,
+                    "type": 2,
+                    "tapping_term_ms": 400,
+                    "tap": {"macro_id": "m-tap"},
+                    "hold": {"hidCode": HID_LEFTCTRL, "page": 1, "type": 2}
+                },
+                "playback_options_data": {"type": 0, "num_repeat": 1, "repeat_delay": 15}
+            }),
+            json!("Keyboard A"),
+        )]),
+    );
+    let path = profiles.join("default.json");
+    std::fs::write(&path, serde_json::to_string_pretty(&initial).unwrap()).unwrap();
+    let before = std::fs::read(&path).unwrap();
+
+    let result = mcp_tool(
+        "bind_hold",
+        json!({
+            "profile": "default",
+            "profiles_dir": profiles.display().to_string(),
+            "trigger": "V",
+            "hold_key": "E",
+            "hold_ms": 100
+        }),
+    );
+    assert_eq!(result["isError"], true, "{result}");
+    assert!(
+        result["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("single-key trigger conflicts with tap_hold"),
+        "{result}"
+    );
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        before,
+        "rejected bind must leave the scoped tap-hold untouched"
+    );
 }
 
 #[test]
@@ -1140,6 +1299,78 @@ fn overlap_warnings_are_device_scope_aware() {
     let warnings = validation_warnings(&nested);
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert!(warnings[0].contains("overlaps"), "{}", warnings[0]);
+}
+
+#[test]
+fn scoped_tap_hold_holds_release_and_reset_only_on_matching_device() {
+    let tap_hold = with_device(
+        json!({
+            "type": "customAction",
+            "id": "b-caps",
+            "trigger_data": {
+                "kind": "tap_hold",
+                "hidCode": HID_CAPSLOCK,
+                "page": 1,
+                "type": 2,
+                "tapping_term_ms": 400,
+                "tap": {"hidCode": 41, "page": 1, "type": 2},
+                "hold": {"hidCode": HID_LEFTCTRL, "page": 1, "type": 2}
+            },
+            "playback_options_data": {"type": 0, "num_repeat": 1, "repeat_delay": 15}
+        }),
+        json!("Keyboard A"),
+    );
+    let profile = profile_json(json!([]), json!([tap_hold]));
+    let mut resolver = resolver_for(&profile);
+    assert!(resolver
+        .handle(&sample_on(Some(&device_a()), HID_CAPSLOCK, true), 0)
+        .is_empty());
+    assert!(resolver.advance(399).is_empty());
+    assert_eq!(
+        resolver.advance(400),
+        vec![TriggerAction::HoldKeyDown {
+            binding_index: 0,
+            key: TriggerKey::key(HID_LEFTCTRL),
+            device: Some(device_a()),
+        }]
+    );
+    assert_eq!(
+        resolver.handle(&sample_on(Some(&device_a()), HID_CAPSLOCK, false), 500),
+        vec![TriggerAction::HoldKeyUp {
+            binding_index: 0,
+            key: TriggerKey::key(HID_LEFTCTRL),
+            device: Some(device_a()),
+        }]
+    );
+
+    assert!(resolver
+        .handle(&sample_on(Some(&device_a()), HID_CAPSLOCK, true), 600)
+        .is_empty());
+    assert_eq!(
+        resolver.advance(1000),
+        vec![TriggerAction::HoldKeyDown {
+            binding_index: 0,
+            key: TriggerKey::key(HID_LEFTCTRL),
+            device: Some(device_a()),
+        }]
+    );
+    assert_eq!(
+        resolver.reset(),
+        vec![TriggerAction::HoldKeyUp {
+            binding_index: 0,
+            key: TriggerKey::key(HID_LEFTCTRL),
+            device: Some(device_a()),
+        }]
+    );
+    assert!(resolver.advance(1500).is_empty());
+
+    assert!(resolver
+        .handle(&sample_on(Some(&device_b()), HID_CAPSLOCK, true), 1600)
+        .is_empty());
+    assert!(resolver.advance(2000).is_empty());
+    assert!(resolver
+        .handle(&sample_on(Some(&device_b()), HID_CAPSLOCK, false), 2010)
+        .is_empty());
 }
 
 #[test]

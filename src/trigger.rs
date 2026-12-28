@@ -271,16 +271,29 @@ pub fn open_device_identities(paths: &[PathBuf]) -> Vec<(PathBuf, DeviceIdentity
         .collect()
 }
 
-/// One `--list-devices` line: node path for `devices`, device name, and a complete binding
+/// One `--list-devices` line: node path for `devices`, device name, and a valid binding
 /// `device` selector. The name is usable verbatim for unique names; the selector object
-/// distinguishes identical models and never depends on the eventN suffix.
+/// distinguishes identical models and never depends on the eventN suffix. Control characters
+/// in metadata are escaped or omitted so the row and selector stay copyable.
 pub fn format_device_entry(path: &std::path::Path, identity: &DeviceIdentity) -> String {
     format!(
         "{}\t{}\t{}",
         path.display(),
-        identity.name,
+        printable_device_name(&identity.name),
         DeviceSelector::for_identity(identity)
     )
+}
+
+fn printable_device_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for ch in name.chars() {
+        if ch.is_control() {
+            out.extend(ch.escape_default());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 /// Resolved evdev target for a single key inside a tap-hold trigger.

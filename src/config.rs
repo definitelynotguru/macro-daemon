@@ -470,7 +470,8 @@ pub fn validate_device_text(field: &str, value: &str) -> std::result::Result<(),
             "device selector `{field}` must not contain control characters"
         ));
     }
-    if value.trim_start().starts_with("/dev/input/") {
+    let trimmed = value.trim();
+    if trimmed == "/dev/input" || trimmed.starts_with("/dev/input/") {
         return Err(format!(
             "device selector `{field}` must not be a /dev/input path; eventN numbers move across boots, so use the stable name, uniq, or phys printed by --list-devices"
         ));
@@ -489,12 +490,20 @@ impl DeviceSelector {
         }
     }
 
-    /// Full selector for a concrete device, used by `--list-devices`.
+    /// Valid copyable selector for a concrete device, used by `--list-devices`.
+    /// Text fields that fail selector validation are omitted; bus ids are always kept.
     pub fn for_identity(identity: &DeviceIdentity) -> Self {
         Self {
-            name: Some(identity.name.clone()),
-            uniq: identity.uniq.clone(),
-            phys: identity.phys.clone(),
+            name: Some(identity.name.clone())
+                .filter(|text| validate_device_text("name", text).is_ok()),
+            uniq: identity
+                .uniq
+                .clone()
+                .filter(|text| validate_device_text("uniq", text).is_ok()),
+            phys: identity
+                .phys
+                .clone()
+                .filter(|text| validate_device_text("phys", text).is_ok()),
             vendor: Some(identity.vendor),
             product: Some(identity.product),
         }

@@ -2727,6 +2727,50 @@ mod tests {
     }
 
     #[test]
+    fn hold_key_activations_for_one_binding_share_ownership_per_device() {
+        let fixture = FireFixture::new();
+        let holds: HoldRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let ctrl = macro_daemon::config::TriggerKey::key(224);
+        let device = |name: &str| DeviceIdentity {
+            name: name.to_string(),
+            uniq: None,
+            phys: None,
+            vendor: 1,
+            product: 1,
+        };
+        let a = device("Keyboard A");
+        let b = device("Keyboard B");
+        start_hold_key(
+            &fixture.keymap,
+            &fixture.injector,
+            &holds,
+            (0, Some(a.clone())),
+            &ctrl,
+        );
+        start_hold_key(
+            &fixture.keymap,
+            &fixture.injector,
+            &holds,
+            (0, Some(b.clone())),
+            &ctrl,
+        );
+        assert_eq!(fixture.recorder.down_keys(), vec![29]);
+        assert_eq!(holds.lock().unwrap().len(), 2);
+
+        stop_hold_key(&holds, (0, Some(a)));
+        assert_eq!(
+            fixture.recorder.down_keys(),
+            vec![29],
+            "the other device's activation still owns the held key"
+        );
+        assert_eq!(holds.lock().unwrap().len(), 1);
+
+        stop_hold_key(&holds, (0, Some(b)));
+        assert!(fixture.recorder.down_keys().is_empty());
+        assert!(holds.lock().unwrap().is_empty());
+    }
+
+    #[test]
     fn completed_hold_macro_keeps_ownership_until_stop() {
         let fixture = FireFixture::new();
         let holds: HoldRegistry = Arc::new(Mutex::new(HashMap::new()));
