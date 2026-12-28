@@ -217,6 +217,28 @@ fn sentence_authors_a_numpad4_hold_of_e_through_stdio() {
 }
 
 #[test]
+fn initialize_negotiates_protocol_version_over_stdio() {
+    for requested in ["2024-11-05", "2099-01-01"] {
+        let mut rpc = Rpc::spawn();
+        let init = rpc.request(
+            "initialize",
+            json!({
+                "protocolVersion": requested,
+                "capabilities": {},
+                "clientInfo": {"name": "version-probe", "version": "0"}
+            }),
+        );
+        assert_eq!(
+            init["protocolVersion"], "2024-11-05",
+            "requested {requested}: {init}"
+        );
+        assert_eq!(init["serverInfo"]["name"], "macro-daemon-mcp");
+        rpc.notify("notifications/initialized");
+        assert_eq!(rpc.request("ping", json!({})), json!({}));
+    }
+}
+
+#[test]
 fn framed_initialize_gets_a_framed_response() {
     let bin = env!("CARGO_BIN_EXE_macro-mcp");
     let mut child = Command::new(bin)
@@ -250,6 +272,7 @@ fn framed_initialize_gets_a_framed_response() {
     assert_eq!(payload.len(), length, "{text:?}");
     let parsed: Value = serde_json::from_str(payload).expect("json body");
     assert_eq!(parsed["id"], 7);
+    assert_eq!(parsed["result"]["protocolVersion"], "2024-11-05");
     assert_eq!(parsed["result"]["serverInfo"]["name"], "macro-daemon-mcp");
     let _ = child.wait();
 }
