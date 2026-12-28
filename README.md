@@ -43,7 +43,7 @@ An agent can resolve a key name, write a hold timing, and validate the profile t
 
 Numpad 4 holds E for 400 ms.
 
-The tools are `resolve_key`, `bind_hold`, `validate`, and `hold_proof`. `hold_proof` reports an engine-level hold. It does not open `/dev/uinput`.
+The tools are `resolve_key`, `bind_hold`, `validate`, `hold_proof`, and `saved_hold_proof`. `hold_proof` reports a synthetic engine-level hold of `KEY_E`. `saved_hold_proof` loads a saved profile and measures the stored macro's real key and events through the same engine: pass `profiles_dir`, `profile`, `macro_id`, and `iters`. The macro must have a `playOnce` `customAction` binding (the first in file order is measured), and its stored events must hold exactly one keyboard key as `[key down, delay, key up]` or timestamped `[key down, key up]`; it rejects other shapes, profiles with no play-once binding, mixed timing, and calls over 60000 ms total. Neither proof opens `/dev/uinput`.
 
 `bind_hold` rejects unknown arguments and wrong types. Add `preview:true` to see the proposed file, old binding, new events, affected macros, and a `preview_token` without writing. A conflicting binding without `replace:true` returns `requires_replace` and the replacement plan. Replacing a different binding on the same trigger requires `replace:true`, which removes the displaced binding and any macro left unreferenced; preview with `replace:true` returns a confirmable token. Passing `preview_token` back rejects the request as stale when the file or request changed since the preview. The profile loader rejects two files that declare the same internal profile name and names both files.
 

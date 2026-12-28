@@ -221,6 +221,35 @@ const HOLD_PROOF_ARGS: &[ArgSpec] = &[
     },
 ];
 
+const SAVED_HOLD_PROOF_ARGS: &[ArgSpec] = &[
+    ArgSpec {
+        name: "profiles_dir",
+        kind: ArgKind::String,
+        required: true,
+        description: "Profiles directory containing <profile>.json.",
+    },
+    ArgSpec {
+        name: "profile",
+        kind: ArgKind::String,
+        required: true,
+        description: "Saved profile name to load from profiles_dir.",
+    },
+    ArgSpec {
+        name: "macro_id",
+        kind: ArgKind::String,
+        required: true,
+        description:
+            "Saved macro id to prove. The macro must have a playOnce customAction binding.",
+    },
+    ArgSpec {
+        name: "iters",
+        kind: ArgKind::Integer { min: 1, max: 30 },
+        required: true,
+        description:
+            "Number of engine iterations to run, bounded to 30 and to 60000 ms of total scheduled time.",
+    },
+];
+
 const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "resolve_key",
@@ -239,8 +268,13 @@ const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "hold_proof",
-        description: "Run a hold through the daemon engine and return min, median, and max. Engine-level only. This does not inject through /dev/uinput.",
+        description: "Run a synthetic KEY_E hold through the daemon engine and return min, median, and max. Engine-level only. This does not inject through /dev/uinput.",
         args: HOLD_PROOF_ARGS,
+    },
+    ToolSpec {
+        name: "saved_hold_proof",
+        description: "Load a saved profile and measure a keyboard-key hold using the macro's real stored events and stored key, not a synthetic key. Requires a playOnce customAction binding referencing the macro and stored events of exactly [key down, delay, key up] or timestamped [key down, key up]. Rejects other shapes, mixed timing, and runs over 60000 ms total scheduled time. Engine-level only. This does not inject through /dev/uinput.",
+        args: SAVED_HOLD_PROOF_ARGS,
     },
 ];
 
@@ -313,6 +347,7 @@ fn dispatch_tool(name: &str, arguments: &Value) -> Result<Value> {
         "bind_hold" => call_bind(arguments),
         "validate" => call_validate(arguments),
         "hold_proof" => call_proof(arguments),
+        "saved_hold_proof" => call_saved_proof(arguments),
         other => bail!("unknown tool {other}"),
     }
 }
@@ -407,6 +442,16 @@ fn call_proof(arguments: &Value) -> Result<Value> {
     let hold_ms = required_u32(arguments, "hold_ms")?;
     let iters = required_u32(arguments, "iters")? as usize;
     tools::hold_proof(hold_ms, iters)
+}
+
+fn call_saved_proof(arguments: &Value) -> Result<Value> {
+    let iters = required_u32(arguments, "iters")? as usize;
+    tools::saved_hold_proof(
+        std::path::Path::new(&required_string(arguments, "profiles_dir")?),
+        &required_string(arguments, "profile")?,
+        &required_string(arguments, "macro_id")?,
+        iters,
+    )
 }
 
 fn required_string(arguments: &Value, key: &str) -> Result<String> {
