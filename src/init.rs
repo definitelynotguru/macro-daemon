@@ -245,7 +245,8 @@ fn same_target(a: &Path, b: &Path) -> bool {
 }
 
 fn reject_symlink_components(path: &Path, label: &str) -> Result<()> {
-    let mut cursor = Some(path);
+    let normalized: PathBuf = path.components().collect();
+    let mut cursor = Some(normalized.as_path());
     while let Some(dir) = cursor {
         if dir.as_os_str().is_empty() || dir == Path::new(".") {
             return Ok(());

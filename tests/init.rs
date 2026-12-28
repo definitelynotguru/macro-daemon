@@ -270,6 +270,20 @@ fn init_refuses_symlinked_target_directories() {
     assert!(!dir.join("daemon.json").exists());
     assert!(!real_profiles.join("default.json").exists());
 
+    let trailing = tmp.path().join("trailing-slash");
+    std::fs::create_dir(&trailing).unwrap();
+    symlink(&real_profiles, trailing.join("profiles")).unwrap();
+    let out = daemon(&trailing, &["--init", "--profiles", "profiles/"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("profiles directory `profiles/` crosses symlink"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(entries(&trailing), vec!["profiles"]);
+    assert!(!real_profiles.join("default.json").exists());
+    assert!(!trailing.join("daemon.json").exists());
+
     let real_cfg = tmp.path().join("real-cfg");
     std::fs::create_dir(&real_cfg).unwrap();
     let linked_parent = tmp.path().join("linked-parent");
@@ -345,6 +359,17 @@ fn init_refuses_dangling_symlinks_without_following_them() {
     assert!(!out.status.success());
     assert!(
         stderr(&out).contains("profiles directory `profiles` crosses symlink"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(entries(&profiles_link), vec!["profiles"]);
+    assert!(!profiles_link.join("daemon.json").exists());
+    assert!(!profiles_link.join("missing-dir").exists());
+
+    let out = daemon(&profiles_link, &["--init", "--profiles", "profiles/"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("profiles directory `profiles/` crosses symlink"),
         "{}",
         stderr(&out)
     );
