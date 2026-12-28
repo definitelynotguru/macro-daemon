@@ -13,11 +13,18 @@ pub fn main() {
     }
     rune::set_app_id("macro-studio");
     let mut spec = AppSpec {
-        scenes: &[("delay", select_opening)],
+        scenes: &[("delay", select_opening), ("preview", select_preview)],
         ..AppSpec::new("Macro Editor", (1080.0, 640.0), init_state, view)
     };
     spec.poll = Some(crate::workspace::poll_interval_edit);
     rune::run(spec);
+}
+
+fn select_preview(ws: &mut Workspace) {
+    select_opening(ws);
+    if ws.selected().is_some() || ws.selected_draft().is_some() {
+        ws.play_selected();
+    }
 }
 
 fn init_state() -> Workspace {

@@ -1138,16 +1138,16 @@ impl Workspace {
             .selected_binding()
             .map(|binding| binding.playback_options_data)
             .unwrap_or_default();
+        let plan = macro_daemon::diagnostics::TimingPlan::from_events(&events, &opts);
         let mut injector = macro_daemon::MockInjector::new();
         let mut wait = macro_daemon::clock::FakeWait::default();
         let mut runner = macro_daemon::engine::Runner::new(&mut injector, &self.keymap, &mut wait);
         let mut gate = |_iteration: u32| false;
         match runner.execute(&events, &opts, &mut gate) {
             Ok(stats) => {
-                self.status = Status::Info(format!(
-                    "played {name} through MockInjector: {} injected, {} planned ms (engine-level, no device)",
-                    stats.injected, stats.planned_ms
-                ));
+                let preview =
+                    macro_daemon::diagnostics::SimulatedPreview::from_stats(&name, &stats, plan);
+                self.status = Status::Info(preview.summary());
             }
             Err(err) => self.status = Status::Error(format!("play failed: {err:#}")),
         }

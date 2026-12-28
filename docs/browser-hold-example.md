@@ -49,16 +49,24 @@ cargo run -p macro-e2e --release --example browser_hold -- \
 
 # override the browser binary
 cargo run -p macro-e2e --release --example browser_hold -- --browser /usr/bin/google-chrome
+
+# delay the first press delivery by 60 ms to shorten only the receiver hold
+cargo run -p macro-e2e --release --example browser_hold -- \
+  --hold-ms 400 --warm-holds 3 --delay-first-press-ms 60 --json
 ```
 
-`--hold-ms` defaults to 400 and `--warm-holds` defaults to 30. There is always
-exactly one cold attempt before the warm holds. `--warm-holds 0` is rejected.
-`--json` keeps stdout to one JSON object in success and error cases; human mode
-prints the summary table and exits 0 when the run completed with valid event
-pairs, even when the reported timing score is outside tolerance (the same
-convention as `macro-e2e`). Error codes are `invalid_arguments`,
-`browser_unavailable`, `browser_bridge_failed`, `setup_failed`,
-`measurement_failed`, `validation_failed`, `snapshot_failed`, and `output_failed`.
+`--hold-ms` defaults to 400, `--warm-holds` defaults to 30, and
+`--delay-first-press-ms` defaults to 0. There is always exactly one cold attempt
+before the warm holds. `--warm-holds 0` is rejected. `--json` keeps stdout to
+one JSON object in success and error cases; human mode prints the summary table
+and exits 0 when the run completed with valid event pairs, even when the
+reported timing score is outside tolerance (the same convention as `macro-e2e`).
+Error codes are `invalid_arguments`, `browser_unavailable`,
+`browser_bridge_failed`, `setup_failed`, `measurement_failed`,
+`validation_failed`, `snapshot_failed`, and `output_failed`. An error JSON
+object keeps `"pass": null` and reports `"receiver": {"status": "unavailable",
+"reason": "browser_unavailable"}` or the matching code, so an unavailable
+receiver is never a pass.
 
 You can also open `e2e/examples/browser-hold.html` directly in a browser and
 hold physical `E`; the page displays the DOM timestamp difference. That is a
@@ -87,9 +95,17 @@ and the cold attempt separately.
 
 ### What is measured
 
+The JSON output names three separate layers under `timing_layers`: `plan`
+(authored hold), `engine` (`observed_engine` at the injector call boundary),
+and `receiver` (`observed_receiver` from DOM timestamps). `pass_basis` is
+`observed receiver warm median browser hold within tolerance`; the engine hold
+is reported separately and is not substituted for the receiver value.
+
+- **Plan:** the authored press, delay, release with `hold_ms` as its delay.
 - **Engine hold:** wall-clock time between `Injector::key` call entry for press
-  and release, measured in the harness (`Instant`). This is the same injector
-  boundary as `macro-e2e`.
+  and call entry for release, measured in the harness (`Instant`). This is the
+  same injector boundary as `macro-e2e`. It is observed engine timing, not
+  device timing.
 - **Browser hold:** `keyup.timeStamp - keydown.timeStamp` from the DOM events
   recorded by the receiver page. Chromium stamps `event.timeStamp` as a
   DOMHighResTimeStamp relative to the page time origin; values in these runs
@@ -104,6 +120,11 @@ and the cold attempt separately.
   send and receive its DevTools protocol response. An event timestamp is
   stamped at DOM dispatch, before the command response returns, so command
   round-trip time is context for the bridge, not a direct delivery measurement.
+
+`--delay-first-press-ms N` sleeps inside the first press call after the harness
+stamps its call entry and before sending keydown. A delayed first press raises
+the press delivery delay and shortens the browser hold. The engine hold stays
+the value between press and release call entries.
 
 ## Results from one release run
 
@@ -134,6 +155,29 @@ the three runs was 400.7, 400.8, and 400.9 ms.
 The page's own summary covers all 31 holds it observed (cold and warm together;
 in the canonical run: 31 holds, min 400.2 ms, max 401.2 ms, 31/31 within ±10 ms
 of target). Cold versus warm separation is done by the harness.
+
+### Delayed delivery and unavailable receiver checks
+
+On 2026-12-29 on the same 4-vCPU Linux machine, Chrome 159 headless, release
+example, `--hold-ms 400 --warm-holds 30 --json` reported warm browser hold
+median 400.85 ms (min 398.7, max 403.2, 30/30 within ±10 ms), warm engine hold
+median 400.633 ms, cold engine 400.734 ms and browser 400.9 ms, and `pass:
+true` on the receiver warm median.
+
+With `--delay-first-press-ms 60 --warm-holds 3`, the cold hold reported engine
+400.551 ms and browser 340.6 ms. The bridge delta was -59.951 ms and the error
+against 400 ms was -59.4 ms. The engine value stayed near 400 ms; only the
+receiver measurement shortened. Warm holds returned to 401.0 ms median because
+the flag delays only the first press.
+
+With `--browser /definitely/missing/chrome --json`, the example exited 1 and
+printed:
+
+```json
+{"binary":"browser-hold-example","error":{"code":"browser_unavailable","message":"browser binary not found: /definitely/missing/chrome"},"ok":false,"pass":null,"receiver":{"reason":"browser_unavailable","status":"unavailable"}}
+```
+
+There are no engine or receiver hold numbers and no pass in that object.
 
 ### Reading the numbers
 
@@ -179,4 +223,6 @@ show a systematic cold-start penalty; one sample is not a distribution.
 
 The canonical JSON output, human output, repeat run, and inspected screenshot
 are in the `MACR-23` handoff bundle:
-`/home/user/.capy/drive/captain-marco/handoffs/MACR-23/`.
+`/home/user/.capy/drive/captain-marco/handoffs/MACR-23/`. The layered output,
+delayed first press run, and unavailable receiver run are in
+`/home/user/.capy/drive/captain-marco/handoffs/MACR-32/`.

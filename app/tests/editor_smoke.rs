@@ -220,6 +220,23 @@ fn delay_chip_edit_400_to_250_in_rune_saves_reloads_and_plays() {
 
     click(&mut rt, "start");
     assert!(status_text(&rt).contains("250 planned ms"), "{}", status_text(&rt));
+    assert!(
+        status_text(&rt).contains("simulated preview of hold-e-numpad4: 2 injected, 250 planned ms"),
+        "{}",
+        status_text(&rt)
+    );
+    assert!(
+        status_text(&rt).contains("engine and receiver timing not observed"),
+        "{}",
+        status_text(&rt)
+    );
+    assert!(
+        rt.elements().iter().any(|el| el
+            .text
+            .as_deref()
+            .is_some_and(|text| text.contains("simulated preview of hold-e-numpad4"))),
+        "the editor must render the simulated preview readout"
+    );
     click(&mut rt, "save");
     assert!(status_text(&rt).contains("Saved"), "{}", status_text(&rt));
 

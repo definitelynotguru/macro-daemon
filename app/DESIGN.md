@@ -64,7 +64,7 @@ The window title is `Macro Editor`. The view is one function of `Workspace`, not
 
 - Left rail, titled MACROS. Rows are a radio and the macro name, flattened across profile files and sorted by name. The selected row is orange with a filled dot. Selecting a row sets `open_profile` and `selected_macro` and discards any incomplete draft.
 - Center. The macro name with its trigger button (and a DRAFT badge while drafting), then either the key picker or the event toolbar and one horizontal chip strip: key down, delay (`N ms`), key up. Key chips select their event; clicking a delay or gap chip also opens the inline interval editor. The toolbar appends presses and releases through the picker, inserts a delay after the selected event, and moves or deletes the selected event.
-- Bottom bar. Gear prints the profiles directory. CLEAR empties the selected macro's events. START plays that macro through `MockInjector` and reports injected count and planned milliseconds, and refuses an incomplete draft. Record does not write events. REVERT reloads the directory and discards unsaved edits and any draft. SAVE writes the open profile after `ProfileFile::validate`, and refuses while a draft is incomplete.
+- Bottom bar. Gear prints the profiles directory. CLEAR empties the selected macro's events. START plays that macro through `MockInjector` and `FakeWait` and reports a simulated preview of the injected count and planned total milliseconds, stating that engine and receiver timing were not observed; it refuses an incomplete draft. Record does not write events. REVERT reloads the directory and discards unsaved edits and any draft. SAVE writes the open profile after `ProfileFile::validate`, and refuses while a draft is incomplete.
 
 ## Round-trip discipline
 
@@ -74,7 +74,7 @@ runs over every profile we write, and a round-trip test loads, saves, reloads, a
 
 ## Motion
 
-Selection fill and selected-chip borders use Rune's `motion::SNAPPY`. Purpose is state indication on controls used tens of times a day, so the motion is the token spring and nothing else. Chips, toolbar buttons, the key picker, and playback do not animate on mount or exit; the picker is keyboard-initiated and appears at once. Rune snaps spatial travel under reduced motion. The first frame does not animate.
+Selection fill and selected-chip borders use Rune's `motion::SNAPPY`. Purpose is state indication on controls used tens of times a day, so the motion is the token spring and nothing else. Chips, toolbar buttons, the key picker, and playback do not animate on mount or exit; the picker is keyboard-initiated and appears at once. The START simulated preview readout is data the user reads, so it appears without motion. Rune snaps spatial travel under reduced motion. The first frame does not animate.
 
 ## CLI
 
