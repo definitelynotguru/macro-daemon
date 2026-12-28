@@ -74,13 +74,13 @@ The same binary is what `cargo run -p macro-e2e --release -- --hold-ms 400 --ite
 - **Per-app profiles.** Profile selection follows the focused window's executable path, never a window title. Focus comes from `hyprctl`, `swaymsg`, `xdotool`, or `xprop`, tried in that order.
 - **Hot-reload.** `SIGHUP` re-reads the profiles directory and swaps it in atomically. A parse error logs and keeps the previous set. The daemon does not exit on a bad edit.
 - **Self-exclusion.** The daemon's own virtual device is excluded from trigger discovery, so a macro that emits its own trigger key cannot retrigger itself.
-- **Tested without hardware.** 62 tests in the daemon package, including `macro-mcp`, run with no root and no input devices, so CI runs the suite anywhere. `cargo test --workspace` runs all 94.
+- **Tested without hardware.** 63 tests in the daemon package, including `macro-mcp`, run with no root and no input devices, so CI runs the suite anywhere. `cargo test --workspace` runs all 95.
 
 ## Build and install
 
 ```bash
 cargo build --release          # target/release/macro-daemon, macro-mcp, and macro-studio
-cargo test                     # 62 daemon-package tests, including macro-mcp, no root, no devices
+cargo test                     # 63 daemon-package tests, including macro-mcp, no root, no devices
 ```
 
 Rust 1.75 or newer. Daemon dependencies are `evdev`, `uinput`, `serde`, `serde_json`, `clap`, `anyhow`, `tracing`, `tracing-subscriber`, and `signal-hook`. The `macro-studio` app adds Rune. A windowed run on Linux needs `libxkbcommon-x11-0`. A headless `--snap` run needs a Vulkan driver. On a machine with no GPU, install `mesa-vulkan-drivers` and point `VK_ICD_FILENAMES` at lavapipe. No network calls at run time. The Rune git pin is fetched at build time.
@@ -181,7 +181,7 @@ Field names are the recovered ones, so a config can be diffed against real engin
 
 Worked example. `ctrl+shift+v`, once, bound to F9.
 
-`hidCode` 56 is F9, HID usage `0x38`. Modifiers are `0xE0` and `0xE1`. `V` is `0x19`.
+`hidCode` 66 is F9, HID usage `0x42`. Modifiers are `0xE0` and `0xE1`. `V` is `0x19`.
 
 ```json
 {
@@ -202,7 +202,7 @@ Worked example. `ctrl+shift+v`, once, bound to F9.
   "bindings": [{
     "type": "customAction",
     "macro_id": "m-paste-plain",
-    "trigger_data": { "hidCode": 56, "page": 1, "type": 2, "direction": 1 },
+    "trigger_data": { "hidCode": 66, "page": 1, "type": 2, "direction": 1 },
     "playback_options_data": { "type": 0, "num_repeat": 1, "repeat_delay": 15 }
   }]
 }
@@ -227,14 +227,15 @@ Both are modelled by one `#[repr(u8)]` enum whose discriminants are the wire val
 
 ## Testing
 
-`cargo test` runs 62 tests in the daemon package, including `macro-mcp`, with no root and no devices. The regression suite pins bugs found by running the daemon, not by reading the spec.
+`cargo test` runs 63 tests in the daemon package, including `macro-mcp`, with no root and no devices. The regression suite pins bugs found by running the daemon, not by reading the spec.
 
+- `readme_worked_example_binds_real_keys`. The README worked example parses and resolves through the keymap, so the F9 trigger is `KEY_F9` and not `KEY_SLASH`.
 - `hotkey_is_matched_in_hid_space_not_evdev_space`. The toggle hotkey resolves in HID usage space, like every other key reference.
 - `synthetic_devices_are_recognised_by_name`. `ydotoold`, `wtype`, and the daemon's own virtual device are excluded from autodiscovery, so injected output cannot feed back in as input.
 - `locked_injector_does_not_hold_the_device_across_a_macro`. The device lock releases between macros, so a long macro cannot block the next one.
 - `gate_key_survives_a_profile_switch`. The toggle hotkey still resolves after a profile swap.
 
-The harness package carries 9 more tests and the studio 23. `cargo test --workspace` runs all 94. The hold-timing command and this machine's table are in [Hold timing](#hold-timing).
+The harness package carries 9 more tests and the studio 23. `cargo test --workspace` runs all 95. The hold-timing command and this machine's table are in [Hold timing](#hold-timing).
 
 ## Compatibility
 
