@@ -499,15 +499,13 @@ fn profile_rejects_misplaced_trigger_fields_layer_and_device_with_paths() {
     assert!(err.contains("layers are not implemented"), "{err}");
 
     let mut device = base_profile();
-    device["bindings"][0]["device"] = json!("Keyboard B");
+    device["bindings"][0]["trigger_data"]["device"] = json!("Keyboard B");
     let err = preflight::parse_profile(&device.to_string())
         .unwrap_err()
         .to_string();
-    assert!(err.contains("bindings[0].device"), "{err}");
-    assert!(
-        err.contains("device-scoped bindings are not implemented"),
-        "{err}"
-    );
+    assert!(err.contains("bindings[0].trigger_data.device"), "{err}");
+    assert!(err.contains("unsupported field `device`"), "{err}");
+    assert!(err.contains("set `device` on the binding"), "{err}");
 }
 
 #[test]

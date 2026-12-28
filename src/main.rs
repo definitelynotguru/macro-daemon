@@ -84,7 +84,7 @@ struct Cli {
     #[arg(long)]
     validate: bool,
 
-    /// List readable input devices and exit.
+    /// List readable input devices, names, and stable binding selectors, then exit.
     #[arg(long)]
     list_devices: bool,
 
@@ -253,8 +253,8 @@ fn list_devices() {
         );
         return;
     }
-    for (path, name) in trigger::open_device_names(&found) {
-        println!("{}\t{}", path.display(), name);
+    for (path, identity) in trigger::open_device_identities(&found) {
+        println!("{}", trigger::format_device_entry(&path, &identity));
     }
 }
 
@@ -281,15 +281,21 @@ fn validate_report(cfg: &DaemonConfig, profiles: &ProfileSet) -> Result<()> {
         for b in &prof.bindings {
             let opts = &b.playback_options_data;
             let trigger_label = describe_trigger(&b.trigger_data, &keymap);
+            let device_label = b
+                .device
+                .as_ref()
+                .map(|device| format!("  device={device}"))
+                .unwrap_or_default();
             println!(
-                "      {:<22} trigger {}  playback={} (client {} / wire {}) repeats={} delay={}ms",
+                "      {:<22} trigger {}  playback={} (client {} / wire {}) repeats={} delay={}ms{}",
                 b.binding_type,
                 trigger_label,
                 opts.playback_type,
                 opts.playback_type.to_client(),
                 opts.playback_type.to_wire(),
                 opts.num_repeat,
-                opts.repeat_delay
+                opts.repeat_delay,
+                device_label
             );
         }
         for macro_def in &prof.macros {
@@ -414,6 +420,7 @@ fn trace_macro(_cfg: &DaemonConfig, profiles: &ProfileSet, spec: &str) -> Result
             config_id: None,
             macro_id: Some(macro_id.to_string()),
             trigger_data: TriggerData::key(0),
+            device: None,
             playback_options_data: PlaybackOptions::default(),
             os_macro_type: String::new(),
             is_passthrough: false,
@@ -2406,6 +2413,7 @@ mod tests {
             config_id: None,
             macro_id: None,
             trigger_data: TriggerData::TapHold(tap_hold),
+            device: None,
             playback_options_data: PlaybackOptions::default(),
             os_macro_type: String::new(),
             transparent_macro_data: None,
@@ -2418,10 +2426,11 @@ mod tests {
             trigger_type: 2,
             pressed: true,
             direction: 1,
+            device: None,
         };
         let release = trigger::InputSample {
             pressed: false,
-            ..press
+            ..press.clone()
         };
         assert!(resolver.handle(&press, 0).is_empty());
 

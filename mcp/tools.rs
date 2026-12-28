@@ -536,6 +536,7 @@ fn build_plan(
             trigger_type: 2,
             direction: 1,
         }),
+        device: None,
         playback_options_data: PlaybackOptions {
             playback_type: PlaybackType::PlayOnce,
             ..PlaybackOptions::default()
@@ -751,6 +752,9 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 }
 
 fn same_trigger(binding: &Binding, trigger: &ResolvedKey) -> bool {
+    if binding.device.is_some() {
+        return false;
+    }
     match &binding.trigger_data {
         TriggerData::Key(key) => {
             key.hid_code == trigger.hid_usage && key.page == trigger.page && key.direction == 1

@@ -96,6 +96,7 @@ fn sample(hid: u16, pressed: bool) -> InputSample {
         trigger_type: TRIGGER_KEYBOARD,
         pressed,
         direction: 1,
+        device: None,
     }
 }
 
@@ -676,6 +677,7 @@ fn ordinary_keys_fire_immediately_and_wheel_pulses_keep_working() {
         trigger_type: 1,
         pressed: true,
         direction: 1,
+        device: None,
     };
     assert_eq!(
         resolver.handle(&wheel, 10),
@@ -934,6 +936,7 @@ fn mouse_sample(button: u16, pressed: bool) -> InputSample {
         trigger_type: 13,
         pressed,
         direction: 1,
+        device: None,
     }
 }
 

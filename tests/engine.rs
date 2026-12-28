@@ -262,12 +262,16 @@ fn profile_binding_matches_its_trigger() {
         trigger_type: TRIGGER_KEYBOARD,
         pressed: true,
         direction: 1,
+        device: None,
     };
     let miss_code = InputSample {
         hid_code: 72,
-        ..hit
+        ..hit.clone()
     };
-    let miss_page = InputSample { page: 0, ..hit };
+    let miss_page = InputSample {
+        page: 0,
+        ..hit.clone()
+    };
     assert!(hit.matches(&t));
     assert!(!miss_code.matches(&t));
     assert!(!miss_page.matches(&t));

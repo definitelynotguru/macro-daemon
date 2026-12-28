@@ -27,9 +27,9 @@ pub mod trigger;
 
 pub use clock::CancelToken;
 pub use config::{
-    Binding, ChordTrigger, DaemonConfig, EventType, Macro, MacroEvent, PlaybackOptions,
-    PlaybackType, ProfileFile, ProfileSet, RecordingOptions, TapHoldTrigger, TransparentMacroData,
-    TriggerData, TriggerKey, TriggerKind, TriggerTarget,
+    Binding, ChordTrigger, DaemonConfig, DeviceIdentity, DeviceSelector, EventType, Macro,
+    MacroEvent, PlaybackOptions, PlaybackType, ProfileFile, ProfileSet, RecordingOptions,
+    TapHoldTrigger, TransparentMacroData, TriggerData, TriggerKey, TriggerKind, TriggerTarget,
 };
 pub use engine::{plan_offsets, unmatched_presses, PressKind, RunStats, Runner, UnmatchedPress};
 pub use inject::{

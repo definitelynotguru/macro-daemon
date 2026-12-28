@@ -25,6 +25,7 @@ fn binding(id: &str, hid: u16) -> Binding {
         config_id: None,
         macro_id: Some("m".into()),
         trigger_data: TriggerData::key(hid),
+        device: None,
         playback_options_data: PlaybackOptions::default(),
         os_macro_type: String::new(),
         is_passthrough: false,
@@ -131,6 +132,7 @@ fn hotkey_is_matched_in_hid_space_not_evdev_space() {
         trigger_type: TRIGGER_KEYBOARD,
         pressed: true,
         direction: 1,
+        device: None,
     };
     assert!(f11.is_hotkey(1, 0x44));
     assert!(!f11.is_hotkey(1, 87), "evdev code must not match HID space");

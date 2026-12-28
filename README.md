@@ -156,7 +156,9 @@ macro-daemon --dry-run             # real triggers, logged injections, no /dev/u
 
 `--init` creates a starter `daemon.json` and `profiles/default.json` in the current directory. The profile contains one `Keypad 4` binding (HID 92) that holds `E` for 400 ms, and `--trace default:m-hold-e` prints its plan. Pass `--config` and `--profiles` to write to other paths. Paths are relative to the current directory. The command validates the generated files through the same preflight as `--validate`. If either target exists, including a dangling symlink, or if a target directory path crosses a symlink, `--init` exits nonzero and leaves every path unchanged. It also refuses when the profiles directory is not a directory or when an existing profile would collide with the starter profile. `--init` never starts the daemon or touches input devices. After it, run `macro-daemon --validate` to inspect the generated setup, or pass `--config <path>` if the config is not `./daemon.json`.
 
-`--validate` runs the same semantic checks as startup. Unknown fields in `daemon.json` or a profile fail with their JSON path and a suggested fix. Explicitly supported metadata (`recordingOptions`, `cloud_last_updated_at`, `is_deleted`, `is_new`, `config_id`, `os_macro_type`, `transparent_macro_data`) is kept. Chord and tap-hold triggers are validated with explicit `kind` values: invalid key types or ranges, duplicate chord keys, conflicting trigger ownership, and missing target macros fail with their JSON path. Unsupported layer and device-scoped fields are still rejected instead of being discarded. `toggle_hotkey` must resolve through `keymap.json`, and `grab: true` refuses any profile with `is_passthrough` bindings. Hardware readiness (`/dev/uinput`, trigger devices, focus probe) is printed separately and does not change `--validate`'s exit code, so valid files pass on a machine with no devices. With `grab: true`, the trigger check also probes the exclusive grab and releases it. `--doctor` reports config validity and device readiness, and exits 0 only when the daemon could start.
+`--validate` runs the same semantic checks as startup. Unknown fields in `daemon.json` or a profile fail with their JSON path and a suggested fix. Explicitly supported metadata (`recordingOptions`, `cloud_last_updated_at`, `is_deleted`, `is_new`, `config_id`, `os_macro_type`, `transparent_macro_data`) is kept. Chord and tap-hold triggers are validated with explicit `kind` values: invalid key types or ranges, duplicate chord keys, conflicting trigger ownership, and missing target macros fail with their JSON path. Binding-level `device` selectors are validated and their scope is printed with the binding; malformed, empty, or `/dev/input` path qualifiers fail with their JSON path. Layer fields are still rejected instead of being discarded. `toggle_hotkey` must resolve through `keymap.json`, and `grab: true` refuses any profile with `is_passthrough` bindings. Hardware readiness (`/dev/uinput`, trigger devices, focus probe) is printed separately and does not change `--validate`'s exit code, so valid files pass on a machine with no devices. With `grab: true`, the trigger check also probes the exclusive grab and releases it. `--doctor` reports config validity and device readiness, and exits 0 only when the daemon could start.
+
+`--list-devices` prints one tab-separated line per readable input device: the evdev node for `daemon.json`'s `devices`, the device name usable as a string `device` selector, and a complete selector object for binding-level `device`. The selector matches stable evdev identity (name, unique name, physical path, vendor, product) and never the `eventN` number, which moves across reboots and replugs. Copy the name for a unique keyboard, or copy the object verbatim when two identical models need their physical port to tell them apart.
 
 `SIGINT` and `SIGTERM` shut down cleanly. An optional hotkey in `daemon.json`, `"toggle_hotkey": "KEY_F11"`, suspends and resumes the daemon without stopping it. The event is swallowed and never reaches the macro engine. `SIGHUP` reloads `daemon.json` and profiles from disk, validating both as one atomic replacement before applying the winning app rule for the current focus. A failed reload keeps the previous working config and profiles. Suspending the daemon stops active playback before ignoring later triggers.
 
@@ -315,7 +317,32 @@ A tap-hold trigger owns one keyboard or mouse-button key and a `tapping_term_ms`
 - A tap key target emits key down then up on release; a tap macro target runs once on release.
 - A hold key target emits key down at the threshold and key up when the trigger is released. A hold macro target starts once at the threshold; releasing the trigger cancels an in-progress hold macro and releases keys it left pressed.
 - Held autorepeat, repeated press samples, and repeated tap-hold cycles emit once per physical cycle and leave no keys down. Pending taps are discarded and active hold targets release on daemon stop, disable, SIGHUP reload, or profile switch.
-- One tap-hold trigger per key. A tap-hold key cannot also be used by a chord or single-key binding in the same profile; validation names both bindings.
+- One tap-hold trigger per key. A tap-hold key cannot also be used by a chord or single-key binding in the same profile; validation names both bindings. Bindings with provably disjoint `device` scopes may reuse the key.
+
+### Device-scoped bindings
+
+A binding may opt into one source device with `device` on the binding object, next to `trigger_data`. Without it, the binding stays global across every device, as before.
+
+```json
+{
+  "type": "customAction",
+  "id": "b-v-on-keyboard-b",
+  "macro_id": "m-b",
+  "device": "Keyboard B",
+  "trigger_data": { "hidCode": 25, "page": 1, "type": 2, "direction": 1 },
+  "playback_options_data": { "type": 0, "num_repeat": 1, "repeat_delay": 15 }
+}
+```
+
+A string is shorthand for `{"name": "Keyboard B"}`. An object matches when every field it sets matches the source device: `name`, `uniq`, `phys`, `vendor`, and `product` (the numeric ids). The reader captures that stable identity from evdev when it opens the node; the `/dev/input/eventN` path is never used. Empty strings, wrong types, unknown fields, empty objects, and `/dev/input` paths fail validation with their JSON path. Put `device` on the binding, not inside `trigger_data` or a chord/tap-hold key. `--list-devices` prints the node, name, and a complete selector object for each device.
+
+Device scope applies to plain, chord, and tap-hold bindings. Samples from the same physical key on two keyboards stay independent, so both can be held at once. For a device matched by a scoped binding, that binding shadows a global binding on the same key and fires once; devices outside the scope keep using the global binding. A device-scoped chord only completes from keys on its scoped device, while global chords still work across separate keyboard and mouse nodes. Validation considers scopes when checking trigger ownership: same-key tap-hold, chord, and plain conflicts remain errors when their scopes can overlap, but selectors that disagree on a field (for example different `name` or `phys` values) are disjoint and allowed. Device scoping filters the devices the daemon already reads (`devices`, `-d`, or autodiscovery); it does not open extra devices.
+
+```text
+$ macro-daemon --list-devices
+/dev/input/event10	Keyboard A	{"name":"Keyboard A","phys":"usb-0000:00:14.0-1/input0","vendor":1133,"product":49948}
+/dev/input/event11	Keyboard B	{"name":"Keyboard B","phys":"usb-0000:00:14.0-2/input0","vendor":1133,"product":49948}
+```
 
 ### Playback types
 

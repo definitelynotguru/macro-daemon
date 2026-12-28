@@ -82,6 +82,7 @@ fn press(hid: u16) -> InputSample {
         trigger_type: TRIGGER_KEYBOARD,
         pressed: true,
         direction: 1,
+        device: None,
     }
 }
 
