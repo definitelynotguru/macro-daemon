@@ -1075,3 +1075,73 @@ fn stopping_run_cleanup_is_observed_after_shared_release_clears_failed_hold() {
     assert_eq!(observation.holds[0].input, HeldInput::Key { evdev: 18 });
     assert!(observation.held_at_end.is_empty());
 }
+
+#[test]
+fn release_inputs_clears_only_the_released_failed_marker() {
+    let monitor = RunMonitor::new();
+    let now = Instant::now();
+    let stopping = monitor.start_run(run_meta("stopping", PlaybackType::PlayOnce, 0));
+    stopping.begin_iteration(1);
+    for (index, evdev) in [18, 30].into_iter().enumerate() {
+        stopping.record_event(
+            1,
+            index,
+            index as u64,
+            now,
+            InputAction::Key {
+                evdev,
+                pressed: true,
+            },
+        );
+    }
+    monitor.settle_held(&[HeldInput::Key { evdev: 18 }, HeldInput::Key { evdev: 30 }]);
+    monitor.release_inputs(&[HeldInput::Key { evdev: 18 }]);
+    let held = monitor.snapshot();
+    assert_eq!(held.held_inputs.len(), 1);
+    assert_eq!(held.held_inputs[0].input, HeldInput::Key { evdev: 30 });
+    assert!(held.held_inputs[0].intentional);
+
+    stopping.record_cleanup_release(
+        1,
+        now + Duration::from_millis(25),
+        HeldInput::Key { evdev: 18 },
+    );
+    stopping.record_cleanup_release(
+        1,
+        now + Duration::from_millis(26),
+        HeldInput::Key { evdev: 30 },
+    );
+    let observation = stopping
+        .finish(
+            RunFinish {
+                iterations: 1,
+                injected: 2,
+                skipped: 0,
+                cancelled: true,
+            },
+            None,
+        )
+        .expect("stopping run publishes its observation");
+    assert_eq!(observation.events_total, 3);
+    assert_eq!(observation.events.len(), 3);
+    assert_eq!(
+        observation
+            .events
+            .iter()
+            .filter(|event| event.plan_index.is_none())
+            .map(|event| event.action)
+            .collect::<Vec<_>>(),
+        vec![InputAction::Key {
+            evdev: 18,
+            pressed: false
+        }]
+    );
+    assert_eq!(observation.holds_total, 1);
+    assert_eq!(observation.holds.len(), 1);
+    assert_eq!(observation.holds[0].input, HeldInput::Key { evdev: 18 });
+    assert_eq!(observation.held_at_end, vec![HeldInput::Key { evdev: 30 }]);
+    let after = monitor.snapshot();
+    assert_eq!(after.held_inputs.len(), 1);
+    assert_eq!(after.held_inputs[0].input, HeldInput::Key { evdev: 30 });
+    assert!(after.held_inputs[0].intentional);
+}
