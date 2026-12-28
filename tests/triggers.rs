@@ -645,6 +645,123 @@ fn tap_hold_macro_targets_emit_once_and_reset_cleans_up_active_holds() {
 }
 
 #[test]
+fn duplicate_plain_key_bindings_both_fire_and_release_on_one_press() {
+    let profile = profile_json(
+        json!([
+            macro_json("m-a", key_events(8)),
+            macro_json("m-b", key_events(9))
+        ]),
+        json!([
+            binding_json("b-a", "m-a", key_obj(HID_A)),
+            binding_json("b-b", "m-b", key_obj(HID_A)),
+        ]),
+    );
+    let mut resolver = resolver_for(&profile, 0);
+    assert_eq!(press(&mut resolver, HID_A, 0), vec![fire(0), fire(1)]);
+    assert_eq!(
+        release(&mut resolver, HID_A, 10),
+        vec![release_binding(0), release_binding(1)]
+    );
+}
+
+#[test]
+fn duplicate_chord_key_set_later_longer_window_fires_after_earlier_window() {
+    let profile = profile_json(
+        json!([
+            macro_json("m-a", key_events(8)),
+            macro_json("m-b", key_events(9))
+        ]),
+        json!([
+            binding_json("b-a", "m-a", chord_trigger(&[HID_LEFTCTRL, HID_V], 100)),
+            binding_json("b-b", "m-b", chord_trigger(&[HID_LEFTCTRL, HID_V], 200)),
+        ]),
+    );
+    let mut resolver = resolver_for(&profile, 0);
+    assert_eq!(press(&mut resolver, HID_LEFTCTRL, 0), vec![]);
+    assert_eq!(press(&mut resolver, HID_V, 50), vec![fire(0)]);
+
+    let mut resolver = resolver_for(&profile, 0);
+    assert_eq!(press(&mut resolver, HID_LEFTCTRL, 0), vec![]);
+    assert_eq!(press(&mut resolver, HID_V, 150), vec![fire(1)]);
+
+    let shorter_later = profile_json(
+        json!([
+            macro_json("m-a", key_events(8)),
+            macro_json("m-b", key_events(9))
+        ]),
+        json!([
+            binding_json("b-a", "m-a", chord_trigger(&[HID_LEFTCTRL, HID_V], 200)),
+            binding_json("b-b", "m-b", chord_trigger(&[HID_LEFTCTRL, HID_V], 100)),
+        ]),
+    );
+    let mut resolver = resolver_for(&shorter_later, 0);
+    assert_eq!(press(&mut resolver, HID_LEFTCTRL, 0), vec![]);
+    assert_eq!(press(&mut resolver, HID_V, 50), vec![fire(0)]);
+
+    let mut resolver = resolver_for(&shorter_later, 0);
+    assert_eq!(press(&mut resolver, HID_LEFTCTRL, 0), vec![]);
+    assert_eq!(press(&mut resolver, HID_V, 150), vec![fire(0)]);
+}
+
+#[test]
+fn nested_chord_fires_when_shorter_window_expires() {
+    let profile = profile_json(
+        json!([
+            macro_json("m-short", key_events(8)),
+            macro_json("m-long", key_events(9))
+        ]),
+        json!([
+            binding_json("b-short", "m-short", chord_trigger(&[HID_A, HID_V], 10)),
+            binding_json(
+                "b-long",
+                "m-long",
+                chord_trigger(&[HID_A, HID_V, HID_LEFTSHIFT], 100)
+            ),
+        ]),
+    );
+    let mut resolver = resolver_for(&profile, 0);
+    assert_eq!(press(&mut resolver, HID_A, 0), vec![]);
+    assert_eq!(press(&mut resolver, HID_LEFTSHIFT, 5), vec![]);
+    assert_eq!(press(&mut resolver, HID_V, 50), vec![fire(1)]);
+}
+
+#[test]
+fn mouse_type_0_and_13_plain_bindings_fire_together_only_on_type_13_sample() {
+    let profile = profile_json(
+        json!([
+            macro_json("m-a", key_events(8)),
+            macro_json("m-b", key_events(9))
+        ]),
+        json!([
+            binding_json(
+                "b-mouse",
+                "m-a",
+                json!({"hidCode": 6, "page": 0, "type": 0, "direction": 1})
+            ),
+            binding_json(
+                "b-extra",
+                "m-b",
+                json!({"hidCode": 6, "page": 0, "type": 13, "direction": 1})
+            ),
+        ]),
+    );
+    let mut resolver = resolver_for(&profile, 0);
+    assert_eq!(
+        resolver.handle(&mouse_sample(6, true), 0),
+        vec![fire(0), fire(1)]
+    );
+    let mut resolver = resolver_for(&profile, 0);
+    let type0 = InputSample {
+        page: 0,
+        hid_code: 6,
+        trigger_type: 0,
+        pressed: true,
+        direction: 1,
+    };
+    assert_eq!(resolver.handle(&type0, 0), vec![fire(0)]);
+}
+
+#[test]
 fn ordinary_keys_fire_immediately_and_wheel_pulses_keep_working() {
     let wheel_trigger = json!({"hidCode": 0, "page": 0, "type": 1, "direction": 1});
     let profile = profile_json(
