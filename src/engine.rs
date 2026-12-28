@@ -293,6 +293,13 @@ impl<'a> Runner<'a> {
             iteration += 1;
             stats.iterations = iteration;
 
+            // A stop can arrive while the final injector call is in flight. Recheck before
+            // accepting natural completion so held inputs are released, not kept as a hold.
+            if self.cancel.is_cancelled() {
+                stopped = true;
+                break;
+            }
+
             if iteration >= MAX_ITERATIONS {
                 tracing::warn!(
                     "macro reached the {} iteration safety cap; stopping",
@@ -307,7 +314,7 @@ impl<'a> Runner<'a> {
                 }
             }
         }
-        if stopped {
+        if stopped || self.cancel.is_cancelled() {
             stats.cancelled = true;
             self.release_held();
         } else {

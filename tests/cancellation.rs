@@ -574,3 +574,121 @@ fn cancel_during_initial_wait_emits_nothing() {
         "worker returned promptly from the initial wait"
     );
 }
+
+struct PausingInjector {
+    inner: TimedRecorder,
+    pause_on_sync: bool,
+    entered: Arc<(Mutex<bool>, Condvar)>,
+    release: Arc<(Mutex<bool>, Condvar)>,
+    paused: bool,
+}
+
+impl PausingInjector {
+    fn pause(&mut self) {
+        self.paused = true;
+        let (lock, changed) = &*self.entered;
+        *lock.lock().unwrap() = true;
+        changed.notify_all();
+        let (lock, changed) = &*self.release;
+        let mut released = lock.lock().unwrap();
+        while !*released {
+            released = changed.wait(released).unwrap();
+        }
+    }
+}
+
+impl Injector for PausingInjector {
+    fn key(&mut self, evdev_code: i32, pressed: bool) -> Result<()> {
+        if pressed && !self.pause_on_sync && !self.paused {
+            self.pause();
+        }
+        self.inner.key(evdev_code, pressed)
+    }
+
+    fn button(&mut self, evdev_code: i32, pressed: bool) -> Result<()> {
+        self.inner.button(evdev_code, pressed)
+    }
+
+    fn wheel(&mut self, axis: WheelAxis, delta: i32) -> Result<()> {
+        self.inner.wheel(axis, delta)
+    }
+
+    fn sync(&mut self) -> Result<()> {
+        if self.pause_on_sync && !self.paused {
+            self.pause();
+        }
+        self.inner.sync()
+    }
+
+    fn describe(&self) -> &str {
+        "pausing-recorder"
+    }
+}
+
+#[test]
+fn cancel_while_final_call_is_in_flight_releases_held_input() {
+    let km = keymap();
+    for (label, pause_on_sync) in [("final key call", false), ("final sync call", true)] {
+        let recorder = TimedRecorder::new();
+        let cancel = CancelToken::new();
+        let entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let events = vec![MacroEvent::key(4, true)];
+
+        let stats = thread::scope(|scope| {
+            let entered_worker = entered.clone();
+            let release_worker = release.clone();
+            let handle = scope.spawn(|| {
+                let mut injector = PausingInjector {
+                    inner: recorder.clone(),
+                    pause_on_sync,
+                    entered: entered_worker,
+                    release: release_worker,
+                    paused: false,
+                };
+                let mut wait = FakeWait::default();
+                let mut runner =
+                    Runner::new(&mut injector, &km, &mut wait).with_cancel(cancel.clone());
+                runner.execute(&events, &PlaybackOptions::default(), &mut |_| false)
+            });
+            {
+                let (lock, changed) = &*entered;
+                let mut ready = lock.lock().unwrap();
+                while !*ready {
+                    ready = changed.wait(ready).unwrap();
+                }
+            }
+            cancel.cancel();
+            {
+                let (lock, changed) = &*release;
+                *lock.lock().unwrap() = true;
+                changed.notify_all();
+            }
+            handle.join().unwrap()
+        });
+
+        let stats = stats.unwrap();
+        assert!(
+            stats.cancelled,
+            "{label}: cancellation before execution finished must win: {stats:?}"
+        );
+        assert_eq!(stats.injected, 1, "{label}: press was injected: {stats:?}");
+        let keys: Vec<(i32, bool)> = recorder
+            .events()
+            .into_iter()
+            .filter_map(|item| match item.event {
+                MockEvent::Key { code, pressed } => Some((code, pressed)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            keys,
+            vec![(KEY_A, true), (KEY_A, false)],
+            "{label}: held input must be released on cancel"
+        );
+        assert!(
+            recorder.down_keys().is_empty(),
+            "{label}: no key remains held"
+        );
+    }
+}
