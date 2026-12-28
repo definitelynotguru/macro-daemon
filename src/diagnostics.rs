@@ -681,6 +681,7 @@ impl RunMonitor {
         let mut state = self.lock();
         let mut changed = false;
         for input in released {
+            state.failed_holds.remove(input);
             if state.held.remove(input).is_some() {
                 changed = true;
             }
