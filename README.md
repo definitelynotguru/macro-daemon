@@ -260,7 +260,7 @@ Both are modelled by one `#[repr(u8)]` enum whose discriminants are the wire val
 - `reload_failures_retain_previous_working_state`. Invalid daemon config, duplicate profile names, missing directories, and grab/passthrough conflicts keep the previous config, profiles, hotkey, and active selection on SIGHUP.
 - `reload_reevaluates_exact_priority_while_focus_stays_fixed`. An exact path rule beats an alphabetically earlier basename rule, and reload reselects the fixed focused app so simulated input hits the new profile on the very next trigger.
 
-The harness package carries 19 more tests and the studio 42. `cargo test --workspace` runs all 221. The hold-timing command and this machine's table are in [Hold timing](#hold-timing).
+The harness package carries 19 more tests and the studio 69. `cargo test --workspace` runs all 221. The hold-timing command and this machine's table are in [Hold timing](#hold-timing).
 
 ### Continuous integration
 
