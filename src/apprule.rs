@@ -53,12 +53,12 @@ impl FocusWatcher {
     pub fn active_app(&mut self) -> Option<PathBuf> {
         // Stick to a probe that already worked; otherwise try in order.
         if self.probe != Probe::None {
-            if let Some(p) = self.try_probe(self.probe) {
+            if let Some(p) = try_probe(self.probe) {
                 return Some(p);
             }
         }
         for probe in [Probe::Hyprland, Probe::Sway, Probe::Xdotool, Probe::Xprop] {
-            if let Some(p) = self.try_probe(probe) {
+            if let Some(p) = try_probe(probe) {
                 self.probe = probe;
                 return Some(p);
             }
@@ -73,15 +73,25 @@ impl FocusWatcher {
         }
         None
     }
+}
 
-    fn try_probe(&self, probe: Probe) -> Option<PathBuf> {
-        match probe {
-            Probe::Hyprland => hyprland_active(),
-            Probe::Sway => sway_active(),
-            Probe::Xdotool => xdotool_active(),
-            Probe::Xprop => xprop_active(),
-            Probe::None => None,
+/// Try every focus probe once without logging; used by readiness diagnostics.
+pub fn detect_active_app() -> Option<PathBuf> {
+    for probe in [Probe::Hyprland, Probe::Sway, Probe::Xdotool, Probe::Xprop] {
+        if let Some(app) = try_probe(probe) {
+            return Some(app);
         }
+    }
+    None
+}
+
+fn try_probe(probe: Probe) -> Option<PathBuf> {
+    match probe {
+        Probe::Hyprland => hyprland_active(),
+        Probe::Sway => sway_active(),
+        Probe::Xdotool => xdotool_active(),
+        Probe::Xprop => xprop_active(),
+        Probe::None => None,
     }
 }
 

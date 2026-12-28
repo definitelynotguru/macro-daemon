@@ -20,6 +20,8 @@ pub const TRIGGER_MOUSE_WHEEL: u8 = 1;
 pub const TRIGGER_KEYBOARD: u8 = 2;
 pub const TRIGGER_MOUSE_TILT: u8 = 12;
 pub const TRIGGER_EXTRA_BUTTON: u8 = 13;
+/// Name of the virtual device the daemon creates; excluded from trigger discovery.
+pub const VIRTUAL_DEVICE_NAME: &str = "macro-daemon virtual input";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InputSample {
@@ -219,4 +221,21 @@ pub fn open_device_names(paths: &[PathBuf]) -> Vec<(PathBuf, String)> {
                 .map(|d| (p.clone(), d.name().unwrap_or("<unnamed>").to_string()))
         })
         .collect()
+}
+
+/// Readiness probe for one configured trigger node, matching what `daemon()` refuses.
+pub fn check_device(path: &std::path::Path) -> std::result::Result<String, String> {
+    if !path.exists() {
+        return Err(format!("{} does not exist", path.display()));
+    }
+    let device =
+        Device::open(path).map_err(|err| format!("{} is not readable ({err})", path.display()))?;
+    let name = device.name().unwrap_or("<unnamed>").to_string();
+    if name == VIRTUAL_DEVICE_NAME {
+        return Err(format!(
+            "{} is this daemon's own virtual device",
+            path.display()
+        ));
+    }
+    Ok(name)
 }

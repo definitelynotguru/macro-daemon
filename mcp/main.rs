@@ -196,7 +196,7 @@ fn tool_call(message: &Value) -> Result<Value, Value> {
         .unwrap_or_else(|| json!({}));
     match dispatch_tool(name, &arguments) {
         Ok(value) => Ok(tool_result(&value, false)),
-        Err(err) => Ok(tool_result(&json!(err.to_string()), true)),
+        Err(err) => Ok(tool_result(&json!(format!("{err:#}")), true)),
     }
 }
 

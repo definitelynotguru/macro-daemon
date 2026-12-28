@@ -140,7 +140,7 @@ fn write_hold(
     let mut file = if path.exists() {
         let text = std::fs::read_to_string(&path)
             .with_context(|| format!("reading {}", path.display()))?;
-        serde_json::from_str::<ProfileFile>(&text)
+        macro_daemon::preflight::parse_profile_named(&text, Some(&args.profile))
             .with_context(|| format!("parsing {}", path.display()))?
     } else {
         ProfileFile {

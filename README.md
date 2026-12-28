@@ -114,9 +114,12 @@ macro-daemon                       # uses ./daemon.json if present
 macro-daemon --config /etc/macro-daemon/daemon.json
 macro-daemon --list-devices        # what can be read
 macro-daemon --validate            # parse configs, print bindings and both playback numberings
+macro-daemon --doctor              # config validity and device readiness, exits 1 if not runnable
 macro-daemon --trace default:m-f5x2   # timed trace of one macro, exits
 macro-daemon --dry-run             # real triggers, logged injections, no /dev/uinput writes
 ```
+
+`--validate` runs the same semantic checks as startup. Unknown fields in `daemon.json` or a profile fail with their JSON path and a suggested fix. Explicitly supported metadata (`recordingOptions`, `cloud_last_updated_at`, `is_deleted`, `is_new`, `config_id`, `os_macro_type`, `transparent_macro_data`) is kept. Unsupported chord, tap-hold, layer, and device-scoped fields are rejected instead of being discarded. `toggle_hotkey` must resolve through `keymap.json`, and `grab: true` refuses any profile with `is_passthrough` bindings. Hardware readiness (`/dev/uinput`, trigger devices, focus probe) is printed separately and does not change `--validate`'s exit code, so valid files pass on a machine with no devices. `--doctor` reports config validity and device readiness, and exits 0 only when the daemon could start.
 
 `SIGINT` and `SIGTERM` shut down cleanly. An optional hotkey in `daemon.json`, `"toggle_hotkey": "KEY_F11"`, suspends and resumes the daemon without stopping it. The event is swallowed and never reaches the macro engine.
 
@@ -148,7 +151,7 @@ Two layers. A daemon config, and a directory of profiles.
 | `toggle_hotkey` | `KEY_*` name from `keymap.json`, or a numeric evdev code |
 | `focus_poll_ms` | focus poll interval for per-app rules |
 | `debounce_ms` | per-binding re-trigger guard |
-| `grab` | `EVIOCGRAB` the trigger devices. They stop reaching the rest of the system. Refused at startup when any binding sets `is_passthrough`, because then the key cannot reach the application. |
+| `grab` | `EVIOCGRAB` the trigger devices. They stop reaching the rest of the system. Refused at startup and by `--validate` when any binding sets `is_passthrough`, because then the key cannot reach the application. |
 
 ### `profiles/<name>.json`
 
@@ -227,14 +230,14 @@ Both are modelled by one `#[repr(u8)]` enum whose discriminants are the wire val
 
 ## Testing
 
-`cargo test` runs 62 tests in the daemon package, including `macro-mcp`, with no root and no devices. The regression suite pins bugs found by running the daemon, not by reading the spec.
+`cargo test` runs 70 tests in the daemon package, including `macro-mcp`, with no root and no devices. The regression suite pins bugs found by running the daemon, not by reading the spec.
 
 - `hotkey_is_matched_in_hid_space_not_evdev_space`. The toggle hotkey resolves in HID usage space, like every other key reference.
 - `synthetic_devices_are_recognised_by_name`. `ydotoold`, `wtype`, and the daemon's own virtual device are excluded from autodiscovery, so injected output cannot feed back in as input.
 - `locked_injector_does_not_hold_the_device_across_a_macro`. The device lock releases between macros, so a long macro cannot block the next one.
 - `gate_key_survives_a_profile_switch`. The toggle hotkey still resolves after a profile swap.
 
-The harness package carries 9 more tests and the studio 23. `cargo test --workspace` runs all 94. The hold-timing command and this machine's table are in [Hold timing](#hold-timing).
+The harness package carries 9 more tests and the studio 26. `cargo test --workspace` runs all 105. The hold-timing command and this machine's table are in [Hold timing](#hold-timing).
 
 ## Compatibility
 

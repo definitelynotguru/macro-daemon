@@ -515,3 +515,95 @@ fn start_plays_the_selected_macro_through_mock_injector() {
     assert!(text.contains("injected"), "{text}");
     assert!(!text.contains("/dev/uinput"), "{text}");
 }
+
+#[test]
+fn unknown_behavior_field_is_rejected_on_load_and_validate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("profiles");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut value = serde_json::to_value(sample_file()).unwrap();
+    value["bindings"][0]["chord"] = serde_json::json!({"keys": [224, 25]});
+    let path = dir.join("chord.json");
+    std::fs::write(&path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+
+    let mut ws = Workspace::new();
+    ws.load_dir(&dir);
+    assert_eq!(
+        ws.profiles.len(),
+        0,
+        "profile with unsupported fields must not load"
+    );
+    let Status::Error(text) = &ws.status else {
+        panic!("expected load error, got {:?}", ws.status);
+    };
+    assert!(text.contains("bindings[0].chord"), "{text}");
+    assert!(
+        text.contains("multi-key chords are not implemented"),
+        "{text}"
+    );
+
+    let err = macro_studio::main_module::validate_one(&path).unwrap_err();
+    let text = format!("{err:#}");
+    assert!(text.contains("bindings[0].chord"), "{text}");
+    assert_eq!(macro_studio::main_module::run_validate(&dir), 1);
+}
+
+#[test]
+fn metadata_profile_loads_saves_and_keeps_metadata() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("profiles");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut value = serde_json::to_value(sample_file()).unwrap();
+    value["profile"]["apps"] = serde_json::json!(["/usr/bin/code"]);
+    value["macros"][0]["recordingOptions"] = serde_json::json!({"timeout": 120});
+    value["macros"][0]["cloud_last_updated_at"] = serde_json::json!("2026-01-01T00:00:00Z");
+    value["macros"][0]["is_new"] = serde_json::json!(1);
+    value["bindings"][0]["config_id"] = serde_json::json!("cfg-1");
+    value["bindings"][0]["os_macro_type"] = serde_json::json!("none");
+    value["bindings"][0]["is_passthrough"] = serde_json::json!(true);
+    let path = dir.join("sample.json");
+    std::fs::write(&path, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+
+    let mut ws = Workspace::new();
+    ws.load_dir(&dir);
+    assert!(matches!(ws.status, Status::Idle), "{:?}", ws.status);
+    ws.select_profile("sample.json");
+    ws.save_open_profile().unwrap();
+
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(saved["profile"]["apps"][0], "/usr/bin/code");
+    assert_eq!(saved["macros"][0]["recordingOptions"]["timeout"], 120);
+    assert_eq!(
+        saved["macros"][0]["cloud_last_updated_at"],
+        "2026-01-01T00:00:00Z"
+    );
+    assert_eq!(saved["macros"][0]["is_new"], 1);
+    assert_eq!(saved["bindings"][0]["config_id"], "cfg-1");
+    assert_eq!(saved["bindings"][0]["os_macro_type"], "none");
+    assert_eq!(saved["bindings"][0]["is_passthrough"], true);
+    macro_studio::main_module::validate_one(&path).unwrap();
+}
+
+#[test]
+fn save_rejects_semantic_error_with_field_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("profiles");
+    write_profile(&dir, "sample.json", &sample_file());
+    let mut ws = Workspace::new();
+    ws.load_dir(&dir);
+    ws.select_profile("sample.json");
+    let path = dir.join("sample.json");
+    let before = std::fs::read(&path).unwrap();
+    ws.open_mut().unwrap().file.bindings[0].macro_id = Some("m-gone".to_string());
+
+    let err = ws.save_open_profile().unwrap_err();
+    let text = format!("{err:#}");
+    assert!(text.contains("bindings[0].macro_id"), "{text}");
+    assert!(text.contains("references missing macro `m-gone`"), "{text}");
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        before,
+        "file stays untouched"
+    );
+}

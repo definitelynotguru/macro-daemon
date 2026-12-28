@@ -212,6 +212,7 @@ impl<'de> Deserialize<'de> for PlaybackType {
 
 /// One `DeviceEvent` record — 12 bytes in the engine (MACRO_SPEC.md §A.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MacroEvent {
     #[serde(rename = "type")]
     pub event_type: EventType,
@@ -259,6 +260,7 @@ fn default_direction() -> i8 {
 
 /// `domains.PlaybackOptions` (MACRO_SPEC.md §A.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PlaybackOptions {
     #[serde(rename = "type")]
     pub playback_type: PlaybackType,
@@ -292,6 +294,7 @@ impl Default for PlaybackOptions {
 
 /// `types.Trigger` (MACRO_SPEC.md §D.2) — the physical control that fires a binding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TriggerData {
     #[serde(rename = "hidCode")]
     pub hid_code: u16,
@@ -338,6 +341,7 @@ fn ser_bool_as_bool<S: Serializer>(v: &bool, s: S) -> Result<S::Ok, S::Error> {
 /// `domains.TransparentMacroData` (MACRO_SPEC.md §D.3) — a single key/button binding that
 /// needs no macro row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TransparentMacroData {
     #[serde(rename = "hidCode")]
     pub hid_code: u16,
@@ -373,6 +377,7 @@ pub fn gate_key(id: Option<&str>, index: usize, hid_code: u16) -> String {
 
 /// `bindings` row (MACRO_SPEC.md §D.1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Binding {
     #[serde(rename = "type")]
     pub binding_type: String,
@@ -421,6 +426,7 @@ fn default_is_new() -> i64 {
 
 /// `macros` row (MACRO_SPEC.md §A.1), with `events` kept structured in memory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Macro {
     pub id: String,
     pub name: String,
@@ -485,6 +491,7 @@ impl Macro {
 
 /// `module_ipc.MacroRecordingOptions` (MACRO_SPEC.md §A.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RecordingOptions {
     pub timeout: i64,
 }
@@ -494,6 +501,7 @@ pub struct RecordingOptions {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProfileMeta {
     pub name: String,
     /// Per-application rule (MACRO_SPEC.md §D.4): applications are matched by
@@ -504,6 +512,7 @@ pub struct ProfileMeta {
 
 /// One `profiles/<name>.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProfileFile {
     #[serde(default = "default_version")]
     pub version: u32,
@@ -521,48 +530,7 @@ fn default_version() -> u32 {
 
 impl ProfileFile {
     pub fn validate(&self) -> Result<()> {
-        if self.version != CONFIG_VERSION {
-            bail!(
-                "profile `{}`: unsupported config version {} (this build speaks {})",
-                self.profile.name,
-                self.version,
-                CONFIG_VERSION
-            );
-        }
-        let mut seen = BTreeMap::new();
-        for m in &self.macros {
-            if m.id.is_empty() {
-                bail!("profile `{}`: macro with empty id", self.profile.name);
-            }
-            if seen.insert(m.id.clone(), ()).is_some() {
-                bail!(
-                    "profile `{}`: duplicate macro id `{}`",
-                    self.profile.name,
-                    m.id
-                );
-            }
-            for ev in &m.events {
-                // Surfaces unknown discriminants at load time instead of at trigger time.
-                EventType::from_code(ev.event_type.as_code())?;
-            }
-        }
-        for b in &self.bindings {
-            if let Some(id) = &b.macro_id {
-                if !self.macros.iter().any(|m| &m.id == id) {
-                    bail!(
-                        "profile `{}`: binding references missing macro `{id}`",
-                        self.profile.name
-                    );
-                }
-            }
-            if b.binding_type == binding_types::CUSTOM_ACTION && b.macro_id.is_none() {
-                bail!(
-                    "profile `{}`: customAction binding without macro_id",
-                    self.profile.name
-                );
-            }
-        }
-        Ok(())
+        crate::preflight::validate_profile(self)
     }
 
     /// Look up a macro that can actually run. Deleted rows stay in the table as tombstones
@@ -587,6 +555,7 @@ fn default_debounce_ms() -> u64 {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DaemonConfig {
     /// evdev nodes to read triggers from.
     #[serde(default)]
@@ -632,9 +601,8 @@ impl DaemonConfig {
     pub fn load(path: &std::path::Path) -> Result<Self> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("reading daemon config {}", path.display()))?;
-        let cfg: DaemonConfig = serde_json::from_str(&text)
-            .with_context(|| format!("parsing daemon config {}", path.display()))?;
-        Ok(cfg)
+        crate::preflight::parse_daemon_config(&text)
+            .with_context(|| format!("parsing daemon config {}", path.display()))
     }
 }
 
@@ -662,16 +630,12 @@ impl ProfileSet {
             }
             let text = std::fs::read_to_string(&path)
                 .with_context(|| format!("reading profile {}", path.display()))?;
-            let mut prof: ProfileFile = serde_json::from_str(&text)
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("unnamed");
+            let prof = crate::preflight::parse_profile_named(&text, Some(stem))
                 .with_context(|| format!("parsing profile {}", path.display()))?;
-            if prof.profile.name.is_empty() {
-                prof.profile.name = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("unnamed")
-                    .to_string();
-            }
-            prof.validate()?;
             profiles.insert(prof.profile.name.clone(), prof);
         }
         if profiles.is_empty() {
