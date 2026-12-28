@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use macro_daemon::config::{EventType, Macro, MacroEvent, ProfileFile, TriggerData};
 use rune::TextEdit;
 
-use crate::persist::{disk_state, write_atomic, DiskState, ProfileLock};
+use crate::persist::{disk_state, resolve_write_path, write_atomic, DiskState, ProfileLock};
 use crate::schema::{
     append_key_event, delete_event, effective_gap_ms, human_trigger, insert_delay_after, key_name,
     move_event, new_macro_id, parse_interval_ms, set_interval_ms, IntervalError, DEFAULT_DELAY_MS,
@@ -219,9 +219,14 @@ impl Workspace {
     fn read_profile(path: &Path) -> Result<ProfileFile> {
         let text =
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        let stem = path.file_stem().and_then(|stem| stem.to_str());
-        macro_daemon::preflight::parse_profile_named(&text, stem)
+        let file_name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+        Self::parse_profile_text(&text, file_name)
             .with_context(|| format!("validating {}", path.display()))
+    }
+
+    fn parse_profile_text(text: &str, file_name: &str) -> Result<ProfileFile> {
+        let stem = Path::new(file_name).file_stem().and_then(|stem| stem.to_str());
+        macro_daemon::preflight::parse_profile_named(text, stem)
     }
 
     fn clear_selection(&mut self) {
@@ -231,6 +236,10 @@ impl Workspace {
 
     pub fn dirty(&self) -> bool {
         self.draft.is_some() || self.profiles.iter().any(|p| p.dirty)
+    }
+
+    pub fn has_conflicts(&self) -> bool {
+        self.profiles.iter().any(|doc| doc.conflict.is_some())
     }
 
     pub fn open(&self) -> Option<&ProfileDoc> {
@@ -1096,7 +1105,7 @@ impl Workspace {
         let Some(file_name) = self.open_profile.clone() else {
             anyhow::bail!("no profile open");
         };
-        let path = self.dir.join(&file_name);
+        let path = resolve_write_path(&self.dir.join(&file_name))?;
         let _lock = ProfileLock::acquire(&path)?;
         let mut conflict = None;
         let mut text = String::new();
@@ -1148,22 +1157,32 @@ impl Workspace {
             return false;
         };
         let path = self.dir.join(&file_name);
-        if !path.exists() {
-            self.profiles.retain(|doc| doc.file_name != file_name);
-            self.draft = None;
-            self.close_picker();
-            self.interval_edit = None;
-            self.interval_draft = TextEdit::default();
-            if self.open_profile.as_deref() == Some(file_name.as_str()) {
-                self.open_profile = self.profiles.first().map(|doc| doc.file_name.clone());
-                self.clear_selection();
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                self.profiles.retain(|doc| doc.file_name != file_name);
+                self.draft = None;
+                self.close_picker();
+                self.interval_edit = None;
+                self.interval_draft = TextEdit::default();
+                if self.open_profile.as_deref() == Some(file_name.as_str()) {
+                    self.open_profile = self.profiles.first().map(|doc| doc.file_name.clone());
+                    self.clear_selection();
+                }
+                self.status = Status::Info(format!(
+                    "{file_name} is no longer on disk; removed it from the workspace"
+                ));
+                return true;
             }
-            self.status = Status::Info(format!(
-                "{file_name} is no longer on disk; removed it from the workspace"
-            ));
-            return true;
-        }
-        let mut file = match Self::read_profile(&path) {
+            Err(err) => {
+                self.status = Status::Error(format!(
+                    "cannot reload {file_name}: reading {}: {err}",
+                    path.display()
+                ));
+                return false;
+            }
+        };
+        let mut file = match Self::parse_profile_text(&text, &file_name) {
             Ok(file) => file,
             Err(err) => {
                 self.status = Status::Error(format!("cannot reload {file_name}: {err:#}"));

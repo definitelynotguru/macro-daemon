@@ -1061,3 +1061,115 @@ fn removed_profile_conflict_title_and_overwrite_recovery() {
         serde_json::from_str(&std::fs::read_to_string(dir.join("hold.json")).unwrap()).unwrap();
     assert_eq!(saved.macro_by_id("m-hold").unwrap().events[1].extra_data, 250);
 }
+
+fn multi_profile(profile_name: &str, entries: &[(&str, &str, u16)]) -> String {
+    let macros: Vec<serde_json::Value> = entries
+        .iter()
+        .map(|(id, name, _)| {
+            serde_json::json!({
+                "id": id,
+                "name": name,
+                "events": [
+                    { "type": 2, "page": 1, "code": 8, "extraData": 1, "timestamp": 0 },
+                    { "type": 2, "page": 1, "code": 8, "extraData": 0, "timestamp": 0 }
+                ]
+            })
+        })
+        .collect();
+    let bindings: Vec<serde_json::Value> = entries
+        .iter()
+        .map(|(id, _, trigger)| {
+            serde_json::json!({
+                "type": "customAction",
+                "id": format!("b-{id}"),
+                "macro_id": id,
+                "trigger_data": { "hidCode": trigger, "page": 1, "type": 2, "direction": 1 },
+                "playback_options_data": { "type": 0, "num_repeat": 1, "repeat_delay": 15 }
+            })
+        })
+        .collect();
+    serde_json::to_string_pretty(&serde_json::json!({
+        "version": 1,
+        "profile": { "name": profile_name, "apps": [] },
+        "macros": macros,
+        "bindings": bindings
+    }))
+    .unwrap()
+}
+
+fn two_profiles() -> (tempfile::TempDir, PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("profiles");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("a.json"),
+        multi_profile("a", &[("m-alpha", "alpha", 64), ("m-zeta", "zeta", 65)]),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("b.json"),
+        multi_profile("b", &[("m-beta", "beta", 66)]),
+    )
+    .unwrap();
+    (tmp, dir)
+}
+
+#[test]
+fn revert_clears_a_clean_profile_conflict() {
+    let (_tmp, dir) = temp_profiles(SEQ_EVENTS);
+    let mut rt = runtime_for(&dir);
+    add_external_hold(&dir);
+    click(&mut rt, "save");
+    assert!(rt.state.save_conflict().is_some());
+    assert!(!rt.state.dirty());
+
+    click(&mut rt, "revert");
+    assert!(rt.state.save_conflict().is_none());
+    assert!(rt
+        .elements()
+        .iter()
+        .all(|el| el.exiting || el.key.as_deref() != Some("conflict")));
+    assert_eq!(status_text(&rt), "reverted");
+}
+
+#[test]
+fn reload_after_macro_removal_keeps_profile_and_confirmation() {
+    let (_tmp, dir) = two_profiles();
+    let mut rt = runtime_for(&dir);
+    assert_eq!(rt.state.open_profile.as_deref(), Some("a.json"));
+    assert_eq!(rt.state.selected_macro.as_deref(), Some("m-alpha"));
+
+    std::fs::write(
+        dir.join("a.json"),
+        multi_profile("a", &[("m-zeta", "zeta", 65)]),
+    )
+    .unwrap();
+    click(&mut rt, "save");
+    assert!(rt.state.save_conflict().is_some());
+
+    click(&mut rt, "conflict-reload");
+    assert!(rt.state.save_conflict().is_none());
+    assert_eq!(rt.state.open_profile.as_deref(), Some("a.json"));
+    assert_eq!(rt.state.selected_macro.as_deref(), Some("m-zeta"));
+    assert_eq!(status_text(&rt), "Reloaded a.json from disk");
+}
+
+#[test]
+fn revert_clears_a_conflict_recorded_on_another_profile() {
+    let (_tmp, dir) = two_profiles();
+    let mut rt = runtime_for(&dir);
+    click(&mut rt, "row/b.json/m-beta");
+    assert_eq!(rt.state.open_profile.as_deref(), Some("b.json"));
+    let external = multi_profile("b", &[("m-beta", "beta", 66), ("m-gamma", "gamma", 67)]);
+    std::fs::write(dir.join("b.json"), external).unwrap();
+    click(&mut rt, "save");
+    assert!(rt.state.save_conflict().is_some());
+    assert!(!rt.state.dirty());
+
+    click(&mut rt, "row/a.json/m-alpha");
+    assert!(rt.state.save_conflict().is_none());
+    assert!(rt.state.has_conflicts());
+    click(&mut rt, "revert");
+    assert!(!rt.state.has_conflicts());
+    assert_eq!(status_text(&rt), "reverted");
+}

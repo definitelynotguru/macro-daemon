@@ -73,9 +73,12 @@ The window title is `Macro Editor`. The view is one function of `Workspace`, not
 
 ## Round-trip discipline
 
-Every save: take the `.name.lock` shared with `macro-mcp`, compare the parsed disk profile
-with `baseline`, validate, serialize `ProfileFile` to JSON text, write a temporary part file,
-sync, and rename it over the target, then set `baseline` to the written file. When disk
+Every save: take the `.name.lock` shared with `macro-mcp` (owner token, identity-checked
+stale takeover), compare the parsed disk profile with `baseline`, validate, serialize
+`ProfileFile` to JSON text, write a temporary part file, sync, and rename it over the
+target, then set `baseline` to the written file. Symlinked profiles resolve to their target
+before locking and writing, and an existing file's permission bits are restored on the
+temporary file before replacement. When disk
 differs semantically or the file is gone, SAVE records `SaveConflict`, keeps dirty edits in
 memory, and writes nothing. `OVERWRITE` is the explicit force-save; `RELOAD` reads that one
 profile from disk, clears its conflict and dirty state, and keeps other profiles' unsaved

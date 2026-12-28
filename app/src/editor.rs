@@ -677,7 +677,7 @@ fn arrow(down: bool) -> El {
 }
 
 fn bottom_bar(ws: &Workspace) -> El {
-    let dirty = ws.dirty() || ws.save_conflict().is_some();
+    let dirty = ws.dirty() || ws.has_conflicts();
     row()
         .key("bottom")
         .w_full()
@@ -781,21 +781,35 @@ fn overwrite_conflict(ws: &mut Workspace) {
 
 fn reload_conflict(ws: &mut Workspace) {
     let had_conflict = ws.save_conflict().is_some();
+    let open = ws.open_profile.clone();
     if !ws.reload_open_profile() {
         return;
     }
-    if !had_conflict {
+    if !had_conflict || ws.selected().is_some() {
         return;
     }
-    if ws.selected_draft().is_none() && ws.selected().is_none() && ws.open_profile.is_some() {
-        select_opening(ws);
+    let message = match &ws.status {
+        Status::Info(text) => Some(text.clone()),
+        _ => None,
+    };
+    let entries = ws.entries();
+    let fallback = entries
+        .iter()
+        .find(|entry| Some(&entry.file_name) == open.as_ref())
+        .or_else(|| entries.first())
+        .cloned();
+    if let Some(entry) = fallback {
+        ws.select_entry(&entry.file_name, &entry.id);
+        if let Some(message) = message {
+            ws.status = Status::Info(message);
+        }
     }
 }
 
 fn revert_edits(ws: &mut Workspace) {
     ws.cancel_interval_edit();
     ws.cancel_picker();
-    if !ws.dirty() && ws.save_conflict().is_none() {
+    if !ws.dirty() && !ws.has_conflicts() {
         return;
     }
     let selected = ws.selected_macro.clone();
