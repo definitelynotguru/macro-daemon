@@ -17,6 +17,7 @@ pub fn main() {
         ..AppSpec::new("Macro Editor", (1080.0, 640.0), init_state, view)
     };
     spec.poll = Some(crate::workspace::poll_interval_edit);
+    spec.on_key = Some(crate::editor::handle_shortcut);
     rune::run(spec);
 }
 
