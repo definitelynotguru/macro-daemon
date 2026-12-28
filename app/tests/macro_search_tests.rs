@@ -51,6 +51,7 @@ fn binding_for(macro_id: &str, hid: u16) -> Binding {
         os_macro_type: String::new(),
         transparent_macro_data: None,
         is_passthrough: false,
+        device: None,
     }
 }
 
