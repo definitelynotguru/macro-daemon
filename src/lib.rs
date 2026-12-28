@@ -23,13 +23,15 @@ pub mod readiness;
 pub mod runtime;
 pub mod trigger;
 
+pub use clock::CancelToken;
 pub use config::{
     Binding, DaemonConfig, EventType, Macro, MacroEvent, PlaybackOptions, PlaybackType,
     ProfileFile, ProfileSet, RecordingOptions, TransparentMacroData, TriggerData,
 };
 pub use engine::{plan_offsets, unmatched_presses, PressKind, RunStats, Runner, UnmatchedPress};
 pub use inject::{
-    Injector, LockedInjector, MockInjector, RunInjector, SharedInjector, UinputInjector, WheelAxis,
+    Injector, LockedInjector, MockInjector, RunClosed, RunInjector, SharedInjector, UinputInjector,
+    WheelAxis,
 };
 pub use keymap::Keymap;
 pub use preflight::Finding;
