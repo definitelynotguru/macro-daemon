@@ -131,6 +131,7 @@ Error: /dev/uinput does not exist.
 
 ```bash
 macro-daemon --init                # create starter daemon.json and profiles/default.json
+macro-daemon --key "Numpad 4"      # look up a key's HID usage and evdev code, then exit
 macro-daemon                       # uses ./daemon.json if present
 macro-daemon --config /etc/macro-daemon/daemon.json
 macro-daemon --list-devices        # what can be read
@@ -142,6 +143,21 @@ macro-daemon --dry-run             # real triggers, logged injections, no /dev/u
 ```
 
 `--init` creates a starter `daemon.json` and `profiles/default.json` in the current directory. The profile contains one `Keypad 4` binding (HID 92) that holds `E` for 400 ms, and `--trace default:m-hold-e` prints its plan. Pass `--config` and `--profiles` to write to other paths. Paths are relative to the current directory. The command validates the generated files through the same preflight as `--validate`. If either target exists, including a dangling symlink, or if a target directory path crosses a symlink, `--init` exits nonzero and leaves every path unchanged. It also refuses when the profiles directory is not a directory or when an existing profile would collide with the starter profile. `--init` never starts the daemon or touches input devices. After it, run `macro-daemon --validate` to inspect the generated setup, or pass `--config <path>` if the config is not `./daemon.json`.
+
+### Key lookup
+
+`--key` (alias `--lookup-key`) searches the embedded keymap and exits. It does not read `daemon.json`, profiles, or input devices.
+
+```bash
+macro-daemon --key "Numpad 4"   # Keypad 4: hid=0x5c (92), page=1, evdev=KEY_KP4 (75)
+macro-daemon --key 4            # 4: hid=0x21 (33), page=1, evdev=KEY_4 (5)
+macro-daemon --key E            # E: hid=0x08 (8), page=1, evdev=KEY_E (18)
+macro-daemon --key LeftCtrl     # LeftControl: hid=0xe0 (224), page=1, evdev=KEY_LEFTCTRL (29)
+macro-daemon --key 0x42         # F9: hid=0x42 (66), page=1, evdev=KEY_F9 (67)
+macro-daemon --key Ctrl         # exits 1, listing LeftControl and RightControl
+```
+
+The `hid` field shows the HID usage in hex with its decimal `hidCode` in parentheses. `Numpad` is accepted as an alias for `Keypad`, so `Numpad 4`, `Keypad 4`, `KP4`, and `KEY_KP4` resolve to the keypad key. `4` resolves to the top row. Modifier spellings such as `Left Ctrl`, `LeftControl`, `L Ctrl`, and `KEY_LEFTCTRL` resolve to the same left-side key. A query that matches several keys, such as `Ctrl` or `Shift`, lists every candidate and exits 1. A query that matches no key, including a HID usage that is not in the embedded keymap, exits 1 with the supported forms. `Return`, `Escape`, `Spacebar`, and `Keypad /` resolve by keycap label or evdev name.
 
 `--validate` runs the same semantic checks as startup. Unknown fields in `daemon.json` or a profile fail with their JSON path and a suggested fix. Explicitly supported metadata (`recordingOptions`, `cloud_last_updated_at`, `is_deleted`, `is_new`, `config_id`, `os_macro_type`, `transparent_macro_data`) is kept. Unsupported chord, tap-hold, layer, and device-scoped fields are rejected instead of being discarded. `toggle_hotkey` must resolve through `keymap.json`, and `grab: true` refuses any profile with `is_passthrough` bindings. Hardware readiness (`/dev/uinput`, trigger devices, focus probe) is printed separately and does not change `--validate`'s exit code, so valid files pass on a machine with no devices. With `grab: true`, the trigger check also probes the exclusive grab and releases it. `--doctor` reports config validity and device readiness, and exits 0 only when the daemon could start.
 
