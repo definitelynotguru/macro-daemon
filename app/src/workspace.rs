@@ -174,6 +174,7 @@ impl Workspace {
     }
 
     pub fn load_dir(&mut self, dir: &Path) {
+        self.recording = None;
         self.dir = dir.to_path_buf();
         self.interval_edit = None;
         self.interval_draft = TextEdit::default();
@@ -346,6 +347,7 @@ impl Workspace {
         if !self.commit_interval_edit() {
             return;
         }
+        self.recording = None;
         self.draft = None;
         self.close_picker();
         self.open_profile = Some(file_name.to_string());
@@ -366,6 +368,7 @@ impl Workspace {
         if !self.commit_interval_edit() {
             return;
         }
+        self.recording = None;
         self.draft = None;
         self.close_picker();
         self.selected_macro = Some(id.to_string());
@@ -415,6 +418,7 @@ impl Workspace {
             id = format!("{base}-{suffix}");
             suffix += 1;
         }
+        self.recording = None;
         self.draft = Some(MacroDraft {
             id: id.clone(),
             name: "new-macro".to_string(),
@@ -889,6 +893,7 @@ impl Workspace {
             doc.file.bindings.push(binding);
         }
         doc.dirty = true;
+        self.recording = None;
         self.draft = None;
         self.close_picker();
         self.selected_macro = Some(new_id);
@@ -900,6 +905,7 @@ impl Workspace {
         if !self.commit_interval_edit() {
             return;
         }
+        self.recording = None;
         if self.draft.as_ref().is_some_and(|draft| draft.id == id) {
             self.draft = None;
             self.close_picker();
@@ -1538,6 +1544,7 @@ impl Workspace {
     }
 
     pub fn reload_open_profile(&mut self) -> bool {
+        self.recording = None;
         let Some(file_name) = self.open_profile.clone() else {
             self.status = Status::Error("no profile open".to_string());
             return false;

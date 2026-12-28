@@ -102,7 +102,9 @@ milliseconds. Applying the take replaces the selected macro's events (dirty) or 
 events (materializing once its trigger exists), so interval chips, START planning, TRIM,
 validation, SAVE, and stale-save checks stay on the existing path with no persistence changes.
 A fresh take is already tight, so TRIM is enabled only for boundary delays or a leading
-timestamp offset.
+timestamp offset. Loading or reloading the workspace, reloading the open profile, or selecting
+another profile or macro invalidates an active take, and the conflict bar is hidden while
+recording, so a stale take or RELOAD cannot overwrite freshly loaded disk state.
 
 ## Round-trip discipline
 

@@ -167,8 +167,10 @@ fn stage(ws: &Workspace) -> El {
         .padding(16.0)
         .gap(10.0)
         .child(heading(ws));
-    if let Some(conflict) = ws.save_conflict() {
-        layout = layout.child(conflict_bar(conflict));
+    if ws.recording.is_none() {
+        if let Some(conflict) = ws.save_conflict() {
+            layout = layout.child(conflict_bar(conflict));
+        }
     }
     layout.child(canvas(ws)).child(bottom_bar(ws))
 }

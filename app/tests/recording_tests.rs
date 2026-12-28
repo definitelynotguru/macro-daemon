@@ -490,6 +490,72 @@ fn repeats_and_unsupported_keys_do_not_enter_the_take() {
 }
 
 #[test]
+fn reload_invalidates_active_recording_without_overwriting_loaded_state() {
+    let (_tmp, dir) = fixture(SEQ_EVENTS);
+    let external = hold_profile(SEQ_EVENTS).replace("400", "300");
+    let mut rt = runtime_for(&dir);
+    std::fs::write(dir.join("hold.json"), &external).unwrap();
+    click(&mut rt, "save");
+    assert!(rt.state.save_conflict().is_some());
+
+    click(&mut rt, "record");
+    assert!(rt.state.recording.is_some());
+    assert!(
+        !rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("conflict") && !e.exiting),
+        "conflict bar is hidden while recording"
+    );
+    send_key(&mut rt, PhysicalKeyCode::KeyE, true, 0.2);
+
+    assert!(rt.state.reload_open_profile());
+    rt.frame(0.05);
+    assert!(rt.state.recording.is_none());
+    assert!(rt.state.save_conflict().is_none());
+    assert!(!rt.state.dirty());
+    let loaded = vec![
+        MacroEvent::key(8, true),
+        MacroEvent::delay(300),
+        MacroEvent::key(8, false),
+    ];
+    assert_eq!(rt.state.selected().unwrap().events, loaded);
+
+    rt.window_focus(false);
+    rt.frame(0.05);
+    assert_eq!(
+        rt.state.selected().unwrap().events,
+        loaded,
+        "focus loss after reload must not apply the discarded take"
+    );
+    assert!(!rt.state.dirty());
+    assert_eq!(
+        std::fs::read_to_string(dir.join("hold.json")).unwrap(),
+        external
+    );
+
+    rt.window_focus(true);
+    rt.frame(0.5);
+    click(&mut rt, "record");
+    assert!(rt.state.recording.is_some());
+    send_key(&mut rt, PhysicalKeyCode::KeyE, true, 0.2);
+    rt.state.reload();
+    rt.frame(0.05);
+    assert!(rt.state.recording.is_none());
+    assert!(!rt.state.dirty());
+    let macro_def = rt
+        .state
+        .profiles
+        .iter()
+        .find_map(|doc| doc.file.macro_by_id("m-hold"))
+        .unwrap();
+    assert_eq!(macro_def.events, loaded);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("hold.json")).unwrap(),
+        external
+    );
+}
+
+#[test]
 fn recorded_take_respects_stale_save_conflict_and_overwrite() {
     let (_tmp, dir) = fixture(SEQ_EVENTS);
     let mut rt = runtime_for(&dir);
@@ -877,6 +943,46 @@ fn trim_timestamped_mixed_timing_does_not_enable_ignored_delay() {
 }
 
 #[test]
+fn trim_boundary_delay_holding_the_only_timestamp_clears_inner_delay() {
+    let events = r#"
+        { "type": 4, "page": 0, "code": 0, "extraData": 100, "timestamp": 50 },
+        { "type": 2, "page": 1, "code": 8, "extraData": 1, "timestamp": 0 },
+        { "type": 4, "page": 0, "code": 0, "extraData": 400, "timestamp": 0 },
+        { "type": 2, "page": 1, "code": 8, "extraData": 0, "timestamp": 0 }
+    "#;
+    let (_tmp, dir) = fixture(events);
+    let mut rt = runtime_for(&dir);
+    assert!(rt.state.can_trim_selected());
+    assert_eq!(
+        effective_gap_ms(&rt.state.selected().unwrap().events, 3),
+        Some(0)
+    );
+    click(&mut rt, "start");
+    assert!(
+        status_text(&rt).contains("2 injected, 0 planned ms"),
+        "{}",
+        status_text(&rt)
+    );
+
+    click(&mut rt, "trim");
+    assert_eq!(status_text(&rt), "trimmed boundary delays");
+    let events = rt.state.selected().unwrap().events.clone();
+    assert_eq!(events.len(), 3);
+    assert!(events.iter().all(|event| event.timestamp == 0));
+    assert_eq!(events[1].event_type, EventType::Delay);
+    assert_eq!(events[1].extra_data, 0);
+    assert_eq!(effective_gap_ms(&events, 2), Some(0));
+    assert!(rt.state.dirty());
+    assert!(!rt.state.can_trim_selected());
+    click(&mut rt, "start");
+    assert!(
+        status_text(&rt).contains("2 injected, 0 planned ms"),
+        "{}",
+        status_text(&rt)
+    );
+}
+
+#[test]
 fn trim_helpers_only_touch_leading_and_trailing_dead_air() {
     let mut empty = Vec::new();
     assert!(!trim_events(&mut empty));
@@ -896,6 +1002,32 @@ fn trim_helpers_only_touch_leading_and_trailing_dead_air() {
     assert!(!can_trim_events(&tight));
     assert!(!trim_events(&mut tight));
     assert_eq!(tight, copy);
+
+    let mut leading_delay = MacroEvent::delay(100);
+    leading_delay.timestamp = 50;
+    let mut drop_lead = vec![
+        leading_delay,
+        MacroEvent::key(8, true),
+        MacroEvent::delay(400),
+        MacroEvent::key(8, false),
+    ];
+    assert!(trim_events(&mut drop_lead));
+    assert_eq!(drop_lead.len(), 3);
+    assert_eq!(drop_lead[1].extra_data, 0);
+    assert_eq!(effective_gap_ms(&drop_lead, 2), Some(0));
+
+    let mut trailing_delay = MacroEvent::delay(100);
+    trailing_delay.timestamp = 50;
+    let mut drop_trail = vec![
+        MacroEvent::key(8, true),
+        MacroEvent::delay(400),
+        MacroEvent::key(8, false),
+        trailing_delay,
+    ];
+    assert!(trim_events(&mut drop_trail));
+    assert_eq!(drop_trail.len(), 3);
+    assert_eq!(drop_trail[1].extra_data, 0);
+    assert_eq!(effective_gap_ms(&drop_trail, 2), Some(0));
 
     let mut press = MacroEvent::key(8, true);
     press.timestamp = 100;
