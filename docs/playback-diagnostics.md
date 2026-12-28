@@ -101,6 +101,42 @@ one `{"ok":false,"error":"..."}` object on stdout and exits nonzero. In JSON
 mode, engine warnings go to stderr, so stdout stays one JSON object.
 `--execute` and `--json` require `--trace`.
 
+### Stop a run mid-playback
+
+Add `--cancel-after-ms MS` to `--trace --execute` to request a stop while the
+macro runs. The stop uses the same `CancelToken` as daemon disable, reload,
+profile switch, and shutdown. The option requires `--trace` and `--execute`. If
+the macro finishes before the requested stop time, the run completes normally.
+
+Measured on 2026-12-29 on a 4-vCPU Linux machine against a saved 250 ms hold
+from [editor-to-playback.md](editor-to-playback.md), requesting a stop after
+100 ms:
+
+```text
+stop request: +100ms (cancels waits and releases held inputs)
+...
+observed engine (wall clock at Injector call boundary; MockInjector, not /dev/uinput):
+  run1 event 0 (macro event 0, planned +0ms) observed +0.002ms  KEY_E (18) down
+  run1 event 1 (cleanup release) observed +100.230ms  KEY_E (18) up
+  stop request observed at +100.176ms
+  cleanup release latency 0.054ms after stop request
+  hold KEY_E (18): observed 100.228 ms
+  total elapsed 100.357 ms, iterations 0, injected 1, skipped 0, cancelled true
+  held keys at completion: none
+```
+
+The JSON object carries `"cancel_after_ms":100`, the observed time of the stop
+request (`"cancel_requested_ms"`), `"cleanup_latency_ms"` (cleanup release time
+minus stop request time), and the same engine observation. The stop request
+runs on a timer thread, so `cancel_requested_ms` includes timer wake jitter;
+`cleanup_latency_ms` is the release response after `cancel()` runs. If the macro
+finishes before the timer fires, the run completes normally with `cancelled`
+false. A cleanup release has `"plan_index":null` and `"planned_offset_ms":null`;
+its completed hold has `"planned_hold_ms":null`. `injected` counts only plan
+events, so it is 1 for a hold stopped before its release. The run emits no new
+press after the stop and `held_at_end` is empty when every cleanup release
+succeeds.
+
 A completed observation retains up to 512 observed events and 512 completed
 holds; `events_total` and `holds_total` keep the exact counts, and `injected`,
 `iterations`, and `skipped` remain aggregate counters. A long looping macro
