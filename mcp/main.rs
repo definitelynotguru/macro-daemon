@@ -7,6 +7,8 @@ use serde_json::{json, Value};
 
 mod tools;
 
+const PROTOCOL_VERSION: &str = "2024-11-05";
+
 fn main() {
     if let Err(err) = serve() {
         eprintln!("macro-mcp: {err:#}");
@@ -89,7 +91,7 @@ fn dispatch(message: &Value, wire: Wire) {
         return;
     };
     let result = match method {
-        "initialize" => Ok(initialize(message)),
+        "initialize" => Ok(initialize()),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(tool_list()),
         "tools/call" => tool_call(message),
@@ -105,18 +107,9 @@ fn dispatch(message: &Value, wire: Wire) {
     write_message(&response, wire);
 }
 
-fn initialize(message: &Value) -> Value {
-    let requested = message
-        .pointer("/params/protocolVersion")
-        .and_then(Value::as_str)
-        .unwrap_or("2024-11-05");
-    let version = if requested.is_empty() {
-        "2024-11-05"
-    } else {
-        requested
-    };
+fn initialize() -> Value {
     json!({
-        "protocolVersion": version,
+        "protocolVersion": PROTOCOL_VERSION,
         "capabilities": { "tools": {} },
         "serverInfo": {
             "name": "macro-daemon-mcp",
@@ -125,64 +118,174 @@ fn initialize(message: &Value) -> Value {
     })
 }
 
+#[derive(Clone, Copy)]
+enum ArgKind {
+    String,
+    Bool,
+    Integer { min: u64, max: u64 },
+}
+
+struct ArgSpec {
+    name: &'static str,
+    kind: ArgKind,
+    required: bool,
+    description: &'static str,
+}
+
+struct ToolSpec {
+    name: &'static str,
+    description: &'static str,
+    args: &'static [ArgSpec],
+}
+
+const RESOLVE_KEY_ARGS: &[ArgSpec] = &[ArgSpec {
+    name: "name",
+    kind: ArgKind::String,
+    required: true,
+    description: "Key name such as E, Numpad 4, KEY_KP4, or KP4.",
+}];
+
+const BIND_HOLD_ARGS: &[ArgSpec] = &[
+    ArgSpec {
+        name: "profiles_dir",
+        kind: ArgKind::String,
+        required: true,
+        description: "Profiles directory containing <profile>.json.",
+    },
+    ArgSpec {
+        name: "profile",
+        kind: ArgKind::String,
+        required: true,
+        description: "Profile file stem. The written profile.name matches this name.",
+    },
+    ArgSpec {
+        name: "trigger",
+        kind: ArgKind::String,
+        required: true,
+        description: "Trigger key name, resolved through the embedded keymap.",
+    },
+    ArgSpec {
+        name: "hold_key",
+        kind: ArgKind::String,
+        required: true,
+        description: "Key held by the macro, resolved through the embedded keymap.",
+    },
+    ArgSpec {
+        name: "hold_ms",
+        kind: ArgKind::Integer { min: 0, max: 60_000 },
+        required: true,
+        description: "Hold duration in milliseconds.",
+    },
+    ArgSpec {
+        name: "replace",
+        kind: ArgKind::Bool,
+        required: false,
+        description: "Replace a different binding already on the trigger. Without it, a conflict is an error.",
+    },
+    ArgSpec {
+        name: "preview",
+        kind: ArgKind::Bool,
+        required: false,
+        description: "Return the proposed file, old binding, new events, affected macros, and a preview_token without writing. A conflicting binding reports requires_replace and the replacement plan; preview with replace:true for a confirmable token.",
+    },
+    ArgSpec {
+        name: "preview_token",
+        kind: ArgKind::String,
+        required: false,
+        description: "Token from a preview without requires_replace. Rejected as stale if the file bytes or request changed.",
+    },
+];
+
+const VALIDATE_ARGS: &[ArgSpec] = &[ArgSpec {
+    name: "profiles_dir",
+    kind: ArgKind::String,
+    required: true,
+    description: "Profiles directory to load and validate as one set.",
+}];
+
+const HOLD_PROOF_ARGS: &[ArgSpec] = &[
+    ArgSpec {
+        name: "hold_ms",
+        kind: ArgKind::Integer {
+            min: 0,
+            max: 60_000,
+        },
+        required: true,
+        description: "Target hold duration in milliseconds.",
+    },
+    ArgSpec {
+        name: "iters",
+        kind: ArgKind::Integer { min: 1, max: 30 },
+        required: true,
+        description: "Number of engine iterations to run.",
+    },
+];
+
+const TOOLS: &[ToolSpec] = &[
+    ToolSpec {
+        name: "resolve_key",
+        description: "Resolve a key name through the daemon keymap. Accepts E, Numpad 4, KEY_KP4, and KP4. Unknown names are an error, not a guess.",
+        args: RESOLVE_KEY_ARGS,
+    },
+    ToolSpec {
+        name: "bind_hold",
+        description: "Write or update one profile so a trigger press plays a macro that holds another key for hold_ms milliseconds. The file is the daemon's ProfileFile JSON. Use preview:true to inspect the proposed file, old binding, new events, and affected macros before writing. Replacing a different binding on the same trigger requires replace:true. Pass preview_token from a preview to reject stale state.",
+        args: BIND_HOLD_ARGS,
+    },
+    ToolSpec {
+        name: "validate",
+        description: "Load every profile in a directory the way macro-daemon --validate does. Fails when ProfileSet::load_dir fails, including duplicate internal profile names.",
+        args: VALIDATE_ARGS,
+    },
+    ToolSpec {
+        name: "hold_proof",
+        description: "Run a hold through the daemon engine and return min, median, and max. Engine-level only. This does not inject through /dev/uinput.",
+        args: HOLD_PROOF_ARGS,
+    },
+];
+
 fn tool_list() -> Value {
-    json!({
-        "tools": [
-            {
-                "name": "resolve_key",
-                "description": "Resolve a key name through the daemon keymap. Accepts E, Numpad 4, KEY_KP4, and KP4. Unknown names are an error, not a guess.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "name": { "type": "string" }
-                    },
-                    "required": ["name"],
-                    "additionalProperties": false
+    let tools: Vec<Value> = TOOLS
+        .iter()
+        .map(|tool| {
+            let mut properties = serde_json::Map::new();
+            let mut required = Vec::new();
+            for arg in tool.args {
+                let mut property = serde_json::Map::new();
+                match arg.kind {
+                    ArgKind::String => {
+                        property.insert("type".to_string(), json!("string"));
+                    }
+                    ArgKind::Bool => {
+                        property.insert("type".to_string(), json!("boolean"));
+                    }
+                    ArgKind::Integer { min, max } => {
+                        property.insert("type".to_string(), json!("integer"));
+                        property.insert("minimum".to_string(), json!(min));
+                        property.insert("maximum".to_string(), json!(max));
+                    }
                 }
-            },
-            {
-                "name": "bind_hold",
-                "description": "Write or update one profile so a trigger press plays a macro that holds another key for hold_ms milliseconds. The file is the daemon's ProfileFile JSON.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "profiles_dir": { "type": "string" },
-                        "profile": { "type": "string" },
-                        "trigger": { "type": "string" },
-                        "hold_key": { "type": "string" },
-                        "hold_ms": { "type": "integer", "minimum": 0, "maximum": 60000 }
-                    },
-                    "required": ["profiles_dir", "profile", "trigger", "hold_key", "hold_ms"],
-                    "additionalProperties": false
+                if !arg.description.is_empty() {
+                    property.insert("description".to_string(), json!(arg.description));
                 }
-            },
-            {
-                "name": "validate",
-                "description": "Load every profile in a directory the way macro-daemon --validate does. Fails when ProfileSet::load_dir fails.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "profiles_dir": { "type": "string" }
-                    },
-                    "required": ["profiles_dir"],
-                    "additionalProperties": false
-                }
-            },
-            {
-                "name": "hold_proof",
-                "description": "Run a hold through the daemon engine and return min, median, and max. Engine-level only. This does not inject through /dev/uinput.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "hold_ms": { "type": "integer", "minimum": 0, "maximum": 60000 },
-                        "iters": { "type": "integer", "minimum": 1, "maximum": 30 }
-                    },
-                    "required": ["hold_ms", "iters"],
-                    "additionalProperties": false
+                properties.insert(arg.name.to_string(), Value::Object(property));
+                if arg.required {
+                    required.push(json!(arg.name));
                 }
             }
-        ]
-    })
+            json!({
+                "name": tool.name,
+                "description": tool.description,
+                "inputSchema": {
+                    "type": "object",
+                    "properties": Value::Object(properties),
+                    "required": required,
+                    "additionalProperties": false
+                }
+            })
+        })
+        .collect();
+    json!({ "tools": tools })
 }
 
 fn tool_call(message: &Value) -> Result<Value, Value> {
@@ -196,11 +299,15 @@ fn tool_call(message: &Value) -> Result<Value, Value> {
         .unwrap_or_else(|| json!({}));
     match dispatch_tool(name, &arguments) {
         Ok(value) => Ok(tool_result(&value, false)),
-        Err(err) => Ok(tool_result(&json!(err.to_string()), true)),
+        Err(err) => Ok(tool_result(&json!(format!("{err:#}")), true)),
     }
 }
 
 fn dispatch_tool(name: &str, arguments: &Value) -> Result<Value> {
+    let Some(tool) = TOOLS.iter().find(|tool| tool.name == name) else {
+        bail!("unknown tool {name}");
+    };
+    validate_arguments(tool, arguments)?;
     match name {
         "resolve_key" => call_resolve(arguments),
         "bind_hold" => call_bind(arguments),
@@ -208,6 +315,57 @@ fn dispatch_tool(name: &str, arguments: &Value) -> Result<Value> {
         "hold_proof" => call_proof(arguments),
         other => bail!("unknown tool {other}"),
     }
+}
+
+fn validate_arguments(tool: &ToolSpec, arguments: &Value) -> Result<()> {
+    let Some(object) = arguments.as_object() else {
+        bail!("{} arguments must be a JSON object", tool.name);
+    };
+    for key in object.keys() {
+        if !tool.args.iter().any(|arg| arg.name == key) {
+            let allowed: Vec<&str> = tool.args.iter().map(|arg| arg.name).collect();
+            bail!(
+                "unknown argument `{key}` for {} (allowed: {})",
+                tool.name,
+                allowed.join(", ")
+            );
+        }
+    }
+    for arg in tool.args {
+        match object.get(arg.name) {
+            None if arg.required => bail!("{} requires argument `{}`", tool.name, arg.name),
+            None => {}
+            Some(value) => validate_arg(tool.name, arg, value)?,
+        }
+    }
+    Ok(())
+}
+
+fn validate_arg(tool: &str, arg: &ArgSpec, value: &Value) -> Result<()> {
+    match arg.kind {
+        ArgKind::String if !value.is_string() => {
+            bail!("{tool} argument `{}` must be a string", arg.name);
+        }
+        ArgKind::Bool if !value.is_boolean() => {
+            bail!("{tool} argument `{}` must be a boolean", arg.name);
+        }
+        ArgKind::Integer { min, max } => {
+            let Some(number) = value.as_u64() else {
+                bail!(
+                    "{tool} argument `{}` must be an integer from {min} to {max}",
+                    arg.name
+                );
+            };
+            if number < min || number > max {
+                bail!(
+                    "{tool} argument `{}` must be between {min} and {max}, got {number}",
+                    arg.name
+                );
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn call_resolve(arguments: &Value) -> Result<Value> {
@@ -227,7 +385,17 @@ fn call_bind(arguments: &Value) -> Result<Value> {
         trigger: required_string(arguments, "trigger")?,
         hold_key: required_string(arguments, "hold_key")?,
         hold_ms,
+        replace: optional_bool(arguments, "replace"),
+        preview: optional_bool(arguments, "preview"),
+        preview_token: arguments
+            .get("preview_token")
+            .and_then(Value::as_str)
+            .map(str::to_string),
     })
+}
+
+fn optional_bool(arguments: &Value, key: &str) -> bool {
+    arguments.get(key).and_then(Value::as_bool).unwrap_or(false)
 }
 
 fn call_validate(arguments: &Value) -> Result<Value> {
