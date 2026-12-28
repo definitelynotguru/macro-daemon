@@ -281,8 +281,12 @@ impl<'a> Runner<'a> {
                 }
                 Err(error) => {
                     // A stop barrier can close the run's injector while an event is in flight;
-                    // that is the requested stop, not an injector failure.
-                    if self.cancel.is_cancelled() {
+                    // that is the requested stop, not a device failure.
+                    if self.cancel.is_cancelled()
+                        && error
+                            .chain()
+                            .any(|cause| cause.is::<crate::inject::RunClosed>())
+                    {
                         stopped = true;
                         break;
                     }

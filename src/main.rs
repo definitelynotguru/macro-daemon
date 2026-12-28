@@ -724,6 +724,7 @@ fn daemon(
 struct ActiveRun {
     key: String,
     gate: Option<Arc<AtomicBool>>,
+    interrupt_on_release: bool,
     cancel: CancelToken,
 }
 
@@ -777,7 +778,17 @@ fn release_binding(
     if let Some(flag) = held.lock().unwrap().get(key) {
         flag.store(false, Ordering::SeqCst);
     }
-    cancel_runs_for_key(runs, key);
+    let registry = runs.lock().unwrap();
+    for run in registry.values() {
+        if run.key == key && run.gate.is_some() {
+            if let Some(flag) = &run.gate {
+                flag.store(false, Ordering::SeqCst);
+            }
+            if run.interrupt_on_release {
+                run.cancel.cancel();
+            }
+        }
+    }
 }
 
 fn remove_own_run(runs: &RunRegistry, run_id: u64) {
@@ -823,7 +834,10 @@ fn fire(
             tracing::info!(macro = %label, on, "toggleRepeat");
             if !on {
                 // Second press: clear the gate and stop the running loop now.
-                release_binding(held, runs, &key);
+                if let Some(flag) = held.lock().unwrap().get(&key) {
+                    flag.store(false, Ordering::SeqCst);
+                }
+                cancel_runs_for_key(runs, &key);
                 inflight.fetch_sub(1, Ordering::SeqCst);
                 return;
             }
@@ -835,11 +849,16 @@ fn fire(
 
     let run_id = next_run.fetch_add(1, Ordering::Relaxed);
     let cancel = CancelToken::new();
+    let interrupt_on_release = matches!(
+        opts.playback_type,
+        PlaybackType::RepeatWhilePressed | PlaybackType::HoldWhilePressed
+    );
     runs.lock().unwrap().insert(
         run_id,
         ActiveRun {
             key: key.clone(),
             gate: gate_flag.clone(),
+            interrupt_on_release,
             cancel: cancel.clone(),
         },
     );
@@ -951,6 +970,7 @@ mod tests {
             ActiveRun {
                 key: "b1".into(),
                 gate: Some(flag.clone()),
+                interrupt_on_release: true,
                 cancel: cancel.clone(),
             },
         );
@@ -1347,6 +1367,7 @@ mod tests {
             ActiveRun {
                 key: "b1".into(),
                 gate: None,
+                interrupt_on_release: false,
                 cancel: CancelToken::new(),
             },
         );
@@ -1355,6 +1376,7 @@ mod tests {
             ActiveRun {
                 key: "b1".into(),
                 gate: None,
+                interrupt_on_release: false,
                 cancel: keep.clone(),
             },
         );
@@ -1420,6 +1442,47 @@ mod tests {
     }
 
     #[test]
+    fn releasing_toggle_repeat_trigger_finishes_current_pass_before_stopping() {
+        let fixture = FireFixture::new();
+        let events = vec![
+            MacroEvent::key(4, true),
+            MacroEvent::delay(200),
+            MacroEvent::key(4, false),
+        ];
+        fixture.fire(
+            "b-toggle-release",
+            events,
+            PlaybackOptions {
+                playback_type: PlaybackType::ToggleRepeat,
+                num_repeat: 1,
+                repeat_delay: 0,
+                direction: 1,
+            },
+            "toggle-release",
+        );
+        fixture.recorder.wait_for_down(30, Duration::from_secs(2));
+        thread::sleep(Duration::from_millis(20));
+        release_binding(&fixture.held, &fixture.runs, "b-toggle-release");
+        thread::sleep(Duration::from_millis(30));
+        assert_eq!(
+            fixture.recorder.down_keys(),
+            vec![30],
+            "releasing a toggleRepeat trigger must not cut the active pass short"
+        );
+        assert_eq!(fixture.inflight.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            fixture.toggles.lock().unwrap().get("b-toggle-release"),
+            Some(&true),
+            "release leaves the toggle on for the next press"
+        );
+        fixture
+            .recorder
+            .wait_for_up(30, Instant::now(), Duration::from_millis(300));
+        fixture.wait_for_idle(Duration::from_millis(500));
+        assert!(fixture.recorder.down_keys().is_empty());
+    }
+
+    #[test]
     fn cancel_runs_for_key_only_stops_looping_runs() {
         let runs: RunRegistry = Arc::new(Mutex::new(HashMap::new()));
         let loop_flag = Arc::new(AtomicBool::new(true));
@@ -1431,6 +1494,7 @@ mod tests {
             ActiveRun {
                 key: "b1".into(),
                 gate: Some(loop_flag.clone()),
+                interrupt_on_release: true,
                 cancel: loop_cancel.clone(),
             },
         );
@@ -1439,6 +1503,7 @@ mod tests {
             ActiveRun {
                 key: "b1".into(),
                 gate: None,
+                interrupt_on_release: false,
                 cancel: fixed_cancel.clone(),
             },
         );
@@ -1447,6 +1512,7 @@ mod tests {
             ActiveRun {
                 key: "b2".into(),
                 gate: Some(Arc::new(AtomicBool::new(true))),
+                interrupt_on_release: false,
                 cancel: other_cancel.clone(),
             },
         );

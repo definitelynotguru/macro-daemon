@@ -4,12 +4,12 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 
 use macro_daemon::clock::{CancelToken, FakeWait, RealWait, Wait};
 use macro_daemon::config::{MacroEvent, PlaybackOptions, PlaybackType};
 use macro_daemon::engine::Runner;
-use macro_daemon::inject::{Injector, MockEvent, SharedInjector, WheelAxis};
+use macro_daemon::inject::{Injector, MockEvent, MockInjector, SharedInjector, WheelAxis};
 use macro_daemon::keymap::Keymap;
 
 const KEY_LEFTCTRL: i32 = 29;
@@ -691,4 +691,156 @@ fn cancel_while_final_call_is_in_flight_releases_held_input() {
             "{label}: no key remains held"
         );
     }
+}
+
+struct CancelOnFailureInjector {
+    inner: TimedRecorder,
+    cancel: CancelToken,
+    key_calls: usize,
+    fail_on_call: usize,
+    closed_error: bool,
+}
+
+impl Injector for CancelOnFailureInjector {
+    fn key(&mut self, evdev_code: i32, pressed: bool) -> Result<()> {
+        self.key_calls += 1;
+        if self.key_calls == self.fail_on_call {
+            self.cancel.cancel();
+            if self.closed_error {
+                return Err(anyhow::Error::new(macro_daemon::inject::RunClosed));
+            }
+            bail!(
+                "simulated device write failure on key call {}",
+                self.key_calls
+            );
+        }
+        self.inner.key(evdev_code, pressed)
+    }
+
+    fn button(&mut self, evdev_code: i32, pressed: bool) -> Result<()> {
+        self.inner.button(evdev_code, pressed)
+    }
+
+    fn wheel(&mut self, axis: WheelAxis, delta: i32) -> Result<()> {
+        self.inner.wheel(axis, delta)
+    }
+
+    fn sync(&mut self) -> Result<()> {
+        self.inner.sync()
+    }
+
+    fn describe(&self) -> &str {
+        "cancel-on-failure"
+    }
+}
+
+#[test]
+fn device_error_survives_concurrent_cancel_while_closed_run_is_a_stop() {
+    let km = keymap();
+    let events = vec![MacroEvent::key(4, true), MacroEvent::key(5, true)];
+
+    let recorder = TimedRecorder::new();
+    let cancel = CancelToken::new();
+    let mut injector = CancelOnFailureInjector {
+        inner: recorder.clone(),
+        cancel: cancel.clone(),
+        key_calls: 0,
+        fail_on_call: 2,
+        closed_error: false,
+    };
+    let mut wait = FakeWait::default();
+    let error = {
+        let mut runner = Runner::new(&mut injector, &km, &mut wait).with_cancel(cancel);
+        runner
+            .execute(&events, &PlaybackOptions::default(), &mut |_| false)
+            .unwrap_err()
+            .to_string()
+    };
+    assert!(
+        error.contains("simulated device write failure"),
+        "a real injector error must not be hidden by a concurrent stop: {error}"
+    );
+    assert!(
+        recorder.down_keys().is_empty(),
+        "cleanup release still runs on the error path"
+    );
+
+    let recorder = TimedRecorder::new();
+    let cancel = CancelToken::new();
+    let mut injector = CancelOnFailureInjector {
+        inner: recorder.clone(),
+        cancel: cancel.clone(),
+        key_calls: 0,
+        fail_on_call: 2,
+        closed_error: true,
+    };
+    let mut wait = FakeWait::default();
+    let stats = {
+        let mut runner = Runner::new(&mut injector, &km, &mut wait).with_cancel(cancel);
+        runner
+            .execute(&events, &PlaybackOptions::default(), &mut |_| false)
+            .unwrap()
+    };
+    assert!(stats.cancelled);
+    assert_eq!(stats.injected, 1);
+    assert!(
+        recorder.down_keys().is_empty(),
+        "a closed run from a stop barrier still cleans up"
+    );
+}
+
+#[test]
+fn cancelled_flag_tracks_loop_gate_close_iteration_cap_and_fixed_completion() {
+    let km = keymap();
+    let events = vec![MacroEvent::key(4, true), MacroEvent::key(4, false)];
+
+    let mut injector = TimedRecorder::new();
+    let mut wait = FakeWait::default();
+    let looping = PlaybackOptions {
+        playback_type: PlaybackType::RepeatWhilePressed,
+        num_repeat: 1,
+        repeat_delay: 0,
+        direction: 1,
+    };
+    let gate_stats = {
+        let mut runner = Runner::new(&mut injector, &km, &mut wait);
+        runner.execute(&events, &looping, &mut |_| false).unwrap()
+    };
+    assert!(
+        gate_stats.cancelled,
+        "closed loop gate stops early: {gate_stats:?}"
+    );
+    assert_eq!(gate_stats.iterations, 1);
+
+    let mut injector = MockInjector::new();
+    let mut wait = FakeWait::default();
+    let cap_stats = {
+        let mut runner = Runner::new(&mut injector, &km, &mut wait);
+        runner
+            .execute(&[MacroEvent::key(4, true)], &looping, &mut |_| true)
+            .unwrap()
+    };
+    assert_eq!(cap_stats.iterations, 10_000);
+    assert!(
+        cap_stats.cancelled,
+        "iteration cap stops early: {cap_stats:?}"
+    );
+
+    let mut injector = TimedRecorder::new();
+    let mut wait = FakeWait::default();
+    let fixed = PlaybackOptions {
+        playback_type: PlaybackType::RepeatNTimes,
+        num_repeat: 2,
+        repeat_delay: 0,
+        direction: 1,
+    };
+    let fixed_stats = {
+        let mut runner = Runner::new(&mut injector, &km, &mut wait);
+        runner.execute(&events, &fixed, &mut |_| false).unwrap()
+    };
+    assert_eq!(fixed_stats.iterations, 2);
+    assert!(
+        !fixed_stats.cancelled,
+        "natural fixed-count completion is not cancelled: {fixed_stats:?}"
+    );
 }

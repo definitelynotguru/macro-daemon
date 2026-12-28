@@ -13,7 +13,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use evdev::EventType as EvType;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,6 +21,21 @@ pub enum WheelAxis {
     Vertical,
     Horizontal,
 }
+
+/// Error returned when a run tries to emit through a handle closed by a stop barrier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunClosed;
+
+impl std::fmt::Display for RunClosed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "macro run is no longer active (cancelled or daemon stopped)"
+        )
+    }
+}
+
+impl std::error::Error for RunClosed {}
 
 /// Minimal injection surface so the engine is testable without a device.
 pub trait Injector: Send {
@@ -332,7 +347,7 @@ impl SharedInjector {
             .map(|run| run.closed)
             .unwrap_or(true);
         if closed {
-            bail!("macro run is no longer active (cancelled or daemon stopped)");
+            return Err(anyhow::Error::new(RunClosed));
         }
         match input {
             HeldInput::Key(code) => state.device.key(code, true)?,
@@ -450,7 +465,7 @@ impl Injector for RunInjector {
             .map(|run| run.closed)
             .unwrap_or(true);
         if closed {
-            bail!("macro run is no longer active (cancelled or daemon stopped)");
+            return Err(anyhow::Error::new(RunClosed));
         }
         state.device.wheel(axis, delta)
     }
