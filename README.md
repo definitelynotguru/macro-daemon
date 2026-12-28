@@ -69,7 +69,7 @@ Numpad 4 holds E for 400 ms.
 
 The tools are `resolve_key`, `bind_hold`, `bind_sequence`, `validate`, `hold_proof`, and `saved_hold_proof`. `hold_proof` reports a synthetic engine-level hold of `KEY_E`. `saved_hold_proof` loads a saved profile and measures the stored macro's real key and events through the same engine: pass `profiles_dir`, `profile`, `macro_id`, and `iters`. The macro must have a `playOnce` `customAction` binding (the first in file order is measured), and its stored events must hold exactly one keyboard key as `[key down, delay, key up]` or timestamped `[key down, key up]`; it rejects other shapes, profiles with no play-once binding, mixed timing, and calls over 60000 ms total. Neither proof opens `/dev/uinput`.
 
-`bind_hold` writes one key held for a duration. `bind_sequence` writes an ordered list of steps: `{"key":"E","action":"down"}` (also `up` and `tap`) or `{"delay_ms":400}`. Keys resolve through the embedded keymap; there is no command execution or raw code input. A sequence is bounded to 32 steps and 60000 ms of total delay, and every pressed key must be released, so invalid, oversized, and unbalanced sequences are rejected without writing. For example, trigger `Numpad 4` with steps `LeftCtrl down`, `C tap`, `LeftCtrl up` plays a copy chord; `E down`, `delay_ms: 400`, `E up` holds E for 400 ms.
+`bind_hold` writes one key held for a duration. `bind_sequence` writes an ordered list of steps: `{"key":"E","action":"down"}` (also `up` and `tap`) or `{"delay_ms":400}`. Keys resolve through the embedded keymap by label, evdev name, alias, or HID usage, the same as `--key`; there is no command execution. A sequence is bounded to 32 steps and 60000 ms of total delay, and every pressed key must be released, so invalid, oversized, and unbalanced sequences are rejected without writing. For example, trigger `Numpad 4` with steps `LeftCtrl down`, `C tap`, `LeftCtrl up` plays a copy chord; `E down`, `delay_ms: 400`, `E up` holds E for 400 ms.
 
 `bind_hold` and `bind_sequence` reject unknown arguments and wrong types, and share the same preview, replacement, stale-token, locking, and profile-collision checks. Add `preview:true` to see the proposed file, old binding, new events, affected macros, and a `preview_token` without writing. A conflicting binding without `replace:true` returns `requires_replace` and the replacement plan. Replacing a different binding on the same trigger requires `replace:true`, which removes the displaced binding and any macro left unreferenced; preview with `replace:true` returns a confirmable token. Passing `preview_token` back rejects the request as stale when the file or request changed since the preview. Editor SAVE and `bind_hold` share the same profile lock and atomic replace, so an editor with stale edits pauses for a conflict instead of overwriting a concurrent MCP write. The profile loader rejects two files that declare the same internal profile name and names both files.
 
@@ -144,6 +144,7 @@ Error: /dev/uinput does not exist.
 
 ```bash
 macro-daemon --init                # create starter daemon.json and profiles/default.json
+macro-daemon --key "Numpad 4"      # look up a key's HID usage and evdev code, then exit
 macro-daemon                       # uses ./daemon.json if present
 macro-daemon --config /etc/macro-daemon/daemon.json
 macro-daemon --list-devices        # what can be read
@@ -159,6 +160,21 @@ macro-daemon --dry-run             # real triggers, logged injections, no /dev/u
 `--validate` runs the same semantic checks as startup. Unknown fields in `daemon.json` or a profile fail with their JSON path and a suggested fix. Explicitly supported metadata (`recordingOptions`, `cloud_last_updated_at`, `is_deleted`, `is_new`, `config_id`, `os_macro_type`, `transparent_macro_data`) is kept. Unsupported chord, tap-hold, layer, and device-scoped fields are rejected instead of being discarded. `toggle_hotkey` must resolve through `keymap.json`, and `grab: true` refuses any profile with `is_passthrough` bindings. Hardware readiness (`/dev/uinput`, trigger devices, focus probe) is printed separately and does not change `--validate`'s exit code, so valid files pass on a machine with no devices. With `grab: true`, the trigger check also probes the exclusive grab and releases it. `--doctor` reports config validity and device readiness, and exits 0 only when the daemon could start.
 
 `SIGINT` and `SIGTERM` shut down cleanly. An optional hotkey in `daemon.json`, `"toggle_hotkey": "KEY_F11"`, suspends and resumes the daemon without stopping it. The event is swallowed and never reaches the macro engine. `SIGHUP` reloads `daemon.json` and profiles from disk, validating both as one atomic replacement before applying the winning app rule for the current focus. A failed reload keeps the previous working config and profiles. Suspending the daemon stops active playback before ignoring later triggers.
+
+### Key lookup
+
+`--key` (alias `--lookup-key`) searches the embedded keymap and exits. It does not read `daemon.json`, profiles, or input devices.
+
+```bash
+macro-daemon --key "Numpad 4"   # Keypad 4: hid=0x5c (92), page=1, evdev=KEY_KP4 (75)
+macro-daemon --key 4            # 4: hid=0x21 (33), page=1, evdev=KEY_4 (5)
+macro-daemon --key E            # E: hid=0x08 (8), page=1, evdev=KEY_E (18)
+macro-daemon --key LeftCtrl     # LeftControl: hid=0xe0 (224), page=1, evdev=KEY_LEFTCTRL (29)
+macro-daemon --key 0x42         # F9: hid=0x42 (66), page=1, evdev=KEY_F9 (67)
+macro-daemon --key Ctrl         # exits 1, listing LeftControl and RightControl
+```
+
+The `hid` field shows the HID usage in hex with its decimal `hidCode` in parentheses. `Numpad` is accepted as an alias for `Keypad`, so `Numpad 4`, `Keypad 4`, `KP4`, and `KEY_KP4` resolve to the keypad key. `4` resolves to the top row. Modifier spellings such as `Left Ctrl`, `LeftControl`, `L Ctrl`, and `KEY_LEFTCTRL` resolve to the same left-side key. A query that matches several keys, such as `Ctrl` or `Shift`, lists every candidate and exits 1. A query that matches no key, including a HID usage that is not in the embedded keymap, exits 1 with the supported forms. `Return`, `Escape`, `Spacebar`, and `Keypad /` resolve by keycap label or evdev name. MCP `resolve_key`, `bind_hold`, and `bind_sequence` use the same resolver, so a name printed by `--key` works in a binding.
 
 ## Configuration
 
