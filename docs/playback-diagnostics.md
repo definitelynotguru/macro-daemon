@@ -149,9 +149,12 @@ release by one run keeps the entry while another run still owns it. A press
 left down at normal completion stays visible with `"intentional": true` and an
 empty `owner_runs` list until a later release or stop barrier clears it. The
 stop barrier used by cancellation, daemon disable, reload, profile switch, and
-shutdown clears released held entries through `RunMonitor::settle_held` after
-`SharedInjector::release_all`. An input whose key-up fails stays listed as an
-intentional hold, because it is still physically down.
+shutdown marks cancelled runs stopping and clears released held entries through
+`RunMonitor::settle_held` after `SharedInjector::release_all`. The next snapshot
+reports no active runs for the stopped work, and workers still record their
+cancelled observations. An input whose key-up fails stays listed as an
+intentional hold, because it is still physically down. Shutdown writes a final
+synchronous snapshot after the barrier.
 
 The same observation feeds the `macro finished` log fields `planned_ms`,
 `observed_ms`, `observed_holds`, and `held_at_end`; `planned_ms` is the

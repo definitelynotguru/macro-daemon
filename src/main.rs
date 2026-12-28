@@ -963,6 +963,10 @@ fn daemon(
 
     tracing::info!("shutting down");
     stop_active_macros(&held, &toggles, &runs, &injector, &monitor);
+    monitor.flush_status();
+    if let Err(error) = monitor.write_snapshot() {
+        tracing::warn!(%error, "failed to write final diagnostics status file");
+    }
     Ok(())
 }
 
@@ -2011,6 +2015,11 @@ mod tests {
         );
         fixture.monitor.flush_status();
         let cleared = read_status(&path);
+        assert_eq!(
+            cleared["active_runs"],
+            serde_json::json!([]),
+            "the stop barrier removes cancelled runs from the status snapshot"
+        );
         assert_eq!(
             cleared["held_inputs"],
             serde_json::json!([]),

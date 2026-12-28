@@ -401,6 +401,7 @@ struct ActiveRunState {
     iteration: u32,
     iteration_started: Instant,
     injected_live: u32,
+    stopping: bool,
     sequence: usize,
     events_total: u64,
     holds_total: u64,
@@ -601,6 +602,7 @@ impl RunMonitor {
                 iteration: 0,
                 iteration_started: now,
                 injected_live: 0,
+                stopping: false,
                 sequence: 0,
                 events_total: 0,
                 holds_total: 0,
@@ -641,10 +643,12 @@ impl RunMonitor {
         self.settle_held(&[]);
     }
 
-    /// After a stop barrier, keep only inputs whose physical release failed visible.
+    /// Apply a stop barrier to the live view: active runs stop being listed and only
+    /// inputs whose physical release failed stay visible.
     ///
     /// Successfully released inputs clear immediately. An input whose key-up failed stays
-    /// listed as an intentional hold, because the physical input is still down.
+    /// listed as an intentional hold, because the physical input is still down. Stopping
+    /// runs stay in the monitor until their workers publish the cancelled observation.
     pub fn settle_held(&self, remaining: &[HeldInput]) {
         let keep: BTreeSet<HeldInput> = remaining.iter().copied().collect();
         let mut state = self.lock();
@@ -658,6 +662,7 @@ impl RunMonitor {
             entry.owners.clear();
         }
         for run in state.active.values_mut() {
+            run.stopping = true;
             run.current_held.retain(|input| keep.contains(input));
         }
         let pending = pending_publish(&mut state);
@@ -882,6 +887,7 @@ fn snapshot_from(state: &MonitorState, now: Instant) -> DiagnosticsSnapshot {
         active_runs: state
             .active
             .iter()
+            .filter(|(_, run)| !run.stopping)
             .map(|(run_id, run)| ActiveRunSnapshot {
                 run_id: *run_id,
                 label: run.meta.label.clone(),

@@ -508,24 +508,24 @@ fn settle_held_keeps_failed_releases_visible_until_later_release() {
     );
     monitor.settle_held(&[HeldInput::Key { evdev: 18 }]);
     let retained = monitor.snapshot();
+    assert!(retained.active_runs.is_empty(), "{retained:?}");
     assert_eq!(retained.held_inputs.len(), 1);
     assert_eq!(retained.held_inputs[0].input, HeldInput::Key { evdev: 18 });
     assert!(retained.held_inputs[0].intentional);
     assert!(retained.held_inputs[0].owner_runs.is_empty());
-    assert_eq!(
-        retained.active_runs[0].held_inputs,
-        vec![HeldInput::Key { evdev: 18 }]
-    );
 
-    first.finish(
-        RunFinish {
-            iterations: 1,
-            injected: 1,
-            skipped: 0,
-            cancelled: true,
-        },
-        None,
-    );
+    let observation = first
+        .finish(
+            RunFinish {
+                iterations: 1,
+                injected: 1,
+                skipped: 0,
+                cancelled: true,
+            },
+            None,
+        )
+        .expect("stopping run still publishes its observation");
+    assert!(observation.cancelled);
     let after_finish = monitor.snapshot();
     assert_eq!(after_finish.held_inputs.len(), 1);
     assert!(after_finish.held_inputs[0].intentional);
