@@ -45,6 +45,8 @@ Numpad 4 holds E for 400 ms.
 
 The tools are `resolve_key`, `bind_hold`, `validate`, and `hold_proof`. `hold_proof` reports an engine-level hold. It does not open `/dev/uinput`.
 
+`bind_hold` rejects unknown arguments and wrong types. Add `preview:true` to see the target file, old binding, new events, affected macros, and a `preview_token` without writing. Replacing a different binding on the same trigger requires `replace:true`, which removes the displaced binding and any macro left unreferenced. Passing `preview_token` back rejects the request as stale when the file or request changed since the preview. The profile loader rejects two files that declare the same internal profile name and names both files.
+
 ## Hold timing
 
 The proof is in [docs/e2e-timing.md](docs/e2e-timing.md). The harness authors a macro of press, 400 ms delay, release, plays it through the real `Runner::execute` path, and measures the wall-clock gap between the press and the release at the injection boundary.

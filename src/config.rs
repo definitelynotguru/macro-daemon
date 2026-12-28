@@ -649,31 +649,33 @@ pub struct ProfileSet {
     pub active: String,
 }
 
+fn read_profile(path: &std::path::Path) -> Result<ProfileFile> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("reading profile {}", path.display()))?;
+    let mut prof: ProfileFile = serde_json::from_str(&text)
+        .with_context(|| format!("parsing profile {}", path.display()))?;
+    if prof.profile.name.is_empty() {
+        prof.profile.name = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("unnamed")
+            .to_string();
+    }
+    prof.validate()?;
+    Ok(prof)
+}
+
+fn same_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+    a == b
+        || matches!(
+            (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+            (Ok(x), Ok(y)) if x == y
+        )
+}
+
 impl ProfileSet {
     pub fn load_dir(dir: &std::path::Path) -> Result<Self> {
-        let mut profiles = BTreeMap::new();
-        let entries = std::fs::read_dir(dir)
-            .with_context(|| format!("reading profiles dir {}", dir.display()))?;
-        for entry in entries {
-            let entry = entry?;
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
-            let text = std::fs::read_to_string(&path)
-                .with_context(|| format!("reading profile {}", path.display()))?;
-            let mut prof: ProfileFile = serde_json::from_str(&text)
-                .with_context(|| format!("parsing profile {}", path.display()))?;
-            if prof.profile.name.is_empty() {
-                prof.profile.name = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("unnamed")
-                    .to_string();
-            }
-            prof.validate()?;
-            profiles.insert(prof.profile.name.clone(), prof);
-        }
+        let (profiles, _) = Self::read_dir(dir)?;
         if profiles.is_empty() {
             bail!("no profiles found in {}", dir.display());
         }
@@ -681,6 +683,75 @@ impl ProfileSet {
             active: String::new(),
             profiles,
         })
+    }
+
+    /// Load every profile in `dir`, sorted by path so duplicate-name errors name the same
+    /// pair on every run.
+    fn read_dir(
+        dir: &std::path::Path,
+    ) -> Result<(BTreeMap<String, ProfileFile>, BTreeMap<String, PathBuf>)> {
+        let mut paths = Vec::new();
+        for entry in std::fs::read_dir(dir)
+            .with_context(|| format!("reading profiles dir {}", dir.display()))?
+        {
+            let path = entry?.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("json") {
+                paths.push(path);
+            }
+        }
+        paths.sort();
+        let mut profiles = BTreeMap::new();
+        let mut sources: BTreeMap<String, PathBuf> = BTreeMap::new();
+        for path in paths {
+            let prof = read_profile(&path)?;
+            let name = prof.profile.name.clone();
+            if let Some(first) = sources.get(&name) {
+                let (a, b) = if first <= &path {
+                    (first, &path)
+                } else {
+                    (&path, first)
+                };
+                bail!(
+                    "duplicate profile name `{name}` in {} and {}",
+                    a.display(),
+                    b.display()
+                );
+            }
+            sources.insert(name.clone(), path);
+            profiles.insert(name, prof);
+        }
+        Ok((profiles, sources))
+    }
+
+    /// Validate `dir` as it would look with `file` written at `target`. Rejects a broken
+    /// neighbour, two other files with the same name, or a proposed name already used by
+    /// another file, before the writer changes any bytes.
+    pub fn validate_replacement(
+        dir: &std::path::Path,
+        target: &std::path::Path,
+        file: &ProfileFile,
+    ) -> Result<()> {
+        file.validate()?;
+        if !dir.exists() {
+            return Ok(());
+        }
+        let (_, sources) = Self::read_dir(dir)?;
+        if let Some(source) = sources.get(&file.profile.name) {
+            if !same_path(source, target) {
+                let (a, b): (&std::path::Path, &std::path::Path) = if source.as_path() <= target {
+                    (source.as_path(), target)
+                } else {
+                    (target, source.as_path())
+                };
+                bail!(
+                    "duplicate profile name `{}` in {} and {}",
+                    file.profile.name,
+                    a.display(),
+                    b.display()
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Pick the profile for an active application path: the first profile whose `apps`
