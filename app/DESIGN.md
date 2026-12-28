@@ -14,9 +14,12 @@ outside `macro_daemon::config` types.
 Three layers, one direction of flow:
 
 1. **`Workspace` (entity)** — owns everything. Fields:
-   - `profiles: Vec<ProfileDoc>` where `ProfileDoc { file_name: String, file: ProfileFile }`.
-     A `Vec`, not a `BTreeMap`, so sidebar order is stable and rename is a move, not a
-     re-insert. Sorted by `file_name` at load.
+   - `profiles: Vec<ProfileDoc>` where `ProfileDoc { file_name: String, file: ProfileFile,
+     dirty: bool, baseline: ProfileFile, conflict: Option<SaveConflict> }`. A `Vec`, not a
+     `BTreeMap`, so sidebar order is stable and rename is a move, not a re-insert. Sorted by
+     `file_name` at load. `baseline` is the last loaded or saved version, compared
+     semantically against disk before every SAVE; `conflict` records a blocked save
+     (`ChangedOnDisk` or `RemovedFromDisk`) until RELOAD or OVERWRITE resolves it.
    - `open_profile: Option<String>` (file_name key into `profiles`).
    - `selected_macro: Option<String>` (macro id within the open profile).
    - `selected_event: Option<usize>` (index into the selected macro's events).
@@ -35,7 +38,9 @@ Three layers, one direction of flow:
    - `dir: PathBuf` — the profiles directory the workspace was opened from.
    `Workspace::load_dir(dir)` wraps `ProfileSet::load_dir`-style loading but keeps per-file
    documents so individual saves are possible. A load error for one file skips that file and
-   records the error in `status` rather than failing the whole workspace.
+   records the error in `status` rather than failing the whole workspace. `persist.rs` holds
+   the disk side: the semantic stale check, the `.name.lock` lock shared with `macro-mcp`,
+   and temp-file plus rename writes.
 2. **Domain rules the UI needs, encoded once** (`schema.rs`):
    - `PlaybackType::ALL` → `(label, client_code)` table, client numbering 0..=4, so the
      playback dropdown and any other surface read the same table.
@@ -63,18 +68,24 @@ No second parser anywhere: load is `serde_json::from_str::<ProfileFile>`, save i
 The window title is `Macro Editor`. The view is one function of `Workspace`, not a second model.
 
 - Left rail, titled MACROS. Rows are a radio and the macro name, flattened across profile files and sorted by name. The selected row is orange with a filled dot. Selecting a row sets `open_profile` and `selected_macro` and discards any incomplete draft.
-- Center. The macro name with its trigger button (and a DRAFT badge while drafting), then either the key picker or the event toolbar and one horizontal chip strip: key down, delay (`N ms`), key up. Key chips select their event; clicking a delay or gap chip also opens the inline interval editor. The toolbar appends presses and releases through the picker, inserts a delay after the selected event, and moves or deletes the selected event.
-- Bottom bar. Gear prints the profiles directory. CLEAR empties the selected macro's events. START plays that macro through `MockInjector` and reports injected count and planned milliseconds, and refuses an incomplete draft. Record does not write events. REVERT reloads the directory and discards unsaved edits and any draft. SAVE writes the open profile after `ProfileFile::validate`, and refuses while a draft is incomplete.
+- Center. The macro name with its trigger button (and a DRAFT badge while drafting), then either the key picker or the event toolbar and one horizontal chip strip: key down, delay (`N ms`), key up. Key chips select their event; clicking a delay or gap chip also opens the inline interval editor. The toolbar appends presses and releases through the picker, inserts a delay after the selected event, and moves or deletes the selected event. When a save conflicts, a red-bordered conflict bar sits between the heading and the canvas with the file state, `RELOAD`, and `OVERWRITE`.
+- Bottom bar. Gear prints the profiles directory. CLEAR empties the selected macro's events. START plays that macro through `MockInjector` and reports injected count and planned milliseconds, and refuses an incomplete draft. Record does not write events. REVERT reloads the directory and discards unsaved edits, conflicts, and any draft. SAVE writes the open profile after `ProfileFile::validate`, refuses while a draft is incomplete, and pauses on a stale or missing disk version without touching disk or discarding dirty state.
 
 ## Round-trip discipline
 
-Every save: `ProfileFile` → JSON text → write file. Then the test-suite equivalent of the
-daemon's own loader proves semantic equality: the shipped `--validate` path (`ProfileFile::validate`)
-runs over every profile we write, and a round-trip test loads, saves, reloads, and compares.
+Every save: take the `.name.lock` shared with `macro-mcp`, compare the parsed disk profile
+with `baseline`, validate, serialize `ProfileFile` to JSON text, write a temporary part file,
+sync, and rename it over the target, then set `baseline` to the written file. When disk
+differs semantically or the file is gone, SAVE records `SaveConflict`, keeps dirty edits in
+memory, and writes nothing. `OVERWRITE` is the explicit force-save; `RELOAD` reads that one
+profile from disk, clears its conflict and dirty state, and keeps other profiles' unsaved
+edits. Then the test-suite equivalent of the daemon's own loader proves semantic equality:
+the shipped `--validate` path (`ProfileFile::validate`) runs over every profile we write, and
+a round-trip test loads, saves, reloads, and compares.
 
 ## Motion
 
-Selection fill and selected-chip borders use Rune's `motion::SNAPPY`. Purpose is state indication on controls used tens of times a day, so the motion is the token spring and nothing else. Chips, toolbar buttons, the key picker, and playback do not animate on mount or exit; the picker is keyboard-initiated and appears at once. Rune snaps spatial travel under reduced motion. The first frame does not animate.
+Selection fill and selected-chip borders use Rune's `motion::SNAPPY`. Purpose is state indication on controls used tens of times a day, so the motion is the token spring and nothing else. Chips, toolbar buttons, the key picker, the conflict bar, and playback do not animate on mount or exit; the picker is keyboard-initiated and the conflict bar is a blocking status notice, so both appear at once. Rune snaps spatial travel under reduced motion. The first frame does not animate.
 
 ## CLI
 
@@ -85,4 +96,4 @@ Selection fill and selected-chip borders use Rune's `motion::SNAPPY`. Purpose is
 
 ## Refresh semantics
 
-The daemon reloads profiles in-process on SIGHUP. REVERT calls `Workspace::reload`, which re-reads the directory and drops unsaved edits. There is no IPC to the daemon.
+The daemon reloads profiles in-process on SIGHUP. REVERT calls `Workspace::reload`, which re-reads the directory and drops unsaved edits and conflicts. The conflict bar's `RELOAD` calls `Workspace::reload_open_profile`, which reloads only the open file from disk (or removes it from the workspace if it is gone) and leaves other profiles' dirty edits alone. There is no IPC to the daemon.

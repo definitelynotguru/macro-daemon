@@ -5,7 +5,7 @@ use rune::{color, Color, Cx, El, Key, KeyEvent, ScrollSpec, Shape, Tx, col, el, 
 
 use crate::keymenu::key_choices;
 use crate::schema::{event_label, human_trigger, key_name};
-use crate::workspace::{MacroEntry, PickerKind, Status, Workspace};
+use crate::workspace::{MacroEntry, PickerKind, SaveConflict, Status, Workspace};
 
 fn srgb(r: u8, g: u8, b: u8) -> Color {
     Color {
@@ -155,7 +155,7 @@ fn radio(on: bool) -> El {
 }
 
 fn stage(ws: &Workspace) -> El {
-    col()
+    let mut layout = col()
         .key("stage")
         .grow(1.0)
         .min_w(0.0)
@@ -163,9 +163,41 @@ fn stage(ws: &Workspace) -> El {
         .fill(center_bg())
         .padding(16.0)
         .gap(10.0)
-        .child(heading(ws))
-        .child(canvas(ws))
-        .child(bottom_bar(ws))
+        .child(heading(ws));
+    if let Some(conflict) = ws.save_conflict() {
+        layout = layout.child(conflict_bar(conflict));
+    }
+    layout.child(canvas(ws)).child(bottom_bar(ws))
+}
+
+fn conflict_bar(conflict: &SaveConflict) -> El {
+    row()
+        .key("conflict")
+        .w_full()
+        .px(12.0)
+        .py(8.0)
+        .gap(10.0)
+        .items_center()
+        .radius(4.0)
+        .fill(edit_bg())
+        .border(1.0, record_red())
+        .child(text(conflict.title()).font(LABEL).color(record_red()))
+        .child(text(conflict.message()).font(CAPTION).color(text_color()))
+        .child(el().grow(1.0))
+        .child(action(
+            "conflict-reload",
+            "RELOAD",
+            button_bg(),
+            text_color(),
+            reload_conflict,
+        ))
+        .child(action(
+            "conflict-overwrite",
+            "OVERWRITE",
+            orange(),
+            Color::WHITE,
+            overwrite_conflict,
+        ))
 }
 
 fn canvas(ws: &Workspace) -> El {
@@ -221,7 +253,12 @@ fn heading(ws: &Workspace) -> El {
         Status::Info(text) | Status::Error(text) => Some(text.clone()),
     };
     if let Some(note) = note {
-        block = block.child(text(note).font(CAPTION).color(muted()));
+        let shown_in_conflict = ws
+            .save_conflict()
+            .is_some_and(|conflict| conflict.summary() == note);
+        if !shown_in_conflict {
+            block = block.child(text(note).font(CAPTION).color(muted()));
+        }
     }
     block
 }
@@ -640,7 +677,7 @@ fn arrow(down: bool) -> El {
 }
 
 fn bottom_bar(ws: &Workspace) -> El {
-    let dirty = ws.dirty();
+    let dirty = ws.dirty() || ws.save_conflict().is_some();
     row()
         .key("bottom")
         .w_full()
@@ -714,20 +751,51 @@ fn new_macro(ws: &mut Workspace) {
     ws.new_draft();
 }
 
+fn report_save_error(ws: &mut Workspace, err: anyhow::Error) {
+    let text = format!("{err:#}");
+    let shown_in_conflict = ws
+        .save_conflict()
+        .is_some_and(|conflict| text.starts_with(&conflict.summary()));
+    if !shown_in_conflict {
+        ws.status = Status::Error(text);
+    }
+}
+
 fn save_profile(ws: &mut Workspace) {
     if !ws.commit_interval_edit() {
         return;
     }
-    match ws.save_open_profile() {
-        Ok(()) => {}
-        Err(err) => ws.status = Status::Error(format!("{err:#}")),
+    if let Err(err) = ws.save_open_profile() {
+        report_save_error(ws, err);
+    }
+}
+
+fn overwrite_conflict(ws: &mut Workspace) {
+    if !ws.commit_interval_edit() {
+        return;
+    }
+    if let Err(err) = ws.overwrite_open_profile() {
+        report_save_error(ws, err);
+    }
+}
+
+fn reload_conflict(ws: &mut Workspace) {
+    let had_conflict = ws.save_conflict().is_some();
+    if !ws.reload_open_profile() {
+        return;
+    }
+    if !had_conflict {
+        return;
+    }
+    if ws.selected_draft().is_none() && ws.selected().is_none() && ws.open_profile.is_some() {
+        select_opening(ws);
     }
 }
 
 fn revert_edits(ws: &mut Workspace) {
     ws.cancel_interval_edit();
     ws.cancel_picker();
-    if !ws.dirty() {
+    if !ws.dirty() && ws.save_conflict().is_none() {
         return;
     }
     let selected = ws.selected_macro.clone();
