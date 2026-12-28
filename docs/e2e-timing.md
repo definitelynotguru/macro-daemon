@@ -65,12 +65,16 @@ object to stdout and exits 1:
 }
 ```
 
-`error.code` is `device_open_failed` when the virtual device cannot be created
-and `device_probe_failed` when playback through it fails. Without `--json`, the
-error prints on stderr and the exit status is still 1. To test the device-open
-failure deterministically without `/dev/uinput`, set
-`MACRO_E2E_TEST_DEVICE_OPEN_ERROR` to the OS error text; the probe then treats
-the node as present and fails to open it with that message.
+`error.code` is `device_open_failed` when the virtual device cannot be created,
+`device_probe_failed` when playback through it fails, `invalid_arguments` for
+invalid CLI arguments (exit 2), and `measurement_failed` when an engine-level
+iteration fails. Without `--json`, argument errors keep clap's stderr diagnostic
+and runtime errors print `Error: ...` on stderr; the exit status is nonzero.
+
+For deterministic tests without `/dev/uinput`,
+`MACRO_E2E_TEST_DEVICE_ABSENT` makes the preflight treat the node as absent, and
+`MACRO_E2E_TEST_DEVICE_OPEN_ERROR` makes it treat the node as present but fail
+to open with the given OS error text.
 
 The device probe announces itself, waits 5 s, then plays `--iters` hold macros
 through the live virtual device, so a reader attached in that window captures
