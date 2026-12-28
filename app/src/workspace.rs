@@ -98,8 +98,33 @@ pub enum Status {
 #[derive(Clone)]
 pub struct MacroEntry {
     pub file_name: String,
+    pub profile_name: String,
     pub id: String,
     pub name: String,
+}
+
+pub fn filter_entries(entries: &[MacroEntry], query: &str) -> Vec<MacroEntry> {
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .map(|token| token.to_lowercase())
+        .collect();
+    if tokens.is_empty() {
+        return entries.to_vec();
+    }
+    entries
+        .iter()
+        .filter(|entry| {
+            let fields = [
+                entry.name.to_lowercase(),
+                entry.profile_name.to_lowercase(),
+                entry.file_name.trim_end_matches(".json").to_lowercase(),
+            ];
+            fields
+                .iter()
+                .any(|field| tokens.iter().all(|token| field.contains(token)))
+        })
+        .cloned()
+        .collect()
 }
 
 pub struct IntervalEdit {
@@ -157,6 +182,7 @@ pub struct Workspace {
     pub draft: Option<MacroDraft>,
     pub picker: Option<PickerKind>,
     pub picker_query: TextEdit,
+    pub macro_filter: TextEdit,
     pub recording: Option<ActiveRecording>,
     pub status: Status,
     history: HashMap<(String, String), TimelineHistory>,
@@ -194,6 +220,7 @@ impl Workspace {
             draft: None,
             picker: None,
             picker_query: TextEdit::default(),
+            macro_filter: TextEdit::default(),
             recording: None,
             status: Status::Idle,
             history: HashMap::new(),
@@ -209,6 +236,7 @@ impl Workspace {
         self.draft = None;
         self.picker = None;
         self.picker_query = TextEdit::default();
+        self.macro_filter = TextEdit::default();
         let mut docs = Vec::new();
         let mut errors = Vec::new();
         let Ok(entries) = std::fs::read_dir(dir) else {
@@ -1992,12 +2020,18 @@ impl Workspace {
     pub fn entries(&self) -> Vec<MacroEntry> {
         let mut entries = Vec::new();
         for doc in &self.profiles {
+            let profile_name = if doc.file.profile.name.is_empty() {
+                doc.file_name.trim_end_matches(".json").to_string()
+            } else {
+                doc.file.profile.name.clone()
+            };
             for macro_def in &doc.file.macros {
                 if macro_def.is_deleted != 0 {
                     continue;
                 }
                 entries.push(MacroEntry {
                     file_name: doc.file_name.clone(),
+                    profile_name: profile_name.clone(),
                     id: macro_def.id.clone(),
                     name: macro_def.name.clone(),
                 });

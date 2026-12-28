@@ -32,6 +32,12 @@ Three layers, one direction of flow:
    - `picker: Option<PickerKind>` and `picker_query: TextEdit` — the key picker's target
      (trigger, new press, or new release) and search text. The key list is filtered from the
      embedded keymap, keeping Keypad 4 (HID 92) and top-row 4 (HID 33) distinct.
+   - `macro_filter: TextEdit` — the rail's search query. `MacroEntry` carries the profile's
+     display name (falling back to the file stem), and `filter_entries` keeps entries whose
+     name, profile name, or file stem contains every whitespace-separated query word in one
+     field, case-insensitively, preserving the sorted order. Filtering is view-only: it never
+     touches `open_profile`, selection, draft, dirty state, history, or disk. `load_dir` resets
+     the query with the picker's.
    - `recording: Option<ActiveRecording>` — one active take: its target (selected macro or open
      draft), in-memory capture (key transitions, held keys, times, ignored count), displayed
      elapsed milliseconds, and next poll deadline. `recorder.rs` owns capture and take
@@ -87,7 +93,7 @@ No second parser anywhere: load is `serde_json::from_str::<ProfileFile>`, save i
 
 The window title is `Macro Editor`. The view is one function of `Workspace`, not a second model.
 
-- Left rail, titled MACROS. Rows are a radio and the macro name, flattened across profile files and sorted by name. The selected row is orange with a filled dot. Selecting a row sets `open_profile` and `selected_macro` and discards any incomplete draft.
+- Left rail, titled MACROS. A header shows the visible and total macro counts, followed by a search field (`macro-search`, labelled "Search macros by name or profile") with a magnifier glyph and either a `/` key hint or a clear button. Rows are a radio, the macro name, and the profile name in small muted text, flattened across profile files and sorted by name. The selected row is orange with a filled dot. Selecting a row sets `open_profile` and `selected_macro` and discards any incomplete draft. Ctrl/Cmd+F or `/` focuses the search field; Escape clears the query, then blurs; the orange focus-within ring marks focus. No matches shows **No macros match**, the query, and an Escape hint instead of rows; an empty library shows **No macros yet**. The list uses `instant_changes` so rows reflow at once while typing and keep their hit targets; the center and state stay untouched when the selected row is filtered out.
 - Center. The macro name with its trigger button (and a DRAFT badge while drafting), then either the key picker or the event toolbar and one horizontal chip strip: key down, delay (`N ms`), key up. Key chips select their event; clicking a delay or gap chip also opens the inline interval editor. The toolbar appends presses and releases through the picker, inserts a delay after the selected event, undoes or redoes the selected macro's timeline edits with UNDO and REDO (dimmed when unavailable), moves or deletes the selected event, and trims boundary delays with TRIM when any exist. `AppSpec::on_key` maps Ctrl/Cmd+Z, Ctrl/Cmd+Shift+Z, and Ctrl/Cmd+Y to the same undo/redo path outside text fields and while no picker or take is active. While recording, the canvas is replaced by the recording panel: pulsing RECORDING header with elapsed time, FOCUSED WINDOW ONLY badge, live key and pause chips, held-key line, stats, and CANCEL and STOP buttons. When a save conflicts, a red-bordered conflict bar sits between the heading and the canvas with the file state, `RELOAD`, and `OVERWRITE`.
 - Bottom bar. Gear prints the profiles directory. CLEAR empties the selected macro's events. START plays that macro through `MockInjector` and reports injected count and planned milliseconds, and refuses an incomplete draft. Record starts and stops focused-window recording; while a take runs the bar shows RECORDING, elapsed time, and a red square Stop button instead of the idle controls. REVERT reloads the directory and discards unsaved edits, conflicts, and any draft. SAVE writes the open profile after `ProfileFile::validate`, refuses while a draft is incomplete, and pauses on a stale or missing disk version without touching disk or discarding dirty state.
 
@@ -138,7 +144,7 @@ a round-trip test loads, saves, reloads, and compares.
 
 ## Motion
 
-Selection fill, selected-chip borders, and toolbar button enablement including UNDO and REDO use Rune's `motion::SNAPPY`. Purpose is state indication on controls used tens of times a day, so the motion is the token spring and nothing else. Undo and redo swap the chip strip and dirty state at once without animating the timeline. The recording header pulse is the one continuous animation: a 1.2 s opacity `Cycle` on the red dot, still at full opacity under reduced motion. Chips, toolbar buttons, the key picker, the conflict bar, and playback do not animate on mount or exit; the picker is keyboard-initiated and the conflict bar is a blocking status notice, so both appear at once. Rune snaps spatial travel under reduced motion. The first frame does not animate.
+Selection fill, selected-chip borders, and toolbar button enablement including UNDO and REDO use Rune's `motion::SNAPPY`. Purpose is state indication on controls used tens of times a day, so the motion is the token spring and nothing else. Undo and redo swap the chip strip and dirty state at once without animating the timeline. The rail list sets `instant_changes`, so typing a filter or clearing it reflows rows and search results at once while row selection fill keeps its spring; filtering is keyboard-driven and moving targets under the pointer or keyboard would be wrong. The recording header pulse is the one continuous animation: a 1.2 s opacity `Cycle` on the red dot, still at full opacity under reduced motion. Chips, toolbar buttons, the key picker, the conflict bar, search filtering, and playback do not animate on mount or exit; the picker is keyboard-initiated and the conflict bar is a blocking status notice, so both appear at once. Rune snaps spatial travel under reduced motion. The first frame does not animate.
 
 ## CLI
 
