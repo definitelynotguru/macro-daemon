@@ -1,6 +1,7 @@
 use macro_daemon::config::{EventType, MacroEvent};
+use macro_daemon::engine::plan_offsets;
 use rune::tok::{motion, TextStyle};
-use rune::{color, Color, Cx, El, ScrollSpec, Shape, col, el, row, text};
+use rune::{color, Color, Cx, El, Key, KeyEvent, ScrollSpec, Shape, Tx, col, el, row, text, text_input};
 
 use crate::schema::{default_binding, event_label, key_name, new_macro_id};
 use crate::workspace::{MacroEntry, Status, Workspace};
@@ -21,6 +22,7 @@ fn canvas_bg() -> Color { srgb(106, 114, 124) }
 fn orange() -> Color { srgb(255, 106, 0) }
 fn teal() -> Color { srgb(47, 143, 140) }
 fn delay_bg() -> Color { srgb(22, 24, 28) }
+fn edit_bg() -> Color { srgb(31, 35, 42) }
 fn button_bg() -> Color { srgb(74, 82, 92) }
 fn revert_bg() -> Color { srgb(58, 65, 74) }
 fn text_color() -> Color { srgb(232, 234, 236) }
@@ -199,20 +201,34 @@ fn chip_strip(ws: &Workspace) -> El {
     let Some(macro_def) = ws.selected() else {
         return strip;
     };
+    let offsets = plan_offsets(&macro_def.events);
+    let absolute = macro_def.events.iter().any(|event| event.timestamp > 0);
+    let mut previous = 0i64;
     let mut first = true;
     for (index, event) in macro_def.events.iter().enumerate() {
+        let gap = (offsets[index] as i64 - previous).max(0) as u64;
+        previous = offsets[index] as i64;
+        let implicit = index == 0
+            || macro_def.events[index - 1].event_type != EventType::Delay;
+        if event.event_type != EventType::Delay && (gap > 0 || (absolute && implicit)) {
+            if !first {
+                strip = strip.child(connector());
+            }
+            first = false;
+            strip = strip.child(interval_chip(ws, index, false, gap));
+        }
         if !first {
             strip = strip.child(connector());
         }
         first = false;
-        strip = strip.child(chip(ws, index, event));
+        strip = strip.child(chip(ws, index, event, gap));
     }
     strip
 }
 
-fn chip(ws: &Workspace, index: usize, event: &MacroEvent) -> El {
+fn chip(ws: &Workspace, index: usize, event: &MacroEvent, gap: u64) -> El {
     match event.event_type {
-        EventType::Delay => delay_chip(index, event.extra_data),
+        EventType::Delay => interval_chip(ws, index, true, gap),
         EventType::KeyboardKey => {
             let label = key_name(event.page, event.code, &ws.keymap);
             key_chip(index, &label, event.extra_data != 0)
@@ -245,17 +261,80 @@ fn key_chip(index: usize, label: &str, down: bool) -> El {
         .child(arrow(down))
 }
 
-fn delay_chip(index: usize, ms: u32) -> El {
-    row()
-        .key(format!("delay-{index}"))
-        .h(28.0)
-        .px(8.0)
-        .gap(5.0)
-        .radius(3.0)
-        .fill(delay_bg())
-        .items_center()
-        .child(clock_glyph())
-        .child(text(format!("{ms} ms")).font(CHIP).color(Color::WHITE))
+fn interval_key(index: usize, is_delay: bool) -> String {
+    if is_delay {
+        format!("delay-{index}")
+    } else {
+        format!("gap-{index}")
+    }
+}
+
+fn interval_chip(ws: &Workspace, index: usize, is_delay: bool, gap: u64) -> El {
+    let key = interval_key(index, is_delay);
+    let editing = ws.selected_macro.as_deref().is_some_and(|id| {
+        ws.interval_edit
+            .as_ref()
+            .is_some_and(|editing| editing.macro_id == id && editing.index == index)
+    });
+    if editing {
+        row()
+            .key(key.clone())
+            .h(28.0)
+            .px(8.0)
+            .gap(5.0)
+            .radius(3.0)
+            .fill(edit_bg())
+            .border(1.0, orange())
+            .motion(motion::SNAPPY)
+            .items_center()
+            .child(clock_glyph())
+            .child(
+                text_input(&ws.interval_draft, CHIP)
+                    .key(format!("{key}-input"))
+                    .single_line()
+                    .w(58.0)
+                    .h(20.0)
+                    .px(2.0)
+                    .color(Color::WHITE)
+                    .caret(Color::WHITE, orange())
+                    .on_edit(|ws: &mut Workspace| &mut ws.interval_draft)
+                    .on_submit(|ws: &mut Workspace, tx: &mut Tx| {
+                        if ws.commit_interval_edit() {
+                            tx.blur();
+                        }
+                    })
+                    .on_input_key(|ws: &mut Workspace, ev: &KeyEvent, tx: &mut Tx| {
+                        if ev.key == Key::Escape {
+                            ws.cancel_interval_edit();
+                            tx.blur();
+                            true
+                        } else {
+                            false
+                        }
+                    }),
+            )
+            .child(text("ms").font(CHIP).color(muted()))
+    } else {
+        let focus_key = key.clone();
+        row()
+            .key(key)
+            .h(28.0)
+            .px(8.0)
+            .gap(5.0)
+            .radius(3.0)
+            .fill(delay_bg())
+            .motion(motion::SNAPPY)
+            .items_center()
+            .role("button")
+            .label(format!("Edit interval {gap} ms"))
+            .on_press_tx(move |ws: &mut Workspace, tx: &mut Tx| {
+                if ws.begin_interval_edit(index) {
+                    tx.focus(focus_key.clone(), false);
+                }
+            })
+            .child(clock_glyph())
+            .child(text(format!("{gap} ms")).font(CHIP).color(Color::WHITE))
+    }
 }
 
 fn connector() -> El {
@@ -372,6 +451,9 @@ fn new_macro(ws: &mut Workspace) {
         ws.status = Status::Error("no profile open".to_string());
         return;
     }
+    if !ws.commit_interval_edit() {
+        return;
+    }
     let id = new_macro_id();
     let binding = default_binding(&id);
     if ws.new_macro(id, binding) {
@@ -382,6 +464,9 @@ fn new_macro(ws: &mut Workspace) {
 }
 
 fn save_profile(ws: &mut Workspace) {
+    if !ws.commit_interval_edit() {
+        return;
+    }
     match ws.save_open_profile() {
         Ok(()) => {}
         Err(err) => ws.status = Status::Error(format!("{err:#}")),
@@ -389,6 +474,7 @@ fn save_profile(ws: &mut Workspace) {
 }
 
 fn revert_edits(ws: &mut Workspace) {
+    ws.cancel_interval_edit();
     if !ws.dirty() {
         return;
     }
