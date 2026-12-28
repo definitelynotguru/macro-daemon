@@ -208,7 +208,7 @@ pub fn bind_hold(args: BindHold) -> Result<Value> {
     if args.preview {
         let state = read_target_bytes(&path)?;
         let token = state_token(&args, &path, &trigger, &hold, state.as_deref());
-        ProfileSet::validate_existing(&args.profiles_dir)
+        ProfileSet::validate_existing_except(&args.profiles_dir, &path)
             .with_context(|| format!("preview rejected for {}", path.display()))?;
         let plan = build_plan(&args, &trigger, &hold, &path, state.as_deref(), false)?;
         ProfileSet::validate_replacement(&args.profiles_dir, &path, &plan.file)
@@ -249,7 +249,7 @@ fn prepare_write(
             );
         }
     }
-    ProfileSet::validate_existing(&args.profiles_dir)
+    ProfileSet::validate_existing_except(&args.profiles_dir, &path)
         .with_context(|| format!("write rejected for {}", path.display()))?;
     let plan = build_plan(args, trigger, hold, path, state.as_deref(), true)?;
     ProfileSet::validate_replacement(&args.profiles_dir, path, &plan.file)
@@ -278,8 +278,9 @@ fn build_plan(
         Some(bytes) => {
             let text = std::str::from_utf8(bytes)
                 .with_context(|| format!("parsing {}", path.display()))?;
-            let mut parsed: ProfileFile = serde_json::from_str(text)
-                .with_context(|| format!("parsing {}", path.display()))?;
+            let mut parsed =
+                macro_daemon::preflight::parse_profile_shape(text, Some(&args.profile))
+                    .with_context(|| format!("parsing {}", path.display()))?;
             if !parsed.profile.name.is_empty() && parsed.profile.name != args.profile {
                 bail!(
                     "profile file {} declares internal name `{}`, not `{}`; align profile.name with the file stem and daemon default_profile/trace references before writing",
