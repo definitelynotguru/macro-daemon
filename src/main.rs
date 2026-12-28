@@ -1,7 +1,7 @@
 //! CLI + daemon lifecycle.
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -20,6 +20,7 @@ use macro_daemon::inject::{Injector, MockInjector, SharedInjector, UinputInjecto
 use macro_daemon::keymap::Keymap;
 use macro_daemon::preflight;
 use macro_daemon::readiness;
+use macro_daemon::runtime::{ConfigSource, RuntimeState};
 use macro_daemon::trigger::{self, InputSample};
 
 const MAX_CONCURRENT_MACROS: usize = 4;
@@ -63,6 +64,10 @@ struct Cli {
     #[arg(long, value_name = "PROFILE:MACRO")]
     trace: Option<String>,
 
+    /// Explain which profile and app rule win for an executable path, then exit.
+    #[arg(long, value_name = "PATH")]
+    explain_app: Option<PathBuf>,
+
     /// Log filter (tracing EnvFilter syntax).
     #[arg(long, default_value = "info")]
     log: String,
@@ -79,7 +84,8 @@ fn main() -> Result<()> {
         .with_target(false)
         .init();
 
-    let cfg = load_config(&cli)?;
+    let source = config_source(&cli);
+    let (cfg, implicit_config_loaded) = source.load_startup()?;
 
     if cli.list_devices {
         list_devices();
@@ -93,6 +99,10 @@ fn main() -> Result<()> {
     let profiles = ProfileSet::load_dir(&cfg.profiles_dir)
         .with_context(|| format!("loading profiles from {}", cfg.profiles_dir.display()))?;
 
+    if let Some(app) = &cli.explain_app {
+        return explain_app(&cfg, &profiles, app);
+    }
+
     if let Some(spec) = cli.trace {
         return trace_macro(&cfg, &profiles, &spec);
     }
@@ -101,28 +111,36 @@ fn main() -> Result<()> {
         return validate_report(&cfg, &profiles);
     }
 
-    daemon(cfg, profiles, cli.dry_run)
+    daemon(cfg, profiles, cli.dry_run, source, implicit_config_loaded)
 }
 
-fn load_config(cli: &Cli) -> Result<DaemonConfig> {
-    let mut cfg = match &cli.config {
-        Some(path) => DaemonConfig::load(path)?,
-        None => {
-            let default = PathBuf::from("daemon.json");
-            if default.exists() {
-                DaemonConfig::load(&default)?
-            } else {
-                DaemonConfig::default()
-            }
+fn config_source(cli: &Cli) -> ConfigSource {
+    ConfigSource::new(
+        cli.config.clone(),
+        cli.profiles.clone(),
+        cli.devices.clone(),
+    )
+}
+
+fn explain_app(cfg: &DaemonConfig, profiles: &ProfileSet, app: &std::path::Path) -> Result<()> {
+    let keymap = Keymap::load_embedded()?;
+    let check = preflight::check_daemon(cfg, profiles, &keymap)?;
+    for warning in &check.warnings {
+        eprintln!("warning: {warning}");
+    }
+    let explanation = profiles.explain_app(Some(app), &cfg.default_profile);
+    println!("app: {}", app.display());
+    println!("selected profile: {}", explanation.selection.profile);
+    println!("winning rule: {}", explanation.selection.rule_label());
+    if explanation.matches.is_empty() {
+        println!("matching rules: none");
+    } else {
+        println!("matching rules (highest precedence first):");
+        for rule in &explanation.matches {
+            println!("  {}: {} ({})", rule.profile, rule.rule, rule.kind.label());
         }
-    };
-    if let Some(dir) = &cli.profiles {
-        cfg.profiles_dir = dir.clone();
     }
-    if !cli.devices.is_empty() {
-        cfg.devices = cli.devices.clone();
-    }
-    Ok(cfg)
+    Ok(())
 }
 
 fn list_devices() {
@@ -409,14 +427,30 @@ fn signed_tiny(v: u32) -> i32 {
 // Daemon
 // ---------------------------------------------------------------------------
 
-fn daemon(cfg: DaemonConfig, mut profiles: ProfileSet, dry_run: bool) -> Result<()> {
+fn daemon(
+    cfg: DaemonConfig,
+    profiles: ProfileSet,
+    dry_run: bool,
+    config_source: ConfigSource,
+    implicit_config_loaded: bool,
+) -> Result<()> {
     let keymap = Arc::new(Keymap::load_embedded()?);
     tracing::info!(keys = keymap.len(), "keymap loaded");
 
-    let check = preflight::check_daemon(&cfg, &profiles, &keymap)?;
-    for warning in &check.warnings {
+    let mut runtime =
+        RuntimeState::from_loaded(cfg, profiles, &keymap, None, implicit_config_loaded)?;
+    for warning in &runtime.warnings {
         tracing::warn!(warning = %warning, "configuration warning");
     }
+    tracing::info!(
+        profile = %runtime.selection.profile,
+        winning_rule = %runtime.selection.rule_label(),
+        "active profile"
+    );
+    tracing::info!(
+        "SIGHUP reloads profiles_dir, default_profile, jitter_ms, toggle_hotkey, \
+         focus_poll_ms and debounce_ms; devices and grab require a restart"
+    );
 
     let injector: Arc<SharedInjector> = if dry_run {
         tracing::warn!("dry-run: no events will be injected");
@@ -427,7 +461,7 @@ fn daemon(cfg: DaemonConfig, mut profiles: ProfileSet, dry_run: bool) -> Result<
         Arc::new(SharedInjector::new(Box::new(dev)))
     };
 
-    let mut devices = cfg.devices.clone();
+    let mut devices = runtime.cfg.devices.clone();
     if devices.is_empty() {
         devices = trigger::discover_devices(Some(trigger::VIRTUAL_DEVICE_NAME));
         if devices.is_empty() && !dry_run {
@@ -456,16 +490,6 @@ fn daemon(cfg: DaemonConfig, mut profiles: ProfileSet, dry_run: bool) -> Result<
         }
     }
 
-    let default_profile = if cfg.default_profile.is_empty() {
-        profiles.profiles.keys().next().cloned().unwrap_or_default()
-    } else {
-        cfg.default_profile.clone()
-    };
-    profiles.active = profiles.select_for(None, &default_profile);
-    tracing::info!(profile = %profiles.active, "active profile");
-
-    let hotkey = check.hotkey;
-
     // Shared runtime state.
     let held: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>> = Arc::new(Mutex::new(HashMap::new()));
     let toggles: Arc<Mutex<HashMap<String, bool>>> = Arc::new(Mutex::new(HashMap::new()));
@@ -480,12 +504,14 @@ fn daemon(cfg: DaemonConfig, mut profiles: ProfileSet, dry_run: bool) -> Result<
 
     // Focus watcher: per-application profile switching (MACRO_SPEC.md §D.4).
     let (focus_tx, focus_rx) = std::sync::mpsc::channel();
-    apprule::spawn_watcher(cfg.focus_poll_ms, focus_tx, stop.clone());
+    let (focus_wake_tx, focus_wake_rx) = std::sync::mpsc::channel::<()>();
+    let focus_poll_ms = Arc::new(AtomicU64::new(runtime.cfg.focus_poll_ms));
+    apprule::spawn_watcher(focus_poll_ms.clone(), focus_wake_rx, focus_tx, stop.clone());
 
     // Trigger readers.
     let (tx, rx) = std::sync::mpsc::channel::<InputSample>();
     for dev in &devices {
-        trigger::spawn_reader(dev.clone(), cfg.grab, (*keymap).clone(), tx.clone())?;
+        trigger::spawn_reader(dev.clone(), runtime.cfg.grab, (*keymap).clone(), tx.clone())?;
     }
     drop(tx);
 
@@ -497,42 +523,60 @@ fn daemon(cfg: DaemonConfig, mut profiles: ProfileSet, dry_run: bool) -> Result<
         }
 
         if reload.swap(false, Ordering::SeqCst) {
-            match ProfileSet::load_dir(&cfg.profiles_dir) {
-                Ok(mut fresh) => {
-                    let name = profiles.active.clone();
-                    fresh.active = if fresh.profiles.contains_key(&name) {
-                        name
-                    } else {
-                        fresh.select_for(current_app.as_deref(), &default_profile)
-                    };
-                    profiles = fresh;
+            match runtime.reload(&config_source, &keymap, current_app.as_deref()) {
+                Ok(outcome) => {
+                    tracing::info!(
+                        from = %outcome.previous_profile,
+                        profile = %outcome.state.selection.profile,
+                        app = %display_app(current_app.as_deref()),
+                        winning_rule = %outcome.state.selection.rule_label(),
+                        "profiles reloaded (SIGHUP)"
+                    );
+                    for warning in &outcome.state.warnings {
+                        tracing::warn!(warning = %warning, "configuration warning");
+                    }
+                    if !outcome.restart_only.is_empty() {
+                        let fields = outcome
+                            .restart_only
+                            .iter()
+                            .map(|setting| setting.field())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        tracing::warn!(
+                            fields = %fields,
+                            "restart-only settings changed; keeping running values until restart"
+                        );
+                    }
+                    runtime = outcome.state;
+                    focus_poll_ms.store(runtime.cfg.focus_poll_ms, Ordering::Relaxed);
+                    let _ = focus_wake_tx.send(());
                     stop_active_macros(&held, &toggles, &injector);
-                    tracing::info!(profile = %profiles.active, "profiles reloaded (SIGHUP)");
                 }
                 Err(e) => {
                     let error = format!("{e:#}");
-                    tracing::error!(error = %error, "reload failed; keeping previous profiles");
+                    tracing::error!(
+                        error = %error,
+                        "reload failed; keeping previous config and profiles"
+                    );
                 }
             }
         }
 
         while let Ok(app) = focus_rx.try_recv() {
             current_app = app;
-            let next = profiles.select_for(current_app.as_deref(), &default_profile);
-            if next != profiles.active {
-                tracing::info!(
-                    from = %profiles.active,
-                    to = %next,
-                    app = %current_app
-                        .as_ref()
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_default(),
-                    "profile switch"
-                );
-                profiles.active = next;
-                // Bindings from the profile we left are gone; close their loops now or they
-                // keep running until the iteration cap.
-                stop_active_macros(&held, &toggles, &injector);
+            if let Some(change) = runtime.apply_focus(current_app.as_deref()) {
+                if change.profile_changed() {
+                    tracing::info!(
+                        from = %change.previous.profile,
+                        to = %change.current.profile,
+                        app = %display_app(current_app.as_deref()),
+                        winning_rule = %change.current.rule_label(),
+                        "profile switch"
+                    );
+                    // Bindings from the profile we left are gone; close their loops now or they
+                    // keep running until the iteration cap.
+                    stop_active_macros(&held, &toggles, &injector);
+                }
             }
         }
 
@@ -542,7 +586,7 @@ fn daemon(cfg: DaemonConfig, mut profiles: ProfileSet, dry_run: bool) -> Result<
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         };
 
-        if let Some((page, hid)) = hotkey {
+        if let Some((page, hid)) = runtime.hotkey {
             if sample.is_hotkey(page, hid) {
                 let was = enabled.fetch_xor(true, Ordering::SeqCst);
                 let now_enabled = !was;
@@ -558,20 +602,14 @@ fn daemon(cfg: DaemonConfig, mut profiles: ProfileSet, dry_run: bool) -> Result<
             continue;
         }
 
-        let Some(profile) = profiles.active_profile().cloned() else {
+        let Some(profile) = runtime.active_profile().cloned() else {
             continue;
         };
 
-        for (idx, binding) in profile.bindings.iter().enumerate() {
-            if !sample.matches(&binding.trigger_data) {
-                continue;
-            }
-            // Stable across profile switches, so a release can still find the gate it opened.
-            let key = macro_daemon::config::gate_key(
-                binding.id.as_deref(),
-                idx,
-                binding.trigger_data.hid_code,
-            );
+        for matched in runtime.matching_bindings(&sample) {
+            let idx = matched.index;
+            let binding = matched.binding;
+            let key = matched.gate_key;
 
             if !sample.pressed {
                 if let Some(flag) = held.lock().unwrap().get(&key) {
@@ -585,7 +623,7 @@ fn daemon(cfg: DaemonConfig, mut profiles: ProfileSet, dry_run: bool) -> Result<
                 let mut lf = last_fire.lock().unwrap();
                 let now = Instant::now();
                 if let Some(prev) = lf.get(&key) {
-                    if now.duration_since(*prev) < Duration::from_millis(cfg.debounce_ms) {
+                    if now.duration_since(*prev) < Duration::from_millis(runtime.cfg.debounce_ms) {
                         continue;
                     }
                 }
@@ -604,7 +642,7 @@ fn daemon(cfg: DaemonConfig, mut profiles: ProfileSet, dry_run: bool) -> Result<
                         continue;
                     };
                     fire(
-                        &cfg,
+                        &runtime.cfg,
                         &keymap,
                         &injector,
                         &inflight,
@@ -641,7 +679,7 @@ fn daemon(cfg: DaemonConfig, mut profiles: ProfileSet, dry_run: bool) -> Result<
                         ..pressed
                     };
                     fire(
-                        &cfg,
+                        &runtime.cfg,
                         &keymap,
                         &injector,
                         &inflight,
@@ -676,6 +714,11 @@ fn daemon(cfg: DaemonConfig, mut profiles: ProfileSet, dry_run: bool) -> Result<
     tracing::info!("shutting down");
     stop_active_macros(&held, &toggles, &injector);
     Ok(())
+}
+
+fn display_app(app: Option<&std::path::Path>) -> String {
+    app.map(|path| path.display().to_string())
+        .unwrap_or_default()
 }
 
 fn stop_active_macros(
