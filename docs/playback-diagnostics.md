@@ -157,8 +157,10 @@ intentional hold, because it is still physically down; a closed run cannot
 report that failed release as emitted, so no cleanup release event is recorded
 for it and `held_at_end` keeps the stuck input. A stale cleanup release from a
 stopping run also cannot drop a barrier-kept failed hold, while a real release
-from a new run clears the key normally. Shutdown writes a final synchronous
-snapshot after the barrier.
+from a new run clears the key normally. Once a later real release clears a
+failed hold through `release_inputs`, that input is no longer marked failed, so
+the stopping run's cleanup release is recorded in its observation instead of
+being dropped. Shutdown writes a final synchronous snapshot after the barrier.
 
 The same observation feeds the `macro finished` log fields `planned_ms`,
 `observed_ms`, `observed_holds`, and `held_at_end`; `planned_ms` is the
