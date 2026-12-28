@@ -12,10 +12,12 @@ pub fn main() {
         std::process::exit(run_validate(&dir));
     }
     rune::set_app_id("macro-studio");
-    rune::run(AppSpec {
+    let mut spec = AppSpec {
         scenes: &[("delay", select_opening)],
         ..AppSpec::new("Macro Editor", (1080.0, 640.0), init_state, view)
-    });
+    };
+    spec.poll = Some(crate::workspace::poll_interval_edit);
+    rune::run(spec);
 }
 
 fn init_state() -> Workspace {
@@ -75,10 +77,9 @@ pub fn run_validate(dir: &PathBuf) -> i32 {
 
 pub fn validate_one(path: &PathBuf) -> anyhow::Result<()> {
     let text = std::fs::read_to_string(path)?;
-    let file: macro_daemon::config::ProfileFile = serde_json::from_str(&text)?;
-    file.validate()?;
+    let file = macro_daemon::preflight::parse_profile(&text)?;
     let round1 = serde_json::to_string(&file)?;
-    let reparsed: macro_daemon::config::ProfileFile = serde_json::from_str(&round1)?;
+    let reparsed = macro_daemon::preflight::parse_profile(&round1)?;
     let round2 = serde_json::to_string(&reparsed)?;
     anyhow::ensure!(round1 == round2, "round-trip mismatch after re-serialize");
     Ok(())

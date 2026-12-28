@@ -18,6 +18,8 @@ pub mod config;
 pub mod engine;
 pub mod inject;
 pub mod keymap;
+pub mod preflight;
+pub mod readiness;
 pub mod trigger;
 
 pub use config::{
@@ -29,6 +31,7 @@ pub use inject::{
     Injector, LockedInjector, MockInjector, RunInjector, SharedInjector, UinputInjector, WheelAxis,
 };
 pub use keymap::Keymap;
+pub use preflight::Finding;
 
 /// `MACRO_SPEC.md` sections this crate implements, for the README compatibility table.
 pub const SPEC_COVERAGE: &[(&str, &str)] = &[

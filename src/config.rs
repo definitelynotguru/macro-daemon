@@ -212,6 +212,7 @@ impl<'de> Deserialize<'de> for PlaybackType {
 
 /// One `DeviceEvent` record — 12 bytes in the engine (MACRO_SPEC.md §A.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MacroEvent {
     #[serde(rename = "type")]
     pub event_type: EventType,
@@ -259,6 +260,7 @@ fn default_direction() -> i8 {
 
 /// `domains.PlaybackOptions` (MACRO_SPEC.md §A.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PlaybackOptions {
     #[serde(rename = "type")]
     pub playback_type: PlaybackType,
@@ -292,6 +294,7 @@ impl Default for PlaybackOptions {
 
 /// `types.Trigger` (MACRO_SPEC.md §D.2) — the physical control that fires a binding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TriggerData {
     #[serde(rename = "hidCode")]
     pub hid_code: u16,
@@ -338,6 +341,7 @@ fn ser_bool_as_bool<S: Serializer>(v: &bool, s: S) -> Result<S::Ok, S::Error> {
 /// `domains.TransparentMacroData` (MACRO_SPEC.md §D.3) — a single key/button binding that
 /// needs no macro row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TransparentMacroData {
     #[serde(rename = "hidCode")]
     pub hid_code: u16,
@@ -373,6 +377,7 @@ pub fn gate_key(id: Option<&str>, index: usize, hid_code: u16) -> String {
 
 /// `bindings` row (MACRO_SPEC.md §D.1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Binding {
     #[serde(rename = "type")]
     pub binding_type: String,
@@ -421,6 +426,7 @@ fn default_is_new() -> i64 {
 
 /// `macros` row (MACRO_SPEC.md §A.1), with `events` kept structured in memory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Macro {
     pub id: String,
     pub name: String,
@@ -485,6 +491,7 @@ impl Macro {
 
 /// `module_ipc.MacroRecordingOptions` (MACRO_SPEC.md §A.5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct RecordingOptions {
     pub timeout: i64,
 }
@@ -494,6 +501,7 @@ pub struct RecordingOptions {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProfileMeta {
     pub name: String,
     /// Per-application rule (MACRO_SPEC.md §D.4): applications are matched by
@@ -504,6 +512,7 @@ pub struct ProfileMeta {
 
 /// One `profiles/<name>.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProfileFile {
     #[serde(default = "default_version")]
     pub version: u32,
@@ -521,48 +530,7 @@ fn default_version() -> u32 {
 
 impl ProfileFile {
     pub fn validate(&self) -> Result<()> {
-        if self.version != CONFIG_VERSION {
-            bail!(
-                "profile `{}`: unsupported config version {} (this build speaks {})",
-                self.profile.name,
-                self.version,
-                CONFIG_VERSION
-            );
-        }
-        let mut seen = BTreeMap::new();
-        for m in &self.macros {
-            if m.id.is_empty() {
-                bail!("profile `{}`: macro with empty id", self.profile.name);
-            }
-            if seen.insert(m.id.clone(), ()).is_some() {
-                bail!(
-                    "profile `{}`: duplicate macro id `{}`",
-                    self.profile.name,
-                    m.id
-                );
-            }
-            for ev in &m.events {
-                // Surfaces unknown discriminants at load time instead of at trigger time.
-                EventType::from_code(ev.event_type.as_code())?;
-            }
-        }
-        for b in &self.bindings {
-            if let Some(id) = &b.macro_id {
-                if !self.macros.iter().any(|m| &m.id == id) {
-                    bail!(
-                        "profile `{}`: binding references missing macro `{id}`",
-                        self.profile.name
-                    );
-                }
-            }
-            if b.binding_type == binding_types::CUSTOM_ACTION && b.macro_id.is_none() {
-                bail!(
-                    "profile `{}`: customAction binding without macro_id",
-                    self.profile.name
-                );
-            }
-        }
-        Ok(())
+        crate::preflight::validate_profile(self)
     }
 
     /// Look up a macro that can actually run. Deleted rows stay in the table as tombstones
@@ -587,6 +555,7 @@ fn default_debounce_ms() -> u64 {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DaemonConfig {
     /// evdev nodes to read triggers from.
     #[serde(default)]
@@ -632,9 +601,8 @@ impl DaemonConfig {
     pub fn load(path: &std::path::Path) -> Result<Self> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("reading daemon config {}", path.display()))?;
-        let cfg: DaemonConfig = serde_json::from_str(&text)
-            .with_context(|| format!("parsing daemon config {}", path.display()))?;
-        Ok(cfg)
+        crate::preflight::parse_daemon_config(&text)
+            .with_context(|| format!("parsing daemon config {}", path.display()))
     }
 }
 
@@ -649,31 +617,39 @@ pub struct ProfileSet {
     pub active: String,
 }
 
+fn read_profile(path: &std::path::Path) -> Result<ProfileFile> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("reading profile {}", path.display()))?;
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("unnamed");
+    crate::preflight::parse_profile_named(&text, Some(stem))
+        .with_context(|| format!("parsing profile {}", path.display()))
+}
+
+fn read_profile_shape(path: &std::path::Path) -> Result<ProfileFile> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("reading profile {}", path.display()))?;
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("unnamed");
+    crate::preflight::parse_profile_shape(&text, Some(stem))
+        .with_context(|| format!("parsing profile {}", path.display()))
+}
+
+fn same_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+    a == b
+        || matches!(
+            (std::fs::canonicalize(a), std::fs::canonicalize(b)),
+            (Ok(x), Ok(y)) if x == y
+        )
+}
+
 impl ProfileSet {
     pub fn load_dir(dir: &std::path::Path) -> Result<Self> {
-        let mut profiles = BTreeMap::new();
-        let entries = std::fs::read_dir(dir)
-            .with_context(|| format!("reading profiles dir {}", dir.display()))?;
-        for entry in entries {
-            let entry = entry?;
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
-            let text = std::fs::read_to_string(&path)
-                .with_context(|| format!("reading profile {}", path.display()))?;
-            let mut prof: ProfileFile = serde_json::from_str(&text)
-                .with_context(|| format!("parsing profile {}", path.display()))?;
-            if prof.profile.name.is_empty() {
-                prof.profile.name = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("unnamed")
-                    .to_string();
-            }
-            prof.validate()?;
-            profiles.insert(prof.profile.name.clone(), prof);
-        }
+        let (profiles, _) = Self::read_dir(dir, None)?;
         if profiles.is_empty() {
             bail!("no profiles found in {}", dir.display());
         }
@@ -681,6 +657,98 @@ impl ProfileSet {
             active: String::new(),
             profiles,
         })
+    }
+
+    /// Load every profile in `dir`, sorted by path so duplicate-name errors name the same
+    /// pair on every run. A `shape_only` path is parsed without semantic reference checks so an
+    /// explicit update can repair it; its caller validates the proposed replacement.
+    fn read_dir(
+        dir: &std::path::Path,
+        shape_only: Option<&std::path::Path>,
+    ) -> Result<(BTreeMap<String, ProfileFile>, BTreeMap<String, PathBuf>)> {
+        let mut paths = Vec::new();
+        for entry in std::fs::read_dir(dir)
+            .with_context(|| format!("reading profiles dir {}", dir.display()))?
+        {
+            let path = entry?.path();
+            if path.extension().and_then(|e| e.to_str()) == Some("json") {
+                paths.push(path);
+            }
+        }
+        paths.sort();
+        let mut profiles = BTreeMap::new();
+        let mut sources: BTreeMap<String, PathBuf> = BTreeMap::new();
+        for path in paths {
+            let prof = match shape_only {
+                Some(target) if same_path(target, &path) => read_profile_shape(&path)?,
+                _ => read_profile(&path)?,
+            };
+            let name = prof.profile.name.clone();
+            if let Some(first) = sources.get(&name) {
+                let (a, b) = if first <= &path {
+                    (first, &path)
+                } else {
+                    (&path, first)
+                };
+                bail!(
+                    "duplicate profile name `{name}` in {} and {}",
+                    a.display(),
+                    b.display()
+                );
+            }
+            sources.insert(name.clone(), path);
+            profiles.insert(name, prof);
+        }
+        Ok((profiles, sources))
+    }
+
+    /// Validate the profiles already on disk without requiring the directory to exist or
+    /// contain a profile.
+    pub fn validate_existing(dir: &std::path::Path) -> Result<()> {
+        if !dir.exists() {
+            return Ok(());
+        }
+        Self::read_dir(dir, None).map(|_| ())
+    }
+
+    /// Like [`ProfileSet::validate_existing`], but the target file is parsed for fields only so
+    /// an update can repair its dangling references. Every other profile is fully validated.
+    pub fn validate_existing_except(dir: &std::path::Path, target: &std::path::Path) -> Result<()> {
+        if !dir.exists() {
+            return Ok(());
+        }
+        Self::read_dir(dir, Some(target)).map(|_| ())
+    }
+
+    /// Validate `dir` as it would look with `file` written at `target`. Rejects a broken
+    /// neighbour, two other files with the same name, or a proposed name already used by
+    /// another file, before the writer changes any bytes.
+    pub fn validate_replacement(
+        dir: &std::path::Path,
+        target: &std::path::Path,
+        file: &ProfileFile,
+    ) -> Result<()> {
+        file.validate()?;
+        if !dir.exists() {
+            return Ok(());
+        }
+        let (_, sources) = Self::read_dir(dir, Some(target))?;
+        if let Some(source) = sources.get(&file.profile.name) {
+            if !same_path(source, target) {
+                let (a, b): (&std::path::Path, &std::path::Path) = if source.as_path() <= target {
+                    (source.as_path(), target)
+                } else {
+                    (target, source.as_path())
+                };
+                bail!(
+                    "duplicate profile name `{}` in {} and {}",
+                    file.profile.name,
+                    a.display(),
+                    b.display()
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Pick the profile for an active application path: the first profile whose `apps`
