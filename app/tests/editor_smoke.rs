@@ -390,3 +390,41 @@ fn timestamped_delay_chip_edit_changes_plan_and_keeps_later_gaps() {
         status_text(&reopened)
     );
 }
+
+#[test]
+fn zeroed_implicit_gap_keeps_edit_control_in_rune() {
+    let (_tmp, dir) = temp_profiles(GAP_EVENTS);
+    let mut rt = runtime_for(&dir);
+    assert!(texts_under(&rt, "gap-1").iter().any(|t| t == "400 ms"));
+
+    click(&mut rt, "gap-1");
+    type_text(&mut rt, "0");
+    press_key(&mut rt, Key::Enter);
+    let timestamps: Vec<u32> = rt
+        .state
+        .selected()
+        .unwrap()
+        .events
+        .iter()
+        .map(|e| e.timestamp)
+        .collect();
+    assert_eq!(timestamps, vec![0, 0, 50, 100]);
+    assert!(texts_under(&rt, "gap-1").iter().any(|t| t == "0 ms"));
+    assert!(texts_under(&rt, "gap-2").iter().any(|t| t == "50 ms"));
+    assert!(texts_under(&rt, "gap-3").iter().any(|t| t == "50 ms"));
+
+    click(&mut rt, "gap-1");
+    type_text(&mut rt, "400");
+    press_key(&mut rt, Key::Enter);
+    let timestamps: Vec<u32> = rt
+        .state
+        .selected()
+        .unwrap()
+        .events
+        .iter()
+        .map(|e| e.timestamp)
+        .collect();
+    assert_eq!(timestamps, vec![0, 400, 450, 500]);
+    assert!(texts_under(&rt, "gap-2").iter().any(|t| t == "50 ms"));
+    assert!(texts_under(&rt, "gap-3").iter().any(|t| t == "50 ms"));
+}

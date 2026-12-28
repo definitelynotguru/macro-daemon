@@ -202,12 +202,15 @@ fn chip_strip(ws: &Workspace) -> El {
         return strip;
     };
     let offsets = plan_offsets(&macro_def.events);
+    let absolute = macro_def.events.iter().any(|event| event.timestamp > 0);
     let mut previous = 0i64;
     let mut first = true;
     for (index, event) in macro_def.events.iter().enumerate() {
         let gap = (offsets[index] as i64 - previous).max(0) as u64;
         previous = offsets[index] as i64;
-        if event.event_type != EventType::Delay && gap > 0 {
+        let implicit = index == 0
+            || macro_def.events[index - 1].event_type != EventType::Delay;
+        if event.event_type != EventType::Delay && (gap > 0 || (absolute && implicit)) {
             if !first {
                 strip = strip.child(connector());
             }

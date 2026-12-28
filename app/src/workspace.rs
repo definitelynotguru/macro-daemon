@@ -471,10 +471,16 @@ impl Workspace {
         let Some(editing) = self.interval_edit.take() else {
             return true;
         };
-        let outcome = parse_interval_ms(&self.interval_draft.text).and_then(|ms| {
-            self.apply_interval(&editing.macro_id, editing.index, ms)
-                .map(|changed| (changed, ms))
-        });
+        let typed = self.interval_draft.text.trim().parse::<u32>().ok();
+        let current = self.current_interval_ms(&editing.macro_id, editing.index);
+        let outcome = if typed.is_some_and(|ms| current == Some(u64::from(ms))) {
+            Ok((false, typed.unwrap()))
+        } else {
+            parse_interval_ms(&self.interval_draft.text).and_then(|ms| {
+                self.apply_interval(&editing.macro_id, editing.index, ms)
+                    .map(|changed| (changed, ms))
+            })
+        };
         match outcome {
             Ok((changed, ms)) => {
                 self.interval_draft = TextEdit::default();
@@ -491,6 +497,11 @@ impl Workspace {
                 false
             }
         }
+    }
+
+    fn current_interval_ms(&self, macro_id: &str, index: usize) -> Option<u64> {
+        let macro_def = self.open()?.file.macro_by_id(macro_id)?;
+        effective_gap_ms(&macro_def.events, index)
     }
 
     pub fn commit_interval_on_blur(&mut self) -> bool {

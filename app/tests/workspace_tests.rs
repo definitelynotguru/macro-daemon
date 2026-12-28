@@ -842,3 +842,108 @@ fn start_commits_pending_interval_edit_before_playing() {
     assert!(text.contains("250 planned ms"), "{text}");
     assert_eq!(ws.selected().unwrap().events[1].extra_data, 250);
 }
+
+#[test]
+fn timestamped_edit_to_zero_clears_ignored_delay_extras() {
+    let events = vec![
+        MacroEvent::key(8, true),
+        stamped(MacroEvent::key(8, false), 400),
+        stamped(MacroEvent::delay(500), 400),
+        stamped(MacroEvent::key(4, true), 400),
+    ];
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("profiles");
+    write_profile(&dir, "hold.json", &single_macro_file(events));
+    let mut ws = loaded(&dir);
+    assert_eq!(ws.set_interval_ms("m-1", 1, 0), Ok(true));
+    let events = ws.selected().unwrap().events.clone();
+    assert!(events.iter().all(|e| e.timestamp == 0));
+    assert_eq!(events[2].extra_data, 0);
+    assert_eq!(plan_offsets(&events), vec![0, 0, 0, 0]);
+    ws.save_open_profile().unwrap();
+    let saved: ProfileFile =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("hold.json")).unwrap()).unwrap();
+    saved.validate().unwrap();
+    assert_eq!(
+        plan_offsets(&saved.macro_by_id("m-1").unwrap().events),
+        vec![0, 0, 0, 0]
+    );
+}
+
+#[test]
+fn descending_timestamp_same_value_is_clean_and_edit_makes_gap_real() {
+    let events = vec![
+        MacroEvent::key(8, true),
+        stamped(MacroEvent::key(8, false), 400),
+        stamped(MacroEvent::delay(500), 200),
+        stamped(MacroEvent::key(4, true), 200),
+    ];
+    assert_eq!(effective_gap_ms(&events, 2), Some(0));
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("profiles");
+    write_profile(&dir, "hold.json", &single_macro_file(events));
+    let mut ws = loaded(&dir);
+    let original = ws.selected().unwrap().events.clone();
+    assert_eq!(ws.set_interval_ms("m-1", 2, 0), Ok(false));
+    assert!(!ws.dirty());
+    assert_eq!(ws.selected().unwrap().events, original);
+
+    assert_eq!(ws.set_interval_ms("m-1", 2, 25), Ok(true));
+    let events = ws.selected().unwrap().events.clone();
+    assert_eq!(events[2].timestamp, 425);
+    assert_eq!(events[3].timestamp, 425);
+    assert_eq!(plan_offsets(&events), vec![0, 400, 425, 425]);
+    assert_eq!(effective_gap_ms(&events, 2), Some(25));
+}
+
+#[test]
+fn oversized_existing_interval_opens_and_confirms_unchanged() {
+    let events = vec![
+        MacroEvent::key(8, true),
+        MacroEvent::delay(5_000_000),
+        MacroEvent::key(8, false),
+    ];
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("profiles");
+    write_profile(&dir, "hold.json", &single_macro_file(events));
+    let mut ws = loaded(&dir);
+    assert!(ws.begin_interval_edit(1));
+    assert_eq!(ws.interval_draft.text, "5000000");
+    assert!(ws.commit_interval_edit());
+    assert!(!ws.dirty());
+    assert_eq!(ws.selected().unwrap().events[1].extra_data, 5_000_000);
+    assert!(matches!(ws.status, Status::Info(_)));
+
+    assert!(ws.begin_interval_edit(1));
+    ws.interval_draft.text = "250".to_string();
+    assert!(ws.commit_interval_edit());
+    assert!(ws.dirty());
+    assert_eq!(ws.selected().unwrap().events[1].extra_data, 250);
+}
+
+#[test]
+fn zeroing_implicit_gap_clears_redundant_delay_at_zero_timestamp() {
+    let events = vec![
+        MacroEvent::key(8, true),
+        stamped(MacroEvent::delay(400), 0),
+        stamped(MacroEvent::key(8, false), 400),
+    ];
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("profiles");
+    write_profile(&dir, "hold.json", &single_macro_file(events));
+    let mut ws = loaded(&dir);
+    assert_eq!(effective_gap_ms(&ws.selected().unwrap().events, 2), Some(400));
+    assert_eq!(ws.set_interval_ms("m-1", 2, 0), Ok(true));
+    let events = ws.selected().unwrap().events.clone();
+    assert!(events.iter().all(|e| e.timestamp == 0));
+    assert_eq!(events[1].extra_data, 0);
+    assert_eq!(plan_offsets(&events), vec![0, 0, 0]);
+    ws.save_open_profile().unwrap();
+    let saved: ProfileFile =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("hold.json")).unwrap()).unwrap();
+    saved.validate().unwrap();
+    assert_eq!(
+        plan_offsets(&saved.macro_by_id("m-1").unwrap().events),
+        vec![0, 0, 0]
+    );
+}

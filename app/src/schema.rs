@@ -78,9 +78,6 @@ pub fn set_interval_ms(
     index: usize,
     ms: u32,
 ) -> Result<bool, IntervalError> {
-    if ms > MAX_INTERVAL_MS {
-        return Err(IntervalError::OutOfRange);
-    }
     if index >= events.len() {
         return Err(IntervalError::MissingEvent);
     }
@@ -92,16 +89,22 @@ pub fn set_interval_ms(
         if events[index].extra_data == ms {
             return Ok(false);
         }
+        if ms > MAX_INTERVAL_MS {
+            return Err(IntervalError::OutOfRange);
+        }
         events[index].extra_data = ms;
         return Ok(true);
     }
     let offsets = plan_offsets(events);
     let previous = if index == 0 { 0 } else { offsets[index - 1] as i64 };
     let old_gap = offsets[index] as i64 - previous;
-    let delta = i64::from(ms) - old_gap;
-    if delta == 0 {
+    if i64::from(ms) == old_gap.max(0) {
         return Ok(false);
     }
+    if ms > MAX_INTERVAL_MS {
+        return Err(IntervalError::OutOfRange);
+    }
+    let delta = i64::from(ms) - old_gap;
     let mut shifted = Vec::with_capacity(events.len() - index);
     for event in &events[index..] {
         let next = i64::from(event.timestamp) + delta;
@@ -116,6 +119,14 @@ pub fn set_interval_ms(
     }
     if is_delay {
         events[index].extra_data = ms;
+    }
+    if !events.iter().any(|e| e.timestamp > 0) {
+        for event in events
+            .iter_mut()
+            .filter(|event| event.event_type == EventType::Delay)
+        {
+            event.extra_data = 0;
+        }
     }
     Ok(true)
 }
