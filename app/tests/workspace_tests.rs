@@ -1973,12 +1973,65 @@ fn symlinked_profile_saves_target_and_preserves_link_and_permissions() {
         0o600
     );
     assert!(!target_dir.join(".sample.json.lock").exists());
+    assert!(!dir.join(".sample.json.lock").exists());
 
     external_add_hold(&target_dir, "sample.json", 64, "hold-KEY_F5");
     let external_bytes = std::fs::read(&target).unwrap();
     assert!(ws.save_open_profile().is_err());
     assert_eq!(std::fs::read(&target).unwrap(), external_bytes);
     assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_profile_save_locks_the_profile_path_macro_mcp_uses() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("profiles");
+    let target_dir = tmp.path().join("dotfiles");
+    std::fs::create_dir_all(&dir).unwrap();
+    write_profile(&target_dir, "sample.json", &sample_file());
+    let target = target_dir.join("sample.json");
+    std::os::unix::fs::symlink(&target, dir.join("sample.json")).unwrap();
+
+    let mut ws = Workspace::new();
+    ws.load_dir(&dir);
+    ws.select_profile("sample.json");
+    ws.select_macro("m-1");
+    assert_eq!(ws.set_interval_ms("m-1", 2, 250), Ok(true));
+
+    let lock_path = dir.join(".sample.json.lock");
+    let held = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&lock_path)
+        .unwrap();
+    let handle = std::thread::spawn(move || {
+        let result = ws.save_open_profile();
+        (result, ws)
+    });
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    let before: ProfileFile =
+        serde_json::from_str(&std::fs::read_to_string(&target).unwrap()).unwrap();
+    assert_eq!(
+        before.macro_by_id("m-1").unwrap().events[2].extra_data,
+        120,
+        "save must wait on the profile-path lock that macro-mcp uses"
+    );
+
+    drop(held);
+    let _ = std::fs::remove_file(&lock_path);
+    let (result, ws) = handle.join().unwrap();
+    result.unwrap();
+    let saved: ProfileFile =
+        serde_json::from_str(&std::fs::read_to_string(&target).unwrap()).unwrap();
+    assert_eq!(saved.macro_by_id("m-1").unwrap().events[2].extra_data, 250);
+    assert!(!ws.dirty());
+    assert!(!dir.join(".sample.json.lock").exists());
+    assert!(!target_dir.join(".sample.json.lock").exists());
+    assert!(std::fs::symlink_metadata(dir.join("sample.json"))
+        .unwrap()
+        .file_type()
+        .is_symlink());
 }
 
 #[cfg(unix)]

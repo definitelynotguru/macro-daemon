@@ -125,8 +125,20 @@ impl ProfileLock {
                                     let _ = std::fs::remove_file(&tomb);
                                     continue;
                                 }
-                                let _ = std::fs::hard_link(&tomb, &path);
-                                let _ = std::fs::remove_file(&tomb);
+                                match std::fs::hard_link(&tomb, &path) {
+                                    Ok(()) => {
+                                        let _ = std::fs::remove_file(&tomb);
+                                    }
+                                    Err(err) => {
+                                        return Err(err).with_context(|| {
+                                            format!(
+                                                "lock {} changed while breaking a stale lock; the replaced lock is kept at {}",
+                                                path.display(),
+                                                tomb.display()
+                                            )
+                                        });
+                                    }
+                                }
                             }
                             Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
                             Err(_) => {}

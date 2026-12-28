@@ -1105,8 +1105,9 @@ impl Workspace {
         let Some(file_name) = self.open_profile.clone() else {
             anyhow::bail!("no profile open");
         };
-        let path = resolve_write_path(&self.dir.join(&file_name))?;
-        let _lock = ProfileLock::acquire(&path)?;
+        let link_path = self.dir.join(&file_name);
+        let _lock = ProfileLock::acquire(&link_path)?;
+        let path = resolve_write_path(&link_path)?;
         let mut conflict = None;
         let mut text = String::new();
         {
