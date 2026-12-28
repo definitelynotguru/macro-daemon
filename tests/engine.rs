@@ -247,15 +247,15 @@ fn consumer_page_key_resolves_through_consumer_table() {
 
 #[test]
 fn profile_binding_matches_its_trigger() {
-    use macro_daemon::config::TriggerData;
+    use macro_daemon::config::{TriggerData, TriggerKey};
     use macro_daemon::trigger::{InputSample, TRIGGER_KEYBOARD};
 
-    let t = TriggerData {
+    let t = TriggerData::Key(TriggerKey {
         hid_code: 71,
         page: 1,
         trigger_type: 2,
         direction: 1,
-    };
+    });
     let hit = InputSample {
         page: 1,
         hid_code: 71,

@@ -857,9 +857,58 @@ fn rune_keyboard_shortcuts_undo_and_redo_when_not_typing() {
         hold(400),
         "shortcut does not undo the timeline while typing in a field"
     );
+    assert!(
+        rt.state.interval_edit.is_some(),
+        "the focused interval field keeps its own undo"
+    );
+    assert_ne!(rt_status(&rt), "undid last edit");
     assert!(!rt.state.dirty());
     press_key(&mut rt, Key::Escape);
     assert!(rt.state.interval_edit.is_none());
+    click(&mut rt, "redo");
+    assert_eq!(
+        rt.state.selected().unwrap().events,
+        hold(250),
+        "the pre-existing redo entry is preserved, not replaced by the typed value"
+    );
+
+    click(&mut rt, "delay-1");
+    type_text(&mut rt, "abc");
+    rt.key(KeyEvent {
+        key: Key::Command('z'),
+        mods: primary_mods(),
+    });
+    rt.frame(0.05);
+    assert!(rt.state.interval_edit.is_some());
+    assert_eq!(rt.state.selected().unwrap().events, hold(250));
+    press_key(&mut rt, Key::Escape);
+    assert!(rt.state.interval_edit.is_none());
+}
+
+#[test]
+fn workspace_undo_commits_pending_interval_edit_then_undoes_it() {
+    let (_tmp, dir) = single_fixture(hold(400));
+    let mut ws = load_workspace(&dir);
+    assert!(ws.begin_interval_edit(1));
+    ws.interval_draft.text = "250".to_string();
+    assert!(ws.undo_selected());
+    assert_eq!(ws.selected().unwrap().events, hold(400));
+    assert!(!ws.dirty());
+    assert!(ws.interval_edit.is_none());
+    assert!(ws.can_redo());
+    assert!(ws.redo_selected());
+    assert_eq!(ws.selected().unwrap().events, hold(250));
+    assert!(ws.dirty());
+    assert!(ws.can_undo());
+
+    assert!(ws.begin_interval_edit(1));
+    ws.interval_draft.text = "abc".to_string();
+    assert!(!ws.undo_selected());
+    assert!(ws.interval_edit.is_some());
+    assert_eq!(ws.selected().unwrap().events, hold(250));
+    assert!(ws.dirty());
+    assert!(ws.can_undo());
+    assert!(!ws.can_redo());
 }
 
 #[test]

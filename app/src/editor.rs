@@ -54,7 +54,7 @@ pub fn view(ws: &Workspace, _: &mut Cx<Workspace>) -> El {
 }
 
 pub fn handle_shortcut(ws: &mut Workspace, ev: &KeyEvent, _: &mut Tx) -> bool {
-    if ws.picker.is_some() || ws.recording.is_some() {
+    if ws.interval_edit.is_some() || ws.picker.is_some() || ws.recording.is_some() {
         return false;
     }
     if ev.is_command('z') {

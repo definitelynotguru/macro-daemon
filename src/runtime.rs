@@ -235,6 +235,10 @@ impl RuntimeState {
     }
 
     /// Bindings in the active profile matched by a sample, with stable gate keys.
+    ///
+    /// This direct match only covers plain single-key triggers. Chords and tap-hold triggers are
+    /// stateful and resolve through [`crate::resolver::TriggerResolver`] built from
+    /// [`RuntimeState::trigger_plan`].
     pub fn matching_bindings(&self, sample: &InputSample) -> Vec<MatchedBinding<'_>> {
         let Some(profile) = self.active_profile() else {
             return Vec::new();
@@ -250,10 +254,15 @@ impl RuntimeState {
                 gate_key: crate::config::gate_key(
                     binding.id.as_deref(),
                     index,
-                    binding.trigger_data.hid_code,
+                    binding.trigger_data.gate_code(),
                 ),
             })
             .collect()
+    }
+
+    /// Compile the active profile's bindings for the trigger resolver.
+    pub fn trigger_plan(&self) -> crate::resolver::TriggerPlan {
+        crate::resolver::TriggerPlan::from_profile(self.active_profile(), self.cfg.debounce_ms)
     }
 }
 
