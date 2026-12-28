@@ -429,6 +429,236 @@ impl TapHoldTrigger {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Devices
+// ---------------------------------------------------------------------------
+
+/// Stable identity of one evdev node, captured when a reader opens it.
+///
+/// `/dev/input/eventN` is deliberately absent: node numbers move across boots and replugs.
+/// The name, unique name, physical path, and bus ids identify the hardware instead.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceIdentity {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uniq: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phys: Option<String>,
+    pub vendor: u16,
+    pub product: u16,
+}
+
+/// Opt-in source-device scope for a binding. Every configured field must match the device
+/// that produced the input sample. A bare string is shorthand for `{"name": "..."}`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct DeviceSelector {
+    pub name: Option<String>,
+    pub uniq: Option<String>,
+    pub phys: Option<String>,
+    pub vendor: Option<u16>,
+    pub product: Option<u16>,
+}
+
+/// Validate one textual selector field. Shared by raw preflight and typed deserialization.
+pub fn validate_device_text(field: &str, value: &str) -> std::result::Result<(), String> {
+    if value.trim().is_empty() {
+        return Err(format!("device selector `{field}` must not be empty"));
+    }
+    if value.chars().any(char::is_control) {
+        return Err(format!(
+            "device selector `{field}` must not contain control characters"
+        ));
+    }
+    let trimmed = value.trim();
+    if trimmed == "/dev/input" || trimmed.starts_with("/dev/input/") {
+        return Err(format!(
+            "device selector `{field}` must not be a /dev/input path; eventN numbers move across boots, so use the stable name, uniq, or phys printed by --list-devices"
+        ));
+    }
+    Ok(())
+}
+
+impl DeviceSelector {
+    pub fn name(name: impl Into<String>) -> Self {
+        Self {
+            name: Some(name.into()),
+            uniq: None,
+            phys: None,
+            vendor: None,
+            product: None,
+        }
+    }
+
+    /// Valid copyable selector for a concrete device, used by `--list-devices`.
+    /// Text fields that fail selector validation are omitted; bus ids are always kept.
+    pub fn for_identity(identity: &DeviceIdentity) -> Self {
+        Self {
+            name: Some(identity.name.clone())
+                .filter(|text| validate_device_text("name", text).is_ok()),
+            uniq: identity
+                .uniq
+                .clone()
+                .filter(|text| validate_device_text("uniq", text).is_ok()),
+            phys: identity
+                .phys
+                .clone()
+                .filter(|text| validate_device_text("phys", text).is_ok()),
+            vendor: Some(identity.vendor),
+            product: Some(identity.product),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.name.is_none()
+            && self.uniq.is_none()
+            && self.phys.is_none()
+            && self.vendor.is_none()
+            && self.product.is_none()
+    }
+
+    pub fn matches(&self, device: &DeviceIdentity) -> bool {
+        self.name.as_deref().is_none_or(|v| v == device.name)
+            && self
+                .uniq
+                .as_deref()
+                .is_none_or(|v| device.uniq.as_deref() == Some(v))
+            && self
+                .phys
+                .as_deref()
+                .is_none_or(|v| device.phys.as_deref() == Some(v))
+            && self.vendor.is_none_or(|v| v == device.vendor)
+            && self.product.is_none_or(|v| v == device.product)
+    }
+
+    /// False only when two selectors demand different values for the same identity field.
+    /// Absence of hardware means anything else might name the same device.
+    pub fn overlaps(&self, other: &Self) -> bool {
+        let conflict = |a: &Option<String>, b: &Option<String>| match (a, b) {
+            (Some(a), Some(b)) => a != b,
+            _ => false,
+        };
+        !(conflict(&self.name, &other.name)
+            || conflict(&self.uniq, &other.uniq)
+            || conflict(&self.phys, &other.phys)
+            || matches!((self.vendor, other.vendor), (Some(a), Some(b)) if a != b)
+            || matches!((self.product, other.product), (Some(a), Some(b)) if a != b))
+    }
+
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        if self.is_empty() {
+            return Err(
+                "device selector must set at least one of name, uniq, phys, vendor, product".into(),
+            );
+        }
+        for (field, value) in [
+            ("name", &self.name),
+            ("uniq", &self.uniq),
+            ("phys", &self.phys),
+        ] {
+            if let Some(text) = value {
+                validate_device_text(field, text)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Display for DeviceSelector {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match serde_json::to_string(self) {
+            Ok(text) => f.write_str(&text),
+            Err(_) => write!(f, "<invalid device selector>"),
+        }
+    }
+}
+
+impl Serialize for DeviceSelector {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        if let (Some(name), None, None, None, None) = (
+            &self.name,
+            &self.uniq,
+            &self.phys,
+            &self.vendor,
+            &self.product,
+        ) {
+            return s.serialize_str(name);
+        }
+        #[derive(Serialize)]
+        struct SelectorOut<'a> {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            name: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            uniq: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            phys: Option<&'a str>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            vendor: Option<u16>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            product: Option<u16>,
+        }
+        SelectorOut {
+            name: self.name.as_deref(),
+            uniq: self.uniq.as_deref(),
+            phys: self.phys.as_deref(),
+            vendor: self.vendor,
+            product: self.product,
+        }
+        .serialize(s)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeviceSelectorObject {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    uniq: Option<String>,
+    #[serde(default)]
+    phys: Option<String>,
+    #[serde(default)]
+    vendor: Option<u16>,
+    #[serde(default)]
+    product: Option<u16>,
+}
+
+impl<'de> Deserialize<'de> for DeviceSelector {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(d)?;
+        let selector = match value {
+            serde_json::Value::String(name) => Self::name(name),
+            serde_json::Value::Object(_) => {
+                let object: DeviceSelectorObject =
+                    serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+                Self {
+                    name: object.name,
+                    uniq: object.uniq,
+                    phys: object.phys,
+                    vendor: object.vendor,
+                    product: object.product,
+                }
+            }
+            _ => {
+                return Err(serde::de::Error::custom(
+                    "device must be a device name string or an object with name, uniq, phys, vendor, or product",
+                ))
+            }
+        };
+        selector.validate().map_err(serde::de::Error::custom)?;
+        Ok(selector)
+    }
+}
+
+/// True when two binding device scopes could match the same physical device. A global binding
+/// (no selector) overlaps every scope; two selectors overlap unless they disagree on a field.
+pub fn device_scopes_overlap(a: Option<&DeviceSelector>, b: Option<&DeviceSelector>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.overlaps(b),
+        _ => true,
+    }
+}
+
 /// `types.Trigger` (MACRO_SPEC.md §D.2) — the physical control that fires a binding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TriggerData {
@@ -655,6 +885,9 @@ pub struct Binding {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub macro_id: Option<String>,
     pub trigger_data: TriggerData,
+    /// Optional source-device scope. `None` keeps the binding global across all devices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<DeviceSelector>,
     #[serde(default)]
     pub playback_options_data: PlaybackOptions,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -677,6 +910,15 @@ impl Binding {
     /// True when the binding's own macro or a tap-hold target references `macro_id`.
     pub fn references_macro(&self, macro_id: &str) -> bool {
         self.macro_id.as_deref() == Some(macro_id) || self.trigger_data.references_macro(macro_id)
+    }
+
+    /// True when this binding's device scope admits input from `device`. Global bindings admit
+    /// every source; scoped bindings require a source whose stable identity matches.
+    pub fn matches_device(&self, device: Option<&DeviceIdentity>) -> bool {
+        match &self.device {
+            None => true,
+            Some(selector) => device.is_some_and(|identity| selector.matches(identity)),
+        }
     }
 }
 

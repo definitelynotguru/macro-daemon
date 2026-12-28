@@ -934,6 +934,7 @@ fn add_external_hold(dir: &std::path::Path) {
         config_id: None,
         macro_id: Some("hold-KEY_F5".to_string()),
         trigger_data: TriggerData::key(64),
+        device: None,
         playback_options_data: PlaybackOptions::default(),
         os_macro_type: String::new(),
         transparent_macro_data: None,

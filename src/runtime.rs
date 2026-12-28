@@ -238,17 +238,27 @@ impl RuntimeState {
     ///
     /// This direct match only covers plain single-key triggers. Chords and tap-hold triggers are
     /// stateful and resolve through [`crate::resolver::TriggerResolver`] built from
-    /// [`RuntimeState::trigger_plan`].
+    /// [`RuntimeState::trigger_plan`]. Device-scoped bindings admit only samples from a matching
+    /// source device, and shadow global bindings on the same key for that device.
     pub fn matching_bindings(&self, sample: &InputSample) -> Vec<MatchedBinding<'_>> {
         let Some(profile) = self.active_profile() else {
             return Vec::new();
         };
-        profile
+        let mut matching: Vec<(usize, &Binding, bool)> = profile
             .bindings
             .iter()
             .enumerate()
-            .filter(|(_, binding)| sample.matches(&binding.trigger_data))
-            .map(|(index, binding)| MatchedBinding {
+            .filter(|(_, binding)| {
+                sample.matches(&binding.trigger_data)
+                    && binding.matches_device(sample.device.as_ref())
+            })
+            .map(|(index, binding)| (index, binding, binding.device.is_some()))
+            .collect();
+        let specific_matches = matching.iter().any(|(_, _, scoped)| *scoped);
+        matching.retain(|(_, _, scoped)| !specific_matches || *scoped);
+        matching
+            .into_iter()
+            .map(|(index, binding, _)| MatchedBinding {
                 index,
                 binding,
                 gate_key: crate::config::gate_key(

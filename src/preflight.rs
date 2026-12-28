@@ -11,8 +11,9 @@ use anyhow::{bail, Result};
 use serde_json::Value;
 
 use crate::config::{
-    binding_types, DaemonConfig, ProfileFile, ProfileSet, TriggerData, TriggerKey, TriggerTarget,
-    CHORD_MAX_KEYS, CHORD_MIN_KEYS, CHORD_TIMEOUT_MAX_MS, CHORD_TIMEOUT_MIN_MS, CONFIG_VERSION,
+    binding_types, device_scopes_overlap, validate_device_text, DaemonConfig, DeviceSelector,
+    ProfileFile, ProfileSet, TriggerData, TriggerKey, TriggerTarget, CHORD_MAX_KEYS,
+    CHORD_MIN_KEYS, CHORD_TIMEOUT_MAX_MS, CHORD_TIMEOUT_MIN_MS, CONFIG_VERSION,
     TAPPING_TERM_MAX_MS, TAPPING_TERM_MIN_MS,
 };
 use crate::keymap::Keymap;
@@ -69,6 +70,7 @@ const EVENT_FIELDS: &[&str] = &["code", "extraData", "page", "timestamp", "type"
 const RECORDING_FIELDS: &[&str] = &["timeout"];
 const BINDING_FIELDS: &[&str] = &[
     "config_id",
+    "device",
     "id",
     "is_passthrough",
     "macro_id",
@@ -78,6 +80,7 @@ const BINDING_FIELDS: &[&str] = &[
     "trigger_data",
     "type",
 ];
+const DEVICE_SELECTOR_FIELDS: &[&str] = &["name", "phys", "product", "uniq", "vendor"];
 const TRIGGER_FIELDS: &[&str] = &["direction", "hidCode", "page", "type"];
 const TRIGGER_KEY_KIND_FIELDS: &[&str] = &["direction", "hidCode", "kind", "page", "type"];
 const CHORD_TRIGGER_FIELDS: &[&str] = &["keys", "kind", "timeout_ms"];
@@ -157,8 +160,11 @@ fn unsupported_behavior_fix(field: &str) -> Option<&'static str> {
         "layer" | "layers" => {
             Some("remove it; layers are not implemented, use one profile per app")
         }
-        "device" | "source_device" | "sourceDevice" => Some(
-            "remove it; device-scoped bindings are not implemented, set `devices` in daemon.json",
+        "device" => Some(
+            "set `device` on the binding object (sibling of `trigger_data`) to a device name or selector object from --list-devices",
+        ),
+        "source_device" | "sourceDevice" => Some(
+            "use `device` on the binding object with a stable selector from --list-devices",
         ),
         _ => None,
     }
@@ -294,6 +300,9 @@ pub fn check_profile_value(root: &Value) -> Vec<Finding> {
             check_fields(binding, &base, BINDING_FIELDS, true, &mut findings);
             if let Some(trigger) = binding.get("trigger_data") {
                 check_trigger_fields(trigger, &format!("{base}.trigger_data"), &mut findings);
+            }
+            if let Some(device) = binding.get("device") {
+                check_device_selector(device, &format!("{base}.device"), &mut findings);
             }
             if let Some(playback) = binding.get("playback_options_data") {
                 check_fields(
@@ -466,6 +475,72 @@ fn check_trigger_target_value(value: &Value, path: &str, findings: &mut Vec<Find
         return;
     }
     check_trigger_key_value(value, path, findings);
+}
+
+fn check_device_selector(value: &Value, path: &str, findings: &mut Vec<Finding>) {
+    match value {
+        Value::String(text) => {
+            if let Err(message) = validate_device_text("name", text) {
+                findings.push(Finding {
+                    path: path.to_string(),
+                    message,
+                    suggestion: "use a non-empty device name or the selector object printed by --list-devices".into(),
+                });
+            }
+        }
+        Value::Object(object) => {
+            check_fields(value, path, DEVICE_SELECTOR_FIELDS, false, findings);
+            if object.is_empty() {
+                findings.push(Finding {
+                    path: path.to_string(),
+                    message: "device selector must set at least one of name, uniq, phys, vendor, product".into(),
+                    suggestion: "use a device name string or a selector object with stable identity fields from --list-devices".into(),
+                });
+                return;
+            }
+            for field in ["name", "uniq", "phys"] {
+                let Some(field_value) = object.get(field) else {
+                    continue;
+                };
+                match field_value {
+                    Value::String(text) => {
+                        if let Err(message) = validate_device_text(field, text) {
+                            findings.push(Finding {
+                                path: child_path(path, field),
+                                message,
+                                suggestion: "use a non-empty stable string from --list-devices; do not use /dev/input paths".into(),
+                            });
+                        }
+                    }
+                    _ => findings.push(Finding {
+                        path: child_path(path, field),
+                        message: format!("`{field}` must be a non-empty string"),
+                        suggestion: format!("set `{field}` to the value printed by --list-devices"),
+                    }),
+                }
+            }
+            for field in ["vendor", "product"] {
+                let Some(field_value) = object.get(field) else {
+                    continue;
+                };
+                let valid = field_value
+                    .as_i64()
+                    .is_some_and(|value| (0..=65_535).contains(&value));
+                if !valid {
+                    findings.push(Finding {
+                        path: child_path(path, field),
+                        message: format!("`{field}` must be an integer 0..=65535"),
+                        suggestion: format!("use the numeric {field} id printed by --list-devices"),
+                    });
+                }
+            }
+        }
+        _ => findings.push(Finding {
+            path: path.to_string(),
+            message: "device selector must be a string or object".into(),
+            suggestion: "use a device name string or an object with name, uniq, phys, vendor, or product from --list-devices".into(),
+        }),
+    }
 }
 
 fn check_trigger_fields(value: &Value, path: &str, findings: &mut Vec<Finding>) {
@@ -706,6 +781,19 @@ fn check_semantic_trigger_key(
     }
 }
 
+struct TriggerClaim<'a> {
+    binding_index: usize,
+    key: (u8, u16),
+    device: Option<&'a DeviceSelector>,
+}
+
+struct ChordClaim<'a> {
+    binding_index: usize,
+    key_index: usize,
+    key: (u8, u16),
+    device: Option<&'a DeviceSelector>,
+}
+
 pub fn profile_findings(file: &ProfileFile) -> Vec<Finding> {
     let mut findings = Vec::new();
     if file.version != CONFIG_VERSION {
@@ -740,12 +828,22 @@ pub fn profile_findings(file: &ProfileFile) -> Vec<Finding> {
         }
     }
 
-    let mut tap_keys: BTreeMap<(u8, u16), usize> = BTreeMap::new();
-    let mut plain_claims: Vec<(usize, (u8, u16))> = Vec::new();
-    let mut chord_claims: Vec<(usize, usize, (u8, u16))> = Vec::new();
+    let mut tap_claims: Vec<TriggerClaim<'_>> = Vec::new();
+    let mut plain_claims: Vec<TriggerClaim<'_>> = Vec::new();
+    let mut chord_claims: Vec<ChordClaim<'_>> = Vec::new();
 
     for (i, binding) in file.bindings.iter().enumerate() {
         let tap_hold = matches!(binding.trigger_data, TriggerData::TapHold(_));
+        if let Some(device) = &binding.device {
+            if let Err(message) = device.validate() {
+                findings.push(Finding {
+                    path: format!("bindings[{i}].device"),
+                    message,
+                    suggestion:
+                        "use a device name or the selector object printed by --list-devices".into(),
+                });
+            }
+        }
         if let Some(id) = &binding.macro_id {
             if !tap_hold && !file.macros.iter().any(|m| &m.id == id) {
                 findings.push(Finding {
@@ -770,7 +868,11 @@ pub fn profile_findings(file: &ProfileFile) -> Vec<Finding> {
         match &binding.trigger_data {
             TriggerData::Key(key) => {
                 if matches!(key.trigger_type, 0 | 2 | 13) {
-                    plain_claims.push((i, (key.page, key.hid_code)));
+                    plain_claims.push(TriggerClaim {
+                        binding_index: i,
+                        key: (key.page, key.hid_code),
+                        device: binding.device.as_ref(),
+                    });
                 }
             }
             TriggerData::Chord(chord) => {
@@ -816,7 +918,12 @@ pub fn profile_findings(file: &ProfileFile) -> Vec<Finding> {
                     } else {
                         seen_keys.insert(id, j);
                     }
-                    chord_claims.push((i, j, id));
+                    chord_claims.push(ChordClaim {
+                        binding_index: i,
+                        key_index: j,
+                        key: id,
+                        device: binding.device.as_ref(),
+                    });
                 }
             }
             TriggerData::TapHold(tap_hold) => {
@@ -844,16 +951,25 @@ pub fn profile_findings(file: &ProfileFile) -> Vec<Finding> {
                 let key = tap_hold.key();
                 check_semantic_trigger_key(&key, &base, KeyUse::Trigger, &mut findings);
                 let id = (key.page, key.hid_code);
-                if let Some(first) = tap_keys.get(&id) {
+                let scope = binding.device.as_ref();
+                let duplicate_tap = tap_claims
+                    .iter()
+                    .find(|claim| claim.key == id && device_scopes_overlap(claim.device, scope))
+                    .map(|claim| claim.binding_index);
+                if let Some(first) = duplicate_tap {
                     findings.push(Finding {
                         path: base.clone(),
                         message: format!(
                             "duplicate tap_hold trigger for this key (first at bindings[{first}].trigger_data)"
                         ),
-                        suggestion: "use one tap_hold trigger per key".into(),
+                        suggestion: "use one tap_hold trigger per key and device scope".into(),
                     });
                 } else {
-                    tap_keys.insert(id, i);
+                    tap_claims.push(TriggerClaim {
+                        binding_index: i,
+                        key: id,
+                        device: scope,
+                    });
                 }
                 if !(TAPPING_TERM_MIN_MS..=TAPPING_TERM_MAX_MS).contains(&tap_hold.tapping_term_ms)
                 {
@@ -900,25 +1016,36 @@ pub fn profile_findings(file: &ProfileFile) -> Vec<Finding> {
         }
     }
 
-    for (binding_index, id) in &plain_claims {
-        if let Some(first) = tap_keys.get(id) {
+    for claim in &plain_claims {
+        let conflict = tap_claims
+            .iter()
+            .find(|tap| tap.key == claim.key && device_scopes_overlap(tap.device, claim.device))
+            .map(|tap| tap.binding_index);
+        if let Some(first) = conflict {
             findings.push(Finding {
-                path: format!("bindings[{binding_index}].trigger_data"),
+                path: format!("bindings[{}].trigger_data", claim.binding_index),
                 message: format!(
                     "single-key trigger conflicts with tap_hold trigger on the same key at bindings[{first}].trigger_data"
                 ),
-                suggestion: "use distinct keys for tap_hold and single-key triggers".into(),
+                suggestion: "use distinct keys for tap_hold and single-key triggers, or give them disjoint device scopes".into(),
             });
         }
     }
-    for (binding_index, key_index, id) in &chord_claims {
-        if let Some(first) = tap_keys.get(id) {
+    for claim in &chord_claims {
+        let conflict = tap_claims
+            .iter()
+            .find(|tap| tap.key == claim.key && device_scopes_overlap(tap.device, claim.device))
+            .map(|tap| tap.binding_index);
+        if let Some(first) = conflict {
             findings.push(Finding {
-                path: format!("bindings[{binding_index}].trigger_data.keys[{key_index}]"),
+                path: format!(
+                    "bindings[{}].trigger_data.keys[{}]",
+                    claim.binding_index, claim.key_index
+                ),
                 message: format!(
                     "chord key conflicts with tap_hold trigger on the same key at bindings[{first}].trigger_data"
                 ),
-                suggestion: "use distinct keys for tap_hold and chord triggers".into(),
+                suggestion: "use distinct keys for tap_hold and chord triggers, or give them disjoint device scopes".into(),
             });
         }
     }

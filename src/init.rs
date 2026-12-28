@@ -67,6 +67,7 @@ fn starter_profile() -> ProfileFile {
             config_id: None,
             macro_id: Some("m-hold-e".to_string()),
             trigger_data: TriggerData::key(92),
+            device: None,
             playback_options_data: PlaybackOptions::default(),
             os_macro_type: String::new(),
             transparent_macro_data: None,

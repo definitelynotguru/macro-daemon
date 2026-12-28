@@ -43,6 +43,7 @@ fn binding_for(macro_id: &str, hid: u16) -> Binding {
         config_id: None,
         macro_id: Some(macro_id.to_string()),
         trigger_data: TriggerData::key(hid),
+        device: None,
         playback_options_data: PlaybackOptions::default(),
         os_macro_type: String::new(),
         transparent_macro_data: None,
