@@ -133,6 +133,12 @@ impl Keymap {
         self.reverse.get(&evdev).copied()
     }
 
+    /// evdev key → the canonical key name for that code.
+    pub fn name_for_evdev(&self, evdev: i32) -> Option<&str> {
+        let (page, code) = self.reverse(evdev)?;
+        self.lookup(page, code).map(|key| key.name.as_str())
+    }
+
     /// evdev constant name (e.g. `KEY_SCROLLLOCK`) → evdev code, for config hotkeys.
     pub fn by_name(&self, name: &str) -> Option<i32> {
         self.by_name.get(name).copied()
