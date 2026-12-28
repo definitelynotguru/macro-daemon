@@ -5,7 +5,7 @@
 //! pairs those events, scores browser-observed holds against the requested
 //! duration, and keeps the cold attempt separate from warm holds.
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
 use macro_daemon::config::MacroEvent;
@@ -100,10 +100,12 @@ fn validate_event(
 /// Expects exactly `expected_holds` keydown/keyup pairs in order, with no
 /// repeats or untrusted events. Returns each hold in milliseconds.
 pub fn observed_holds(events: &[BrowserKeyEvent], expected_holds: usize) -> Result<Vec<f64>> {
-    if events.len() != expected_holds * 2 {
+    let expected_events = expected_holds
+        .checked_mul(2)
+        .context("hold count is too large")?;
+    if events.len() != expected_events {
         bail!(
-            "expected {} KeyE events ({expected_holds} keydown/keyup pairs), observed {}",
-            expected_holds * 2,
+            "expected {expected_events} KeyE events ({expected_holds} keydown/keyup pairs), observed {}",
             events.len()
         );
     }

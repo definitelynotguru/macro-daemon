@@ -241,8 +241,9 @@
 <script>
 (() => {
   const params = new URLSearchParams(location.search);
-  const holdParam = Number(params.get("hold"));
-  const requested = params.has("hold") && Number.isFinite(holdParam) && holdParam >= 0 ? holdParam : 400;
+  const holdValue = params.get("hold");
+  const holdParam = holdValue === null ? NaN : Number(holdValue);
+  const requested = holdValue !== null && holdValue.trim() !== "" && Number.isFinite(holdParam) && holdParam >= 0 ? holdParam : 400;
   const tolerance = 10;
   const events = [];
   const holds = [];

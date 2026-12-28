@@ -471,7 +471,9 @@ fn unique_temp_dir() -> Result<PathBuf> {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    Ok(std::env::temp_dir().join(format!("macro-e2e-browser-{}-{nanos}", std::process::id())))
+    let temp =
+        std::env::temp_dir().join(format!("macro-e2e-browser-{}-{nanos}", std::process::id()));
+    std::path::absolute(&temp).with_context(|| format!("resolving temp path {}", temp.display()))
 }
 
 fn file_url(path: &Path, hold_ms: u32) -> Result<String> {
@@ -551,11 +553,13 @@ fn wait_for_devtools(process: &mut BrowserProcess) -> Result<(u16, String)> {
 }
 
 fn bridge_timings(calls: &[KeyCall], expected_holds: usize) -> Result<Vec<BridgeTiming>> {
-    if calls.len() != expected_holds * 2 {
+    let expected_calls = expected_holds
+        .checked_mul(2)
+        .context("hold count is too large")?;
+    if calls.len() != expected_calls {
         bail!(
-            "engine issued {} KEY_E injector calls for {expected_holds} holds; expected {}",
-            calls.len(),
-            expected_holds * 2
+            "engine issued {} KEY_E injector calls for {expected_holds} holds; expected {expected_calls}",
+            calls.len()
         );
     }
     let mut timings = Vec::with_capacity(expected_holds);
@@ -612,7 +616,12 @@ fn run(cli: &Cli) -> Result<(), Failure> {
             anyhow::anyhow!("--warm-holds must be at least 1"),
         ));
     }
-    let total_holds = COLD_HOLDS + cli.warm_holds;
+    let total_holds = COLD_HOLDS.checked_add(cli.warm_holds).ok_or_else(|| {
+        Failure::new(
+            "invalid_arguments",
+            anyhow::anyhow!("--warm-holds is too large"),
+        )
+    })?;
     let requested_ms = f64::from(cli.hold_ms);
     let browser_bin = find_browser(cli.browser.as_deref())
         .map_err(|error| Failure::new("browser_unavailable", error))?;
