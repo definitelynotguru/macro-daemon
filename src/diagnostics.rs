@@ -5,9 +5,11 @@
 //! an unavailable receiver is never reported as a pass.
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
-use std::io;
+use std::fs::OpenOptions;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -17,6 +19,11 @@ use crate::engine::{plan_offsets, RunStats};
 use crate::keymap::Keymap;
 
 const FINISHED_HISTORY: usize = 32;
+/// Maximum observed events retained per run; `EngineObservation::events_total` stays exact.
+pub const MAX_RETAINED_EVENTS: usize = 512;
+/// Maximum completed holds retained per run; `EngineObservation::holds_total` stays exact.
+pub const MAX_RETAINED_HOLDS: usize = 512;
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// Wall-clock point where engine observations are taken.
 pub const ENGINE_BOUNDARY: &str =
@@ -137,6 +144,15 @@ pub enum HeldInput {
     Button { evdev: i32 },
 }
 
+impl From<crate::inject::HeldInput> for HeldInput {
+    fn from(input: crate::inject::HeldInput) -> Self {
+        match input {
+            crate::inject::HeldInput::Key(evdev) => HeldInput::Key { evdev },
+            crate::inject::HeldInput::Button(evdev) => HeldInput::Button { evdev },
+        }
+    }
+}
+
 impl HeldInput {
     pub fn evdev(self) -> i32 {
         match self {
@@ -243,8 +259,14 @@ pub struct EngineObservation {
     pub skipped: u32,
     pub cancelled: bool,
     pub error: Option<String>,
+    /// Retained prefix of observed events, bounded by [`MAX_RETAINED_EVENTS`].
     pub events: Vec<ObservedEvent>,
+    /// Total observed events, including any dropped from `events`.
+    pub events_total: u64,
+    /// Retained prefix of completed holds, bounded by [`MAX_RETAINED_HOLDS`].
     pub holds: Vec<ObservedHold>,
+    /// Total completed holds, including any dropped from `holds`.
+    pub holds_total: u64,
     pub held_at_end: Vec<HeldInput>,
 }
 
@@ -380,6 +402,8 @@ struct ActiveRunState {
     iteration_started: Instant,
     injected_live: u32,
     sequence: usize,
+    events_total: u64,
+    holds_total: u64,
     current_held: Vec<HeldInput>,
     open_holds: BTreeMap<HeldInput, OpenHold>,
     events: Vec<ObservedEvent>,
@@ -391,12 +415,132 @@ struct HeldEntry {
     since: Instant,
 }
 
+struct PendingSnapshot {
+    snapshot: Option<(u64, DiagnosticsSnapshot)>,
+    published_revision: u64,
+    written_revision: u64,
+}
+
+struct StatusShared {
+    pending: Mutex<PendingSnapshot>,
+    done: Condvar,
+}
+
+struct StatusWriter {
+    shared: Arc<StatusShared>,
+    wake: mpsc::SyncSender<()>,
+}
+
+impl StatusWriter {
+    fn spawn(path: PathBuf) -> io::Result<Arc<Self>> {
+        let shared = Arc::new(StatusShared {
+            pending: Mutex::new(PendingSnapshot {
+                snapshot: None,
+                published_revision: 0,
+                written_revision: 0,
+            }),
+            done: Condvar::new(),
+        });
+        let (wake, wake_rx) = mpsc::sync_channel::<()>(1);
+        let worker_shared = Arc::clone(&shared);
+        std::thread::Builder::new()
+            .name("macro-diagnostics-status".to_string())
+            .spawn(move || status_writer_loop(worker_shared, wake_rx, path))?;
+        Ok(Arc::new(Self { shared, wake }))
+    }
+
+    /// Queue the newest snapshot without waiting for disk I/O or blocking the caller.
+    fn publish(&self, revision: u64, snapshot: DiagnosticsSnapshot) {
+        {
+            let mut pending = self
+                .shared
+                .pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if revision <= pending.published_revision {
+                return;
+            }
+            pending.published_revision = revision;
+            pending.snapshot = Some((revision, snapshot));
+        }
+        let _ = self.wake.try_send(());
+    }
+
+    fn flush(&self) {
+        let mut pending = self
+            .shared
+            .pending
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let target = pending.published_revision;
+        while pending.written_revision < target {
+            pending = self
+                .shared
+                .done
+                .wait(pending)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+}
+
+fn status_writer_loop(shared: Arc<StatusShared>, wake: mpsc::Receiver<()>, path: PathBuf) {
+    while wake.recv().is_ok() {
+        loop {
+            let next = {
+                let mut pending = shared
+                    .pending
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                pending.snapshot.take()
+            };
+            let Some((revision, snapshot)) = next else {
+                break;
+            };
+            if let Err(error) = write_status_json(&path, &snapshot) {
+                tracing::warn!(
+                    %error,
+                    path = %path.display(),
+                    "failed to write diagnostics status file"
+                );
+            }
+            let mut pending = shared
+                .pending
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if revision > pending.written_revision {
+                pending.written_revision = revision;
+            }
+            shared.done.notify_all();
+            if pending.snapshot.is_none() {
+                break;
+            }
+        }
+    }
+}
+
 struct MonitorState {
     next_run_id: u64,
+    revision: u64,
     active: BTreeMap<u64, ActiveRunState>,
     held: BTreeMap<HeldInput, HeldEntry>,
     finished: VecDeque<EngineObservation>,
-    status_file: Option<PathBuf>,
+    status_path: Option<PathBuf>,
+    status_writer: Option<Arc<StatusWriter>>,
+}
+
+type PendingPublish = (Arc<StatusWriter>, u64, DiagnosticsSnapshot);
+
+fn pending_publish(state: &mut MonitorState) -> Option<PendingPublish> {
+    let writer = state.status_writer.clone()?;
+    state.revision = state.revision.wrapping_add(1);
+    let snapshot = snapshot_from(state, Instant::now());
+    Some((writer, state.revision, snapshot))
+}
+
+fn publish_pending(pending: Option<PendingPublish>) {
+    if let Some((writer, revision, snapshot)) = pending {
+        writer.publish(revision, snapshot);
+    }
 }
 
 /// Shared live diagnostics for active runs, held inputs, and bounded finished history.
@@ -417,13 +561,29 @@ impl RunMonitor {
     }
 
     pub fn with_status_file(path: Option<PathBuf>) -> Self {
+        let status_writer = match &path {
+            Some(path) => match StatusWriter::spawn(path.clone()) {
+                Ok(writer) => Some(writer),
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        path = %path.display(),
+                        "failed to start diagnostics status writer; live updates disabled"
+                    );
+                    None
+                }
+            },
+            None => None,
+        };
         Self {
             shared: Arc::new(Mutex::new(MonitorState {
                 next_run_id: 1,
+                revision: 0,
                 active: BTreeMap::new(),
                 held: BTreeMap::new(),
                 finished: VecDeque::new(),
-                status_file: path,
+                status_path: path,
+                status_writer,
             })),
         }
     }
@@ -442,14 +602,17 @@ impl RunMonitor {
                 iteration_started: now,
                 injected_live: 0,
                 sequence: 0,
+                events_total: 0,
+                holds_total: 0,
                 current_held: Vec::new(),
                 open_holds: BTreeMap::new(),
                 events: Vec::new(),
                 holds: Vec::new(),
             },
         );
-        persist(&state);
+        let pending = pending_publish(&mut state);
         drop(state);
+        publish_pending(pending);
         RunTracker {
             monitor: self.clone(),
             run_id,
@@ -473,19 +636,53 @@ impl RunMonitor {
         self.lock().finished.iter().cloned().collect()
     }
 
-    /// Clear physical held inputs after a stop barrier released them directly.
+    /// Clear released held inputs after a stop barrier released them directly.
     pub fn clear_held(&self) {
-        let mut state = self.lock();
-        state.held.clear();
-        for run in state.active.values_mut() {
-            run.current_held.clear();
-        }
-        persist(&state);
+        self.settle_held(&[]);
     }
 
+    /// After a stop barrier, keep only inputs whose physical release failed visible.
+    ///
+    /// Successfully released inputs clear immediately. An input whose key-up failed stays
+    /// listed as an intentional hold, because the physical input is still down.
+    pub fn settle_held(&self, remaining: &[HeldInput]) {
+        let keep: BTreeSet<HeldInput> = remaining.iter().copied().collect();
+        let mut state = self.lock();
+        let now = Instant::now();
+        state.held.retain(|input, _| keep.contains(input));
+        for input in &keep {
+            let entry = state.held.entry(*input).or_insert_with(|| HeldEntry {
+                owners: BTreeSet::new(),
+                since: now,
+            });
+            entry.owners.clear();
+        }
+        for run in state.active.values_mut() {
+            run.current_held.retain(|input| keep.contains(input));
+        }
+        let pending = pending_publish(&mut state);
+        drop(state);
+        publish_pending(pending);
+    }
+
+    /// Write the current snapshot synchronously, returning any path or I/O error.
     pub fn write_snapshot(&self) -> io::Result<()> {
-        let state = self.lock();
-        write_snapshot_file(&state, Instant::now())
+        let (path, snapshot) = {
+            let state = self.lock();
+            let Some(path) = state.status_path.clone() else {
+                return Ok(());
+            };
+            (path, snapshot_from(&state, Instant::now()))
+        };
+        write_status_json(&path, &snapshot)
+    }
+
+    /// Wait until the background writer has attempted every published snapshot.
+    pub fn flush_status(&self) {
+        let writer = self.lock().status_writer.clone();
+        if let Some(writer) = writer {
+            writer.flush();
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, MonitorState> {
@@ -566,6 +763,7 @@ impl RunTracker {
         );
         let sequence = run.sequence;
         run.sequence += 1;
+        run.events_total += 1;
         if plan_index.is_some() {
             run.injected_live += 1;
         }
@@ -599,15 +797,18 @@ impl RunTracker {
                     } else {
                         None
                     };
-                    run.holds.push(ObservedHold {
-                        input,
-                        press_iteration: open.press_iteration,
-                        release_iteration: iteration,
-                        press_ms: open.press_ms,
-                        release_ms: round3(open.press_ms + duration_ms),
-                        duration_ms,
-                        planned_hold_ms,
-                    });
+                    run.holds_total += 1;
+                    if run.holds.len() < MAX_RETAINED_HOLDS {
+                        run.holds.push(ObservedHold {
+                            input,
+                            press_iteration: open.press_iteration,
+                            release_iteration: iteration,
+                            press_ms: open.press_ms,
+                            release_ms: round3(open.press_ms + duration_ms),
+                            duration_ms,
+                            planned_hold_ms,
+                        });
+                    }
                 }
                 run.current_held.retain(|held| *held != input);
                 if let Some(entry) = held.get_mut(&input) {
@@ -618,15 +819,19 @@ impl RunTracker {
                 }
             }
         }
-        run.events.push(ObservedEvent {
-            sequence,
-            iteration,
-            plan_index,
-            planned_offset_ms,
-            observed_ms,
-            action,
-        });
-        persist(&state);
+        if run.events.len() < MAX_RETAINED_EVENTS {
+            run.events.push(ObservedEvent {
+                sequence,
+                iteration,
+                plan_index,
+                planned_offset_ms,
+                observed_ms,
+                action,
+            });
+        }
+        let pending = pending_publish(&mut state);
+        drop(state);
+        publish_pending(pending);
     }
 
     /// Finish the run, publish its observation, and keep intentional holds visible.
@@ -656,14 +861,18 @@ impl RunTracker {
             cancelled: finish.cancelled,
             error,
             events: run.events,
+            events_total: run.events_total,
             holds: run.holds,
+            holds_total: run.holds_total,
             held_at_end: run.current_held,
         };
         state.finished.push_back(observation.clone());
         while state.finished.len() > FINISHED_HISTORY {
             state.finished.pop_front();
         }
-        persist(&state);
+        let pending = pending_publish(&mut state);
+        drop(state);
+        publish_pending(pending);
         Some(observation)
     }
 }
@@ -700,31 +909,74 @@ fn snapshot_from(state: &MonitorState, now: Instant) -> DiagnosticsSnapshot {
     }
 }
 
-fn persist(state: &MonitorState) {
-    if let Err(error) = write_snapshot_file(state, Instant::now()) {
-        tracing::warn!(%error, "failed to write diagnostics status file");
-    }
-}
-
-fn write_snapshot_file(state: &MonitorState, now: Instant) -> io::Result<()> {
-    let Some(path) = &state.status_file else {
-        return Ok(());
-    };
-    write_status_json(path, &snapshot_from(state, now))
-}
-
 fn write_status_json(path: &Path, snapshot: &DiagnosticsSnapshot) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
         }
     }
+    if let Ok(metadata) = std::fs::symlink_metadata(path) {
+        if metadata.file_type().is_symlink() || !metadata.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "status path {} must be a regular file, not a symlink or directory",
+                    path.display()
+                ),
+            ));
+        }
+    }
     let bytes = serde_json::to_vec_pretty(snapshot).map_err(io::Error::other)?;
-    let mut temp_name = path.as_os_str().to_os_string();
-    temp_name.push(".tmp");
-    let temp = PathBuf::from(temp_name);
-    std::fs::write(&temp, bytes)?;
-    std::fs::rename(&temp, path)
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let file_name = path.file_name().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "status path must name a file",
+        )
+    })?;
+    let mut temp = None;
+    let mut last_collision = None;
+    for _ in 0..32 {
+        let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut name = std::ffi::OsString::from(".");
+        name.push(file_name);
+        name.push(format!(".{}.{}.tmp", std::process::id(), counter));
+        let candidate = parent.join(name);
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                temp = Some((candidate, file));
+                break;
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                last_collision = Some(error);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    let Some((temp_path, mut file)) = temp else {
+        return Err(last_collision.unwrap_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "could not create a unique status temp file",
+            )
+        }));
+    };
+    let write_result = file.write_all(&bytes).and_then(|()| {
+        drop(file);
+        std::fs::rename(&temp_path, path)
+    });
+    if let Err(error) = write_result {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(error);
+    }
+    Ok(())
 }
 
 fn round3(value: f64) -> f64 {

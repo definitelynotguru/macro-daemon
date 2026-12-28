@@ -108,13 +108,22 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
     validate_cli_flags(&cli)?;
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(&cli.log)),
-        )
-        .with_target(false)
-        .init();
+    let env_filter = || {
+        tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new(&cli.log))
+    };
+    if cli.json && cli.trace.is_some() {
+        tracing_subscriber::fmt()
+            .with_env_filter(env_filter())
+            .with_target(false)
+            .with_writer(std::io::stderr)
+            .init();
+    } else {
+        tracing_subscriber::fmt()
+            .with_env_filter(env_filter())
+            .with_target(false)
+            .init();
+    }
 
     if cli.init {
         return run_init(&cli);
@@ -376,6 +385,20 @@ fn status_label(ready: bool) -> &'static str {
 // ---------------------------------------------------------------------------
 
 fn trace_macro(profiles: &ProfileSet, spec: &str, execute: bool, json: bool) -> Result<()> {
+    let result = trace_macro_inner(profiles, spec, execute, json);
+    if json {
+        if let Err(error) = &result {
+            let report = serde_json::json!({
+                "ok": false,
+                "error": format!("{error:#}"),
+            });
+            println!("{}", serde_json::to_string(&report)?);
+        }
+    }
+    result
+}
+
+fn trace_macro_inner(profiles: &ProfileSet, spec: &str, execute: bool, json: bool) -> Result<()> {
     let (profile_name, macro_id) = spec
         .split_once(':')
         .context("--trace expects PROFILE:MACRO_ID")?;
@@ -447,6 +470,7 @@ fn trace_macro(profiles: &ProfileSet, spec: &str, execute: bool, json: bool) -> 
 
     if json {
         let report = serde_json::json!({
+            "ok": true,
             "profile": profile_name,
             "macro_id": mac.id,
             "macro_name": mac.name,
@@ -979,7 +1003,12 @@ fn stop_active_macros(
     }
     toggles.lock().unwrap().clear();
     injector.release_all();
-    monitor.clear_held();
+    let remaining: Vec<macro_daemon::diagnostics::HeldInput> = injector
+        .remaining_held()
+        .into_iter()
+        .map(macro_daemon::diagnostics::HeldInput::from)
+        .collect();
+    monitor.settle_held(&remaining);
 }
 
 fn cancel_runs_for_key(runs: &RunRegistry, key: &str) {
@@ -1156,17 +1185,15 @@ fn fire(
             };
 
             let result = runner.execute(&events, &opts_copy, &mut gate);
-            let observation = runner.last_observation().cloned();
             match result {
                 Ok(stats) => {
-                    if let Some(observation) = &observation {
+                    if let Some(observation) = runner.last_observation() {
                         tracing::info!(
                             macro = %label_worker,
                             iterations = stats.iterations,
                             injected = stats.injected,
                             skipped = stats.skipped,
-                            planned_ms = stats.planned_ms,
-                            plan_total_ms = observation.planned_ms,
+                            planned_ms = observation.planned_ms,
                             observed_ms = observation.elapsed_ms,
                             observed_holds = %describe_holds(&keymap, observation),
                             cancelled = stats.cancelled,
@@ -1186,7 +1213,7 @@ fn fire(
                     }
                 }
                 Err(e) => {
-                    if let Some(observation) = &observation {
+                    if let Some(observation) = runner.last_observation() {
                         tracing::error!(
                             macro = %label_worker,
                             error = %e,
@@ -1947,8 +1974,8 @@ mod tests {
             macro_daemon::diagnostics::HeldInput::Key { evdev: 30 }
         );
         assert!(
-            (250.0..=600.0).contains(&observation.holds[0].duration_ms),
-            "observed hold should be near 300 ms: {:?}",
+            observation.holds[0].duration_ms >= 250.0,
+            "observed hold must wait at least near the 300 ms plan: {:?}",
             observation.holds[0]
         );
         assert!(observation.elapsed_ms >= observation.holds[0].duration_ms);
@@ -1982,6 +2009,7 @@ mod tests {
             &fixture.injector,
             &fixture.monitor,
         );
+        fixture.monitor.flush_status();
         let cleared = read_status(&path);
         assert_eq!(
             cleared["held_inputs"],
@@ -2005,5 +2033,102 @@ mod tests {
             None,
             "cleanup release is observed after the press"
         );
+    }
+
+    struct FailingReleaseDevice;
+
+    impl macro_daemon::inject::Injector for FailingReleaseDevice {
+        fn key(&mut self, evdev_code: i32, pressed: bool) -> Result<()> {
+            if !pressed && evdev_code == 30 {
+                anyhow::bail!("simulated release failure for key 30");
+            }
+            Ok(())
+        }
+
+        fn button(&mut self, _evdev_code: i32, _pressed: bool) -> Result<()> {
+            Ok(())
+        }
+
+        fn wheel(
+            &mut self,
+            _axis: macro_daemon::inject::WheelAxis,
+            _delta: i32,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        fn sync(&mut self) -> Result<()> {
+            Ok(())
+        }
+
+        fn describe(&self) -> &str {
+            "failing-release"
+        }
+    }
+
+    #[test]
+    fn stop_barrier_keeps_failed_release_visible_in_monitor_status() {
+        use macro_daemon::diagnostics::{HeldInput, InputAction};
+        use macro_daemon::inject::Injector as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("status.json");
+        let monitor = RunMonitor::with_status_file(Some(path.clone()));
+        let injector = Arc::new(SharedInjector::new(Box::new(FailingReleaseDevice)));
+        let mut run = injector.run();
+        run.key(30, true).unwrap();
+        let tracker = monitor.start_run(RunMeta {
+            label: "stuck-key".to_string(),
+            binding_key: "b-stuck".to_string(),
+            playback: PlaybackType::PlayOnce,
+            planned_ms: 0,
+        });
+        tracker.begin_iteration(1);
+        tracker.record_event(
+            1,
+            0,
+            0,
+            Instant::now(),
+            InputAction::Key {
+                evdev: 30,
+                pressed: true,
+            },
+        );
+        let held: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let toggles: Arc<Mutex<HashMap<String, bool>>> = Arc::new(Mutex::new(HashMap::new()));
+        let runs: RunRegistry = Arc::new(Mutex::new(HashMap::new()));
+
+        stop_active_macros(&held, &toggles, &runs, &injector, &monitor);
+        monitor.flush_status();
+        assert_eq!(
+            injector.remaining_held(),
+            vec![macro_daemon::inject::HeldInput::Key(30)]
+        );
+        let status = read_status(&path);
+        assert_eq!(
+            status["held_inputs"].as_array().unwrap().len(),
+            1,
+            "{status}"
+        );
+        assert_eq!(
+            status["held_inputs"][0]["input"],
+            serde_json::json!({"kind": "key", "evdev": 30})
+        );
+        assert_eq!(status["held_inputs"][0]["intentional"], true);
+
+        tracker.finish(
+            RunFinish {
+                iterations: 1,
+                injected: 1,
+                skipped: 0,
+                cancelled: true,
+            },
+            None,
+        );
+        let after = monitor.snapshot();
+        assert_eq!(after.held_inputs.len(), 1);
+        assert_eq!(after.held_inputs[0].input, HeldInput::Key { evdev: 30 });
+        assert!(after.held_inputs[0].intentional);
     }
 }

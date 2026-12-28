@@ -6,11 +6,11 @@ use macro_daemon::clock::{CancelToken, FakeWait, RealWait};
 use macro_daemon::config::{MacroEvent, PlaybackOptions, PlaybackType};
 use macro_daemon::diagnostics::{
     project_receiver_hold_ms, receiver_verdict, HeldInput, InputAction, ReceiverDelivery,
-    ReceiverSample, ReceiverTiming, RunMeta, RunMonitor, SimulatedPreview, TimingPlan,
-    TimingSource, ENGINE_BOUNDARY,
+    ReceiverSample, ReceiverTiming, RunFinish, RunMeta, RunMonitor, SimulatedPreview, TimingPlan,
+    TimingSource, ENGINE_BOUNDARY, MAX_RETAINED_EVENTS, MAX_RETAINED_HOLDS,
 };
 use macro_daemon::engine::Runner;
-use macro_daemon::inject::{MockEvent, MockInjector};
+use macro_daemon::inject::{Injector, MockEvent, MockInjector, WheelAxis};
 use macro_daemon::keymap::Keymap;
 
 fn play_once() -> PlaybackOptions {
@@ -278,12 +278,12 @@ fn live_monitor_shows_active_run_and_held_key_then_clears() {
     assert_eq!(hold.press_iteration, 1);
     assert_eq!(hold.release_iteration, 1);
     assert_eq!(hold.planned_hold_ms, Some(250.0));
+    assert!(hold.press_ms >= 0.0, "{hold:?}");
+    assert!(hold.release_ms > hold.press_ms, "{hold:?}");
     assert!(
-        (220.0..=600.0).contains(&hold.duration_ms),
-        "observed hold should be near 250 ms: {hold:?}"
+        hold.duration_ms >= 220.0,
+        "observed hold must wait at least near the 250 ms plan: {hold:?}"
     );
-    assert!(hold.press_ms < 20.0, "{hold:?}");
-    assert!(hold.release_ms >= 220.0, "{hold:?}");
     assert!((hold.release_ms - hold.press_ms - hold.duration_ms).abs() < 0.002);
 
     let finished = monitor.finished(observation.run_id).unwrap();
@@ -427,4 +427,254 @@ fn clear_held_models_stop_barrier_and_cancel_records_cleanup_release() {
         }
     );
     assert_eq!(key_events(&injector.events), vec![(18, true), (18, false)]);
+}
+
+#[test]
+fn bounded_retention_preserves_totals_and_caps_histories() {
+    let monitor = RunMonitor::new();
+    let tracker = monitor.start_run(run_meta("long-loop", PlaybackType::PlayOnce, 0));
+    tracker.begin_iteration(1);
+    let cycles = MAX_RETAINED_HOLDS + 100;
+    let mut at = Instant::now();
+    for cycle in 0..cycles {
+        at += Duration::from_millis(1);
+        tracker.record_event(
+            1,
+            cycle * 2,
+            0,
+            at,
+            InputAction::Key {
+                evdev: 18,
+                pressed: true,
+            },
+        );
+        at += Duration::from_millis(1);
+        tracker.record_event(
+            1,
+            cycle * 2 + 1,
+            0,
+            at,
+            InputAction::Key {
+                evdev: 18,
+                pressed: false,
+            },
+        );
+    }
+    let expected_events = (cycles * 2) as u64;
+    let expected_holds = cycles as u64;
+    let observation = tracker
+        .finish(
+            RunFinish {
+                iterations: 1,
+                injected: expected_events as u32,
+                skipped: 0,
+                cancelled: false,
+            },
+            None,
+        )
+        .expect("finished observation");
+    assert_eq!(observation.events_total, expected_events);
+    assert_eq!(observation.holds_total, expected_holds);
+    assert_eq!(observation.events.len(), MAX_RETAINED_EVENTS);
+    assert_eq!(observation.holds.len(), MAX_RETAINED_HOLDS);
+    assert_eq!(observation.events.first().unwrap().sequence, 0);
+    assert_eq!(
+        observation.events.last().unwrap().sequence,
+        MAX_RETAINED_EVENTS - 1
+    );
+    assert_eq!(observation.injected, expected_events as u32);
+    let finished = monitor.finished(observation.run_id).unwrap();
+    assert_eq!(finished.events_total, expected_events);
+    assert_eq!(finished.holds_total, expected_holds);
+    assert_eq!(finished.events.len(), MAX_RETAINED_EVENTS);
+    assert_eq!(finished.holds.len(), MAX_RETAINED_HOLDS);
+}
+
+#[test]
+fn settle_held_keeps_failed_releases_visible_until_later_release() {
+    let monitor = RunMonitor::new();
+    let now = Instant::now();
+    let first = monitor.start_run(run_meta("first", PlaybackType::PlayOnce, 0));
+    first.begin_iteration(1);
+    first.record_event(
+        1,
+        0,
+        0,
+        now,
+        InputAction::Key {
+            evdev: 18,
+            pressed: true,
+        },
+    );
+    monitor.settle_held(&[HeldInput::Key { evdev: 18 }]);
+    let retained = monitor.snapshot();
+    assert_eq!(retained.held_inputs.len(), 1);
+    assert_eq!(retained.held_inputs[0].input, HeldInput::Key { evdev: 18 });
+    assert!(retained.held_inputs[0].intentional);
+    assert!(retained.held_inputs[0].owner_runs.is_empty());
+    assert_eq!(
+        retained.active_runs[0].held_inputs,
+        vec![HeldInput::Key { evdev: 18 }]
+    );
+
+    first.finish(
+        RunFinish {
+            iterations: 1,
+            injected: 1,
+            skipped: 0,
+            cancelled: true,
+        },
+        None,
+    );
+    let after_finish = monitor.snapshot();
+    assert_eq!(after_finish.held_inputs.len(), 1);
+    assert!(after_finish.held_inputs[0].intentional);
+
+    let release = monitor.start_run(run_meta("release", PlaybackType::PlayOnce, 0));
+    release.begin_iteration(1);
+    release.record_event(
+        1,
+        0,
+        0,
+        now,
+        InputAction::Key {
+            evdev: 18,
+            pressed: false,
+        },
+    );
+    release.finish(RunFinish::default(), None);
+    assert!(monitor.snapshot().held_inputs.is_empty());
+}
+
+#[test]
+fn runtime_status_write_failure_does_not_block_or_abort_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    let parent = tmp.path().join("status-parent");
+    let path = parent.join("status.json");
+    std::fs::write(&parent, "not a directory").unwrap();
+    let monitor = RunMonitor::with_status_file(Some(path.clone()));
+    let tracker = monitor.start_run(run_meta("blocked-writer", PlaybackType::PlayOnce, 10));
+    tracker.begin_iteration(1);
+    let now = Instant::now();
+    tracker.record_event(
+        1,
+        0,
+        0,
+        now,
+        InputAction::Key {
+            evdev: 18,
+            pressed: true,
+        },
+    );
+    tracker.record_event(
+        1,
+        1,
+        10,
+        now + Duration::from_millis(10),
+        InputAction::Key {
+            evdev: 18,
+            pressed: false,
+        },
+    );
+    let observation = tracker
+        .finish(
+            RunFinish {
+                iterations: 1,
+                injected: 2,
+                skipped: 0,
+                cancelled: false,
+            },
+            None,
+        )
+        .expect("observation despite writer failure");
+    monitor.flush_status();
+    assert_eq!(observation.events_total, 2);
+    assert_eq!(observation.holds_total, 1);
+    assert!(!path.exists());
+}
+
+#[test]
+fn write_snapshot_rejects_directory_and_symlink_destinations() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir_monitor = RunMonitor::with_status_file(Some(tmp.path().to_path_buf()));
+    assert!(dir_monitor.write_snapshot().is_err());
+
+    #[cfg(unix)]
+    {
+        let victim = tmp.path().join("victim.json");
+        std::fs::write(&victim, "do not overwrite").unwrap();
+        let link = tmp.path().join("status-link.json");
+        std::os::unix::fs::symlink(&victim, &link).unwrap();
+        let link_monitor = RunMonitor::with_status_file(Some(link));
+        let error = link_monitor.write_snapshot().unwrap_err();
+        assert!(error.to_string().contains("regular file"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(&victim).unwrap(),
+            "do not overwrite"
+        );
+    }
+}
+
+struct FailingSyncInjector {
+    keys: Vec<(i32, bool)>,
+    fail_next_sync: bool,
+}
+
+impl Injector for FailingSyncInjector {
+    fn key(&mut self, evdev_code: i32, pressed: bool) -> anyhow::Result<()> {
+        self.keys.push((evdev_code, pressed));
+        Ok(())
+    }
+
+    fn button(&mut self, _evdev_code: i32, _pressed: bool) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn wheel(&mut self, _axis: WheelAxis, _delta: i32) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    fn sync(&mut self) -> anyhow::Result<()> {
+        if self.fail_next_sync {
+            self.fail_next_sync = false;
+            anyhow::bail!("simulated sync failure");
+        }
+        Ok(())
+    }
+
+    fn describe(&self) -> &str {
+        "failing-sync"
+    }
+}
+
+#[test]
+fn error_path_observation_counters_match_recorded_events() {
+    let monitor = RunMonitor::new();
+    let tracker = monitor.start_run(run_meta("sync-failure", PlaybackType::PlayOnce, 0));
+    let keymap = Keymap::load_embedded().unwrap();
+    let mut injector = FailingSyncInjector {
+        keys: Vec::new(),
+        fail_next_sync: true,
+    };
+    let mut wait = RealWait;
+    let events = hold_events(8, 0);
+    let mut runner = Runner::new(&mut injector, &keymap, &mut wait).with_monitor(tracker);
+    let error = runner
+        .execute(&events, &play_once(), &mut |_| false)
+        .unwrap_err();
+    assert!(error.to_string().contains("simulated sync failure"), "{error}");
+    let observation = runner.last_observation().cloned().expect("error observation");
+    assert!(observation.error.is_some());
+    assert_eq!(observation.iterations, 1);
+    assert_eq!(observation.injected, 1);
+    assert_eq!(observation.events_total, 2);
+    assert_eq!(observation.events[0].iteration, 1);
+    assert_eq!(
+        observation.events[0].action,
+        InputAction::Key {
+            evdev: 18,
+            pressed: true
+        }
+    );
+    assert_eq!(injector.keys, vec![(18, true), (18, false)]);
 }

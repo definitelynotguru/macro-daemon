@@ -91,20 +91,31 @@ receiver_pass: not evaluated (no receiver measurement)
 ```
 
 Use `--json` with `--trace` to print one object. A plan object has
-`"source":"plan"`, `"engine":null`, and `"injector":null`. An execution object
-has `"source":"observed_engine"` and an `engine` object with `boundary`,
-`events`, `holds`, `elapsed_ms`, `iterations`, `injected`, `skipped`,
-`cancelled`, `held_at_end`, and `source`. Both carry
-`"receiver":{"status":"unavailable",...}` and `"receiver_pass":null`.
+`"ok":true`, `"source":"plan"`, `"engine":null`, and `"injector":null`. An
+execution object has `"ok":true`, `"source":"observed_engine"`, and an `engine`
+object with `boundary`, `events`, `events_total`, `holds`, `holds_total`,
+`elapsed_ms`, `iterations`, `injected`, `skipped`, `cancelled`, `held_at_end`,
+and `source`. Both carry `"receiver":{"status":"unavailable",...}` and
+`"receiver_pass":null`. A validation or execution error with `--json` prints
+one `{"ok":false,"error":"..."}` object on stdout and exits nonzero. In JSON
+mode, engine warnings go to stderr, so stdout stays one JSON object.
 `--execute` and `--json` require `--trace`.
+
+A completed observation retains up to 512 observed events and 512 completed
+holds; `events_total` and `holds_total` keep the exact counts, and `injected`,
+`iterations`, and `skipped` remain aggregate counters. A long looping macro
+cannot grow diagnostics memory without bound.
 
 ### Live active runs and held keys
 
-Add `--status-file PATH` to a daemon run. The daemon writes the file atomically
-at startup, run start, every injected event, run finish, and every stop barrier.
-The file is a JSON object with active runs and held keys and buttons. The shape
-below shows a run holding KEY_A (evdev 30) for a 300 ms plan; values are
-illustrative.
+Add `--status-file PATH` to a daemon run. Startup writes the initial file
+synchronously and fails the daemon if it cannot. While running, a bounded
+background writer replaces the file atomically with the newest snapshot after
+run start, injected events, run finish, and stop barriers. Filesystem I/O never
+runs between an injector call and its sync, and never holds the monitor lock;
+bursts coalesce to the latest state. The destination must be a regular file, not
+a symlink or directory. The shape below shows a run holding KEY_A (evdev 30)
+for a 300 ms plan; values are illustrative.
 
 ```json
 {
@@ -138,12 +149,15 @@ release by one run keeps the entry while another run still owns it. A press
 left down at normal completion stays visible with `"intentional": true` and an
 empty `owner_runs` list until a later release or stop barrier clears it. The
 stop barrier used by cancellation, daemon disable, reload, profile switch, and
-shutdown clears held entries immediately through `RunMonitor::clear_held` after
-`SharedInjector::release_all`.
+shutdown clears released held entries through `RunMonitor::settle_held` after
+`SharedInjector::release_all`. An input whose key-up fails stays listed as an
+intentional hold, because it is still physically down.
 
-The same observation feeds the `macro finished` log fields `observed_ms`,
-`observed_holds`, and `held_at_end`, next to the planned fields. The monitor
-keeps the last 32 finished observations in memory.
+The same observation feeds the `macro finished` log fields `planned_ms`,
+`observed_ms`, `observed_holds`, and `held_at_end`; `planned_ms` is the
+`TimingPlan.total_ms` value for the run. The monitor keeps the last 32 finished
+observations in memory, each with retained histories capped at 512 events and
+512 holds and exact totals.
 
 ## Receiver values in the browser example
 
@@ -192,7 +206,13 @@ engine value.
   event timestamps over a loopback DevTools bridge. They are not hardware
   timing.
 - The status file is a local diagnostic file, not an IPC channel. It reflects
-  one daemon process; another process reads the last atomic write.
+  one daemon process; another process reads the last atomic write. A slow
+  writer coalesces updates; readers see the newest completed snapshot, not an
+  event-by-event log.
+- Runtime status-write failures log a warning and do not abort playback or
+  block injection. Startup fails if the initial snapshot cannot be written.
+- An observation retains at most 512 events and 512 holds with exact totals;
+  `--trace --execute` on a huge macro shows the retained prefix and totals.
 - `--trace --execute` rejects looping playback modes because there is no
   trigger in a one-shot trace.
 - Receiver samples are optional and only exist when a receiver recorded them.

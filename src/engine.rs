@@ -297,7 +297,8 @@ impl<'a> Runner<'a> {
                 }
             }
 
-            match self.run_once(events, &planned, &mut stats, iteration + 1) {
+            let current_iteration = iteration + 1;
+            match self.run_once(events, &planned, &mut stats, current_iteration) {
                 Ok(RunOnceOutcome::Completed) => {}
                 Ok(RunOnceOutcome::Cancelled) => {
                     stopped = true;
@@ -314,6 +315,7 @@ impl<'a> Runner<'a> {
                         stopped = true;
                         break;
                     }
+                    stats.iterations = current_iteration;
                     self.release_held();
                     let message = format!("{error:#}");
                     self.finish_observation(&stats, Some(message));
@@ -409,8 +411,8 @@ impl<'a> Runner<'a> {
                             } else {
                                 self.release_input(HeldInput::Key(code));
                             }
-                            self.injector.sync()?;
                             stats.injected += 1;
+                            self.injector.sync()?;
                         }
                         None => {
                             self.warn_missing(ev.page, ev.code);
@@ -440,8 +442,8 @@ impl<'a> Runner<'a> {
                             } else {
                                 self.release_input(HeldInput::Button(code));
                             }
-                            self.injector.sync()?;
                             stats.injected += 1;
+                            self.injector.sync()?;
                         }
                         None => {
                             self.warn_missing(0, ev.code);
@@ -465,8 +467,8 @@ impl<'a> Runner<'a> {
                                 delta,
                             },
                         );
-                        self.injector.sync()?;
                         stats.injected += 1;
+                        self.injector.sync()?;
                     }
                 }
                 // §A.2 lists tilt as type 12 with the same 1/255 encoding.
@@ -485,8 +487,8 @@ impl<'a> Runner<'a> {
                                 delta,
                             },
                         );
-                        self.injector.sync()?;
                         stats.injected += 1;
+                        self.injector.sync()?;
                     }
                 }
                 // Time is consumed by the scheduler above, not injected.
