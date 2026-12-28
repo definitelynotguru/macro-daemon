@@ -3,8 +3,11 @@
 //! Documented intentional mappings are not warnings: a plain binding on a chord member key is
 //! deferred until the chord window closes and is suppressed when the chord fires, and tap-hold
 //! target keys are injected output rather than triggers. Bindings in different profiles are
-//! disjoint because only the selected profile is active. The overlaps below stay legal at
-//! runtime but make one binding preempt or duplicate another.
+//! disjoint because only the selected profile is active. Device-scoped bindings follow the same
+//! rule: identical plain triggers or chords on provably disjoint devices never meet, and a
+//! device-scoped trigger shadowing the identical global trigger on its own device is documented
+//! precedence, while the global trigger still serves other devices. The overlaps below stay
+//! legal at runtime but make one binding preempt or duplicate another.
 use std::collections::BTreeSet;
 
 use crate::config::{Binding, ProfileFile, TriggerData, TriggerKey};
@@ -52,7 +55,9 @@ pub fn profile_warnings(profile_name: &str, file: &ProfileFile, keymap: &Keymap)
                     key,
                 };
                 for earlier in &plains {
-                    if plain_keys_overlap(entry.key, earlier.key, keymap) {
+                    if plain_scopes_compete(earlier.binding, entry.binding)
+                        && plain_keys_overlap(entry.key, earlier.key, keymap)
+                    {
                         warnings.push(plain_warning(profile_name, earlier, &entry, keymap));
                     }
                 }
@@ -66,7 +71,10 @@ pub fn profile_warnings(profile_name: &str, file: &ProfileFile, keymap: &Keymap)
                     timeout_ms: chord.timeout_ms,
                 };
                 for earlier in &chords {
-                    if let Some(relation) = chord_relation(&earlier.keys, &entry.keys) {
+                    let Some(relation) = chord_relation(&earlier.keys, &entry.keys) else {
+                        continue;
+                    };
+                    if chord_scopes_compete(earlier.binding, entry.binding, relation) {
                         warnings.push(chord_warning(
                             profile_name,
                             earlier,
@@ -86,6 +94,27 @@ pub fn profile_warnings(profile_name: &str, file: &ProfileFile, keymap: &Keymap)
 
 fn trigger_key_id(key: &TriggerKey) -> KeyId {
     (key.page, key.hid_code)
+}
+
+/// Whether two plain bindings can react to the same press. Two scoped bindings need
+/// overlapping selectors; a global plus a scoped binding is intentional shadowing (the scoped
+/// binding fires once on its device and the global binding covers other devices).
+fn plain_scopes_compete(earlier: &Binding, later: &Binding) -> bool {
+    match (&earlier.device, &later.device) {
+        (None, None) => true,
+        (Some(earlier), Some(later)) => earlier.overlaps(later),
+        _ => false,
+    }
+}
+
+/// Chords with nested key sets still interact on a scoped device, so only identical chords
+/// shadow cleanly. Disjoint scoped selectors never meet on one device.
+fn chord_scopes_compete(earlier: &Binding, later: &Binding, relation: ChordRelation) -> bool {
+    match (&earlier.device, &later.device) {
+        (Some(earlier), Some(later)) => earlier.overlaps(later),
+        (None, None) => true,
+        _ => relation != ChordRelation::SameKeys,
+    }
 }
 
 /// Sample type and direction pairs that `trigger::normalize` emits for one physical key.

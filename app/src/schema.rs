@@ -479,6 +479,7 @@ pub fn default_binding(macro_id: &str) -> Binding {
         config_id: None,
         macro_id: Some(macro_id.to_string()),
         trigger_data: TriggerData::key(0),
+        device: None,
         playback_options_data: PlaybackOptions::default(),
         os_macro_type: String::new(),
         transparent_macro_data: None,

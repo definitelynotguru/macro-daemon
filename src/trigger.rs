@@ -12,7 +12,7 @@ use std::time::Instant;
 use anyhow::{Context, Result};
 use evdev::{Device, EventType as EvType};
 
-use crate::config::{TriggerData, TriggerKey};
+use crate::config::{DeviceIdentity, DeviceSelector, TriggerData, TriggerKey};
 use crate::inject::{Injector, SharedInjector};
 use crate::keymap::{self, Keymap};
 
@@ -26,16 +26,19 @@ pub const TRIGGER_EXTRA_BUTTON: u8 = 13;
 /// Name of the virtual device the daemon creates; excluded from trigger discovery.
 pub const VIRTUAL_DEVICE_NAME: &str = "macro-daemon virtual input";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InputSample {
     pub page: u8,
     pub hid_code: u16,
     pub trigger_type: u8,
     pub pressed: bool,
     pub direction: i8,
+    /// Source device identity captured by the reader. `None` in synthetic samples that only
+    /// exercise global bindings.
+    pub device: Option<DeviceIdentity>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TimedSample {
     pub sample: InputSample,
     pub at: Instant,
@@ -105,6 +108,7 @@ pub fn normalize(ev: &evdev::InputEvent, km: &Keymap) -> Option<InputSample> {
                     },
                     pressed,
                     direction: 1,
+                    device: None,
                 });
             }
 
@@ -115,6 +119,7 @@ pub fn normalize(ev: &evdev::InputEvent, km: &Keymap) -> Option<InputSample> {
                 trigger_type: TRIGGER_KEYBOARD,
                 pressed,
                 direction: 1,
+                device: None,
             })
         }
         EvType::RELATIVE => {
@@ -134,9 +139,28 @@ pub fn normalize(ev: &evdev::InputEvent, km: &Keymap) -> Option<InputSample> {
                 trigger_type,
                 pressed: true,
                 direction: dir,
+                device: None,
             })
         }
         _ => None,
+    }
+}
+
+/// Stable identity for an opened evdev node.
+pub fn device_identity(dev: &Device) -> DeviceIdentity {
+    let input_id = dev.input_id();
+    DeviceIdentity {
+        name: dev.name().unwrap_or("<unnamed>").to_string(),
+        uniq: dev
+            .unique_name()
+            .filter(|value| !value.is_empty())
+            .map(str::to_string),
+        phys: dev
+            .physical_path()
+            .filter(|value| !value.is_empty())
+            .map(str::to_string),
+        vendor: input_id.vendor(),
+        product: input_id.product(),
     }
 }
 
@@ -144,14 +168,21 @@ pub fn normalize(ev: &evdev::InputEvent, km: &Keymap) -> Option<InputSample> {
 pub fn spawn_reader(path: PathBuf, grab: bool, km: Keymap, tx: Sender<TimedSample>) -> Result<()> {
     let mut dev =
         Device::open(&path).with_context(|| format!("opening input device {}", path.display()))?;
-    let name = dev.name().unwrap_or("<unnamed>").to_string();
+    let identity = device_identity(&dev);
+    let name = identity.name.clone();
 
     if grab {
         dev.grab()
             .with_context(|| format!("grabbing {} (EVIOCGRAB)", path.display()))?;
     }
 
-    tracing::info!(device = %path.display(), name, grab, "reading triggers");
+    tracing::info!(
+        device = %path.display(),
+        name,
+        selector = %DeviceSelector::for_identity(&identity),
+        grab,
+        "reading triggers"
+    );
 
     thread::Builder::new()
         .name(format!("evdev:{}", path.display()))
@@ -160,7 +191,8 @@ pub fn spawn_reader(path: PathBuf, grab: bool, km: Keymap, tx: Sender<TimedSampl
                 match dev.fetch_events() {
                     Ok(events) => {
                         for ev in events {
-                            if let Some(sample) = normalize(&ev, &km) {
+                            if let Some(mut sample) = normalize(&ev, &km) {
+                                sample.device = Some(identity.clone());
                                 let timed = TimedSample {
                                     sample,
                                     at: Instant::now(),
@@ -228,15 +260,40 @@ pub fn is_virtual_device_name(name: &str) -> bool {
     n.contains("virtual") || n.contains("uinput") || n.contains("ydotool") || n.contains("wtype")
 }
 
-pub fn open_device_names(paths: &[PathBuf]) -> Vec<(PathBuf, String)> {
+pub fn open_device_identities(paths: &[PathBuf]) -> Vec<(PathBuf, DeviceIdentity)> {
     paths
         .iter()
         .filter_map(|p| {
             Device::open(p)
                 .ok()
-                .map(|d| (p.clone(), d.name().unwrap_or("<unnamed>").to_string()))
+                .map(|d| (p.clone(), device_identity(&d)))
         })
         .collect()
+}
+
+/// One `--list-devices` line: node path for `devices`, device name, and a valid binding
+/// `device` selector. The name is usable verbatim for unique names; the selector object
+/// distinguishes identical models and never depends on the eventN suffix. Control characters
+/// in metadata are escaped or omitted so the row and selector stay copyable.
+pub fn format_device_entry(path: &std::path::Path, identity: &DeviceIdentity) -> String {
+    format!(
+        "{}\t{}\t{}",
+        path.display(),
+        printable_device_name(&identity.name),
+        DeviceSelector::for_identity(identity)
+    )
+}
+
+fn printable_device_name(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for ch in name.chars() {
+        if ch.is_control() {
+            out.extend(ch.escape_default());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }
 
 /// Resolved evdev target for a single key inside a tap-hold trigger.

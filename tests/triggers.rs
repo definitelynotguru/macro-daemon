@@ -96,6 +96,7 @@ fn sample(hid: u16, pressed: bool) -> InputSample {
         trigger_type: TRIGGER_KEYBOARD,
         pressed,
         direction: 1,
+        device: None,
     }
 }
 
@@ -452,10 +453,12 @@ fn tap_hold_boundaries_399_taps_and_400_or_401_holds() {
             TriggerAction::HoldKeyDown {
                 binding_index: 0,
                 key: key_target(HID_LEFTCTRL),
+                device: None,
             },
             TriggerAction::HoldKeyUp {
                 binding_index: 0,
                 key: key_target(HID_LEFTCTRL),
+                device: None,
             }
         ],
         "releasing at the threshold is a hold, not a tap"
@@ -470,6 +473,7 @@ fn tap_hold_boundaries_399_taps_and_400_or_401_holds() {
         vec![TriggerAction::HoldKeyDown {
             binding_index: 0,
             key: key_target(HID_LEFTCTRL),
+            device: None,
         }]
     );
     assert_eq!(resolver.advance(500), vec![]);
@@ -478,6 +482,7 @@ fn tap_hold_boundaries_399_taps_and_400_or_401_holds() {
         vec![TriggerAction::HoldKeyUp {
             binding_index: 0,
             key: key_target(HID_LEFTCTRL),
+            device: None,
         }]
     );
     assert_eq!(resolver.next_deadline_ms(), None);
@@ -489,6 +494,7 @@ fn tap_hold_boundaries_399_taps_and_400_or_401_holds() {
         vec![TriggerAction::HoldKeyDown {
             binding_index: 0,
             key: key_target(HID_LEFTCTRL),
+            device: None,
         }]
     );
     assert_eq!(
@@ -496,6 +502,7 @@ fn tap_hold_boundaries_399_taps_and_400_or_401_holds() {
         vec![TriggerAction::HoldKeyUp {
             binding_index: 0,
             key: key_target(HID_LEFTCTRL),
+            device: None,
         }]
     );
 }
@@ -519,10 +526,12 @@ fn tap_hold_repeats_and_cycles_leave_no_stuck_state() {
     let hold_down = TriggerAction::HoldKeyDown {
         binding_index: 0,
         key: key_target(HID_LEFTCTRL),
+        device: None,
     };
     let hold_up = TriggerAction::HoldKeyUp {
         binding_index: 0,
         key: key_target(HID_LEFTCTRL),
+        device: None,
     };
 
     let mut resolver = resolver_for(&profile, 0);
@@ -585,11 +594,15 @@ fn tap_hold_macro_targets_emit_once_and_reset_cleans_up_active_holds() {
         vec![TriggerAction::HoldMacroStart {
             binding_index: 0,
             macro_id: "m-hold".into(),
+            device: None,
         }]
     );
     assert_eq!(
         release(&mut resolver, HID_CAPSLOCK, 700),
-        vec![TriggerAction::HoldMacroStop { binding_index: 0 }]
+        vec![TriggerAction::HoldMacroStop {
+            binding_index: 0,
+            device: None
+        }]
     );
     assert_eq!(resolver.advance(1000), vec![]);
 
@@ -618,6 +631,7 @@ fn tap_hold_macro_targets_emit_once_and_reset_cleans_up_active_holds() {
         vec![TriggerAction::HoldKeyDown {
             binding_index: 0,
             key: key_target(HID_LEFTCTRL),
+            device: None,
         }]
     );
     assert_eq!(
@@ -625,6 +639,7 @@ fn tap_hold_macro_targets_emit_once_and_reset_cleans_up_active_holds() {
         vec![TriggerAction::HoldKeyUp {
             binding_index: 0,
             key: key_target(HID_LEFTCTRL),
+            device: None,
         }]
     );
     assert_eq!(resolver.next_deadline_ms(), None);
@@ -636,11 +651,15 @@ fn tap_hold_macro_targets_emit_once_and_reset_cleans_up_active_holds() {
         vec![TriggerAction::HoldMacroStart {
             binding_index: 0,
             macro_id: "m-hold".into(),
+            device: None,
         }]
     );
     assert_eq!(
         resolver.reset(),
-        vec![TriggerAction::HoldMacroStop { binding_index: 0 }]
+        vec![TriggerAction::HoldMacroStop {
+            binding_index: 0,
+            device: None
+        }]
     );
 }
 
@@ -757,6 +776,7 @@ fn mouse_type_0_and_13_plain_bindings_fire_together_only_on_type_13_sample() {
         trigger_type: 0,
         pressed: true,
         direction: 1,
+        device: None,
     };
     assert_eq!(resolver.handle(&type0, 0), vec![fire(0)]);
 }
@@ -793,6 +813,7 @@ fn ordinary_keys_fire_immediately_and_wheel_pulses_keep_working() {
         trigger_type: 1,
         pressed: true,
         direction: 1,
+        device: None,
     };
     assert_eq!(
         resolver.handle(&wheel, 10),
@@ -1051,6 +1072,7 @@ fn mouse_sample(button: u16, pressed: bool) -> InputSample {
         trigger_type: 13,
         pressed,
         direction: 1,
+        device: None,
     }
 }
 
@@ -1103,6 +1125,7 @@ fn mouse_button_chords_and_tap_hold_match_type_13_samples() {
         vec![TriggerAction::HoldKeyDown {
             binding_index: 1,
             key: key_target(HID_LEFTCTRL),
+            device: None,
         }]
     );
     assert_eq!(
@@ -1110,6 +1133,7 @@ fn mouse_button_chords_and_tap_hold_match_type_13_samples() {
         vec![TriggerAction::HoldKeyUp {
             binding_index: 1,
             key: key_target(HID_LEFTCTRL),
+            device: None,
         }]
     );
 }
