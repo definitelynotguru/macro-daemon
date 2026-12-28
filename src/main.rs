@@ -16,13 +16,13 @@ use macro_daemon::config::{
     TriggerData,
 };
 use macro_daemon::engine::{plan_offsets, Runner};
-use macro_daemon::inject::{Injector, LockedInjector, MockInjector, UinputInjector};
+use macro_daemon::inject::{Injector, MockInjector, SharedInjector, UinputInjector};
 use macro_daemon::keymap::Keymap;
+use macro_daemon::preflight;
+use macro_daemon::readiness;
 use macro_daemon::trigger::{self, InputSample};
 
 const MAX_CONCURRENT_MACROS: usize = 4;
-/// Name of the virtual device we create; excluded from trigger discovery.
-const VIRTUAL_DEVICE_NAME: &str = "macro-daemon virtual input";
 
 #[derive(Parser, Debug)]
 #[command(
@@ -55,6 +55,10 @@ struct Cli {
     #[arg(long)]
     dry_run: bool,
 
+    /// Check configuration validity and device readiness separately, then exit.
+    #[arg(long)]
+    doctor: bool,
+
     /// Print a timed trace of one macro (`PROFILE:MACRO_ID`) and exit.
     #[arg(long, value_name = "PROFILE:MACRO")]
     trace: Option<String>,
@@ -82,6 +86,10 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    if cli.doctor {
+        return doctor(&cfg);
+    }
+
     let profiles = ProfileSet::load_dir(&cfg.profiles_dir)
         .with_context(|| format!("loading profiles from {}", cfg.profiles_dir.display()))?;
 
@@ -90,8 +98,7 @@ fn main() -> Result<()> {
     }
 
     if cli.validate {
-        validate_report(&cfg, &profiles);
-        return Ok(());
+        return validate_report(&cfg, &profiles);
     }
 
     daemon(cfg, profiles, cli.dry_run)
@@ -119,7 +126,7 @@ fn load_config(cli: &Cli) -> Result<DaemonConfig> {
 }
 
 fn list_devices() {
-    let found = trigger::discover_devices(Some(VIRTUAL_DEVICE_NAME));
+    let found = trigger::discover_devices(Some(trigger::VIRTUAL_DEVICE_NAME));
     if found.is_empty() {
         eprintln!(
             "no readable input devices found.\n\
@@ -133,8 +140,14 @@ fn list_devices() {
     }
 }
 
-fn validate_report(cfg: &DaemonConfig, profiles: &ProfileSet) {
+fn validate_report(cfg: &DaemonConfig, profiles: &ProfileSet) -> Result<()> {
+    let keymap = Keymap::load_embedded()?;
+    let check = preflight::check_daemon(cfg, profiles, &keymap)?;
+    for warning in &check.warnings {
+        eprintln!("warning: {warning}");
+    }
     println!("profiles dir: {}", cfg.profiles_dir.display());
+    let keymap = Keymap::load_embedded().ok();
     for (name, prof) in &profiles.profiles {
         let apps = if prof.profile.apps.is_empty() {
             String::from("-")
@@ -164,11 +177,101 @@ fn validate_report(cfg: &DaemonConfig, profiles: &ProfileSet) {
                 opts.repeat_delay
             );
         }
+        if let Some(keymap) = &keymap {
+            for macro_def in &prof.macros {
+                if macro_def.is_deleted != 0 {
+                    continue;
+                }
+                for press in macro_daemon::engine::unmatched_presses(&macro_def.events, keymap) {
+                    println!(
+                        "      warning: macro `{}` ({}) leaves {} pressed at end; intentional holds are kept and released on error, cancel, disable, reload, or shutdown",
+                        macro_def.id, macro_def.name, press
+                    );
+                }
+            }
+        }
     }
     println!(
         "default profile: {}",
         profiles.select_for(None, &cfg.default_profile)
     );
+    print_readiness(
+        "device readiness (separate from file validity):",
+        &readiness::check(cfg),
+    );
+    Ok(())
+}
+
+fn doctor(cfg: &DaemonConfig) -> Result<()> {
+    let keymap = Keymap::load_embedded()?;
+    let profiles = ProfileSet::load_dir(&cfg.profiles_dir)
+        .with_context(|| format!("loading profiles from {}", cfg.profiles_dir.display()));
+    let mut config_ok = true;
+    match profiles {
+        Ok(profiles) => match preflight::check_daemon(cfg, &profiles, &keymap) {
+            Ok(check) => {
+                println!("config: OK");
+                println!("  profiles dir: {}", cfg.profiles_dir.display());
+                println!("  profiles: {}", profiles.profiles.len());
+                println!(
+                    "  default profile: {}",
+                    profiles.select_for(None, &cfg.default_profile)
+                );
+                if let Some(spec) = &cfg.toggle_hotkey {
+                    println!("  toggle hotkey: {spec}");
+                }
+                for warning in &check.warnings {
+                    println!("  warning: {warning}");
+                }
+            }
+            Err(err) => {
+                config_ok = false;
+                println!("config: FAIL");
+                println!("  error: {err:#}");
+            }
+        },
+        Err(err) => {
+            config_ok = false;
+            println!("config: FAIL");
+            println!("  error: {err:#}");
+        }
+    }
+    let state = readiness::check(cfg);
+    print_readiness("device readiness:", &state);
+    if !config_ok {
+        bail!("configuration is not valid");
+    }
+    if !state.daemon_can_start() {
+        bail!("device readiness check failed");
+    }
+    Ok(())
+}
+
+fn print_readiness(header: &str, state: &readiness::Readiness) {
+    println!("{header}");
+    println!(
+        "  uinput:   {}: {}",
+        status_label(state.uinput.is_ready()),
+        state.uinput.detail()
+    );
+    println!(
+        "  triggers: {}: {}",
+        status_label(state.triggers.is_ready()),
+        state.triggers.detail()
+    );
+    println!(
+        "  focus:    {}: {}",
+        status_label(state.focus.is_ready()),
+        state.focus.detail()
+    );
+}
+
+fn status_label(ready: bool) -> &'static str {
+    if ready {
+        "ready"
+    } else {
+        "not ready"
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -306,34 +409,27 @@ fn signed_tiny(v: u32) -> i32 {
 // Daemon
 // ---------------------------------------------------------------------------
 
-type SharedInjector = Arc<Mutex<Box<dyn Injector>>>;
-
 fn daemon(cfg: DaemonConfig, mut profiles: ProfileSet, dry_run: bool) -> Result<()> {
     let keymap = Arc::new(Keymap::load_embedded()?);
     tracing::info!(keys = keymap.len(), "keymap loaded");
 
-    if cfg.grab && profiles.has_passthrough() {
-        bail!(
-            "config sets `grab: true`, but some bindings are marked is_passthrough. Grabbing \
-             removes the device from the session, so those keys cannot reach the application. \
-             Set `grab: false`, or clear is_passthrough on those bindings."
-        );
+    let check = preflight::check_daemon(&cfg, &profiles, &keymap)?;
+    for warning in &check.warnings {
+        tracing::warn!(warning = %warning, "configuration warning");
     }
 
-    let injector: SharedInjector = if dry_run {
+    let injector: Arc<SharedInjector> = if dry_run {
         tracing::warn!("dry-run: no events will be injected");
-        Arc::new(Mutex::new(
-            Box::new(MockInjector::new()) as Box<dyn Injector>
-        ))
+        Arc::new(SharedInjector::new(Box::new(MockInjector::new())))
     } else {
-        let dev = UinputInjector::create(VIRTUAL_DEVICE_NAME)?;
+        let dev = UinputInjector::create(trigger::VIRTUAL_DEVICE_NAME)?;
         tracing::info!(device = dev.describe(), "uinput device created");
-        Arc::new(Mutex::new(Box::new(dev) as Box<dyn Injector>))
+        Arc::new(SharedInjector::new(Box::new(dev)))
     };
 
     let mut devices = cfg.devices.clone();
     if devices.is_empty() {
-        devices = trigger::discover_devices(Some(VIRTUAL_DEVICE_NAME));
+        devices = trigger::discover_devices(Some(trigger::VIRTUAL_DEVICE_NAME));
         if devices.is_empty() && !dry_run {
             bail!(
                 "no trigger devices. List candidates with --list-devices, then pass \
@@ -351,7 +447,7 @@ fn daemon(cfg: DaemonConfig, mut profiles: ProfileSet, dry_run: bool) -> Result<
             bail!("trigger device {} does not exist", d.display());
         }
         if let Ok(dev) = evdev::Device::open(d) {
-            if dev.name() == Some(VIRTUAL_DEVICE_NAME) {
+            if dev.name() == Some(trigger::VIRTUAL_DEVICE_NAME) {
                 bail!(
                     "refusing to read {}: it is this daemon's own virtual device",
                     d.display()
@@ -368,10 +464,7 @@ fn daemon(cfg: DaemonConfig, mut profiles: ProfileSet, dry_run: bool) -> Result<
     profiles.active = profiles.select_for(None, &default_profile);
     tracing::info!(profile = %profiles.active, "active profile");
 
-    let hotkey = match &cfg.toggle_hotkey {
-        Some(name) => Some(resolve_hotkey(name, &keymap)?),
-        None => None,
-    };
+    let hotkey = check.hotkey;
 
     // Shared runtime state.
     let held: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>> = Arc::new(Mutex::new(HashMap::new()));
@@ -413,12 +506,13 @@ fn daemon(cfg: DaemonConfig, mut profiles: ProfileSet, dry_run: bool) -> Result<
                         fresh.select_for(current_app.as_deref(), &default_profile)
                     };
                     profiles = fresh;
-                    for (_, flag) in held.lock().unwrap().drain() {
-                        flag.store(false, Ordering::SeqCst);
-                    }
+                    stop_active_macros(&held, &toggles, &injector);
                     tracing::info!(profile = %profiles.active, "profiles reloaded (SIGHUP)");
                 }
-                Err(e) => tracing::error!(error = %e, "reload failed; keeping previous profiles"),
+                Err(e) => {
+                    let error = format!("{e:#}");
+                    tracing::error!(error = %error, "reload failed; keeping previous profiles");
+                }
             }
         }
 
@@ -438,9 +532,7 @@ fn daemon(cfg: DaemonConfig, mut profiles: ProfileSet, dry_run: bool) -> Result<
                 profiles.active = next;
                 // Bindings from the profile we left are gone; close their loops now or they
                 // keep running until the iteration cap.
-                for (_, flag) in held.lock().unwrap().drain() {
-                    flag.store(false, Ordering::SeqCst);
-                }
+                stop_active_macros(&held, &toggles, &injector);
             }
         }
 
@@ -453,7 +545,11 @@ fn daemon(cfg: DaemonConfig, mut profiles: ProfileSet, dry_run: bool) -> Result<
         if let Some((page, hid)) = hotkey {
             if sample.is_hotkey(page, hid) {
                 let was = enabled.fetch_xor(true, Ordering::SeqCst);
-                tracing::warn!(enabled = !was, "daemon toggled by hotkey");
+                let now_enabled = !was;
+                tracing::warn!(enabled = now_enabled, "daemon toggled by hotkey");
+                if !now_enabled {
+                    stop_active_macros(&held, &toggles, &injector);
+                }
                 continue;
             }
         }
@@ -578,14 +674,27 @@ fn daemon(cfg: DaemonConfig, mut profiles: ProfileSet, dry_run: bool) -> Result<
     }
 
     tracing::info!("shutting down");
+    stop_active_macros(&held, &toggles, &injector);
     Ok(())
+}
+
+fn stop_active_macros(
+    held: &Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    toggles: &Arc<Mutex<HashMap<String, bool>>>,
+    injector: &SharedInjector,
+) {
+    for (_, flag) in held.lock().unwrap().drain() {
+        flag.store(false, Ordering::SeqCst);
+    }
+    toggles.lock().unwrap().clear();
+    injector.release_all();
 }
 
 #[allow(clippy::too_many_arguments)]
 fn fire(
     cfg: &DaemonConfig,
     keymap: &Arc<Keymap>,
-    injector: &SharedInjector,
+    injector: &Arc<SharedInjector>,
     inflight: &Arc<AtomicUsize>,
     held: &Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     toggles: &Arc<Mutex<HashMap<String, bool>>>,
@@ -630,7 +739,6 @@ fn fire(
         }
     };
 
-    let injector = injector.clone();
     let keymap = keymap.clone();
     let inflight = inflight.clone();
     let held_worker = held.clone();
@@ -643,16 +751,17 @@ fn fire(
     // spawn-failure path.
     let label_worker = label.clone();
     let inflight_worker = inflight.clone();
+    let mut injection = injector.run();
 
     let spawn = thread::Builder::new()
         .name(format!("macro:{}", label))
         .spawn(move || {
-            // Lock per emission, not per run: a looping macro sleeps between events and must
-            // not hold the device for its whole lifetime.
-            let mut injection = LockedInjector::new(&injector);
+            // Claim ownership per emission, not per run: a looping macro sleeps between
+            // events and must not hold the device for its whole lifetime.
             let mut wait = macro_daemon::clock::RealWait;
             let mut runner = Runner::new(&mut injection, &keymap, &mut wait).with_jitter(jitter);
 
+            let worker_gate = gate_flag.clone();
             let mut gate = move |_iteration: u32| -> bool {
                 match &gate_flag {
                     Some(f) => f.load(Ordering::SeqCst),
@@ -672,7 +781,7 @@ fn fire(
                 Err(e) => tracing::error!(macro = %label_worker, error = %e, "macro failed"),
             }
 
-            held_worker.lock().unwrap().remove(&run_key);
+            remove_own_gate(&held_worker, &run_key, worker_gate.as_ref());
             inflight_worker.fetch_sub(1, Ordering::SeqCst);
         });
 
@@ -682,16 +791,21 @@ fn fire(
     }
 }
 
-fn resolve_hotkey(spec: &str, keymap: &Keymap) -> Result<(u8, u16)> {
-    if let Some((page, hid)) = keymap.hotkey_hid(spec) {
-        return Ok((page, hid));
+fn remove_own_gate(
+    held: &Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    key: &str,
+    gate_flag: Option<&Arc<AtomicBool>>,
+) {
+    let Some(flag) = gate_flag else {
+        return;
+    };
+    let mut map = held.lock().unwrap();
+    if map
+        .get(key)
+        .is_some_and(|current| Arc::ptr_eq(current, flag))
+    {
+        map.remove(key);
     }
-    if let Ok(evdev) = spec.parse::<i32>() {
-        if let Some((page, hid)) = keymap.reverse(evdev) {
-            return Ok((page, hid));
-        }
-    }
-    bail!("unknown hotkey `{spec}` (use a KEY_* name from keymap.json, or an evdev code)")
 }
 
 fn spawn_signal_thread(stop: Arc<AtomicBool>, reload: Arc<AtomicBool>) -> Result<()> {
@@ -705,4 +819,50 @@ fn spawn_signal_thread(stop: Arc<AtomicBool>, reload: Arc<AtomicBool>) -> Result
     flag::register(SIGTERM, stop.clone()).context("registering SIGTERM")?;
     tracing::debug!("signal handlers installed (SIGHUP=reload, SIGINT/SIGTERM=stop)");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_active_macros_clears_gates_and_toggles() {
+        let held: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let toggles: Arc<Mutex<HashMap<String, bool>>> = Arc::new(Mutex::new(HashMap::new()));
+        let flag = Arc::new(AtomicBool::new(true));
+        held.lock().unwrap().insert("b1".into(), flag.clone());
+        toggles.lock().unwrap().insert("b1".into(), true);
+        let injector = SharedInjector::new(Box::new(MockInjector::new()));
+
+        stop_active_macros(&held, &toggles, &injector);
+
+        assert!(!flag.load(Ordering::SeqCst), "loop gates must close");
+        assert!(held.lock().unwrap().is_empty());
+        assert!(
+            toggles.lock().unwrap().is_empty(),
+            "toggleRepeat must reset"
+        );
+    }
+
+    #[test]
+    fn stale_worker_only_removes_its_own_gate() {
+        let held: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let old = Arc::new(AtomicBool::new(false));
+        let new = Arc::new(AtomicBool::new(true));
+        held.lock().unwrap().insert("b1".into(), new.clone());
+
+        remove_own_gate(&held, "b1", Some(&old));
+        assert!(
+            held.lock()
+                .unwrap()
+                .get("b1")
+                .is_some_and(|current| Arc::ptr_eq(current, &new)),
+            "a stale worker must not remove the restarted loop's gate"
+        );
+
+        remove_own_gate(&held, "b1", Some(&new));
+        assert!(held.lock().unwrap().is_empty());
+    }
 }

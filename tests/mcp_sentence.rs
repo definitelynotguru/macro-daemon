@@ -107,7 +107,13 @@ fn sentence_authors_a_numpad4_hold_of_e_through_stdio() {
         .collect();
     assert_eq!(
         names,
-        ["resolve_key", "bind_hold", "validate", "hold_proof"]
+        [
+            "resolve_key",
+            "bind_hold",
+            "validate",
+            "hold_proof",
+            "saved_hold_proof"
+        ]
     );
 
     let unknown = rpc.request(
@@ -207,6 +213,7 @@ fn sentence_authors_a_numpad4_hold_of_e_through_stdio() {
         json!({"name": "hold_proof", "arguments": {"hold_ms": 400, "iters": 5}}),
     ));
     println!("engine-level hold_proof: {proof}");
+    assert_eq!(proof["source"], "synthetic");
     assert_eq!(proof["level"], "engine");
     assert_eq!(proof["iters"], 5);
     let proof_median = proof["median_ms"].as_f64().unwrap();

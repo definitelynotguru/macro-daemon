@@ -54,7 +54,7 @@ An agent can resolve a key name, write a hold timing, and validate the profile t
 
 Numpad 4 holds E for 400 ms.
 
-The tools are `resolve_key`, `bind_hold`, `validate`, and `hold_proof`. `hold_proof` reports an engine-level hold. It does not open `/dev/uinput`.
+The tools are `resolve_key`, `bind_hold`, `validate`, `hold_proof`, and `saved_hold_proof`. `hold_proof` reports a synthetic engine-level hold of `KEY_E`. `saved_hold_proof` loads a saved profile and measures the stored macro's real key and events through the same engine: pass `profiles_dir`, `profile`, `macro_id`, and `iters`. The macro must have a `playOnce` `customAction` binding (the first in file order is measured), and its stored events must hold exactly one keyboard key as `[key down, delay, key up]` or timestamped `[key down, key up]`; it rejects other shapes, profiles with no play-once binding, mixed timing, and calls over 60000 ms total. Neither proof opens `/dev/uinput`.
 
 `bind_hold` rejects unknown arguments and wrong types. Add `preview:true` to see the proposed file, old binding, new events, affected macros, and a `preview_token` without writing. A conflicting binding without `replace:true` returns `requires_replace` and the replacement plan. Replacing a different binding on the same trigger requires `replace:true`, which removes the displaced binding and any macro left unreferenced; preview with `replace:true` returns a confirmable token. Passing `preview_token` back rejects the request as stale when the file or request changed since the preview. The profile loader rejects two files that declare the same internal profile name and names both files.
 
@@ -89,16 +89,16 @@ The same binary is what `cargo run -p macro-e2e --release -- --hold-ms 400 --ite
 - **Per-app profiles.** Profile selection follows the focused window's executable path, never a window title. Focus comes from `hyprctl`, `swaymsg`, `xdotool`, or `xprop`, tried in that order.
 - **Hot-reload.** `SIGHUP` re-reads the profiles directory and swaps it in atomically. A parse error logs and keeps the previous set. The daemon does not exit on a bad edit.
 - **Self-exclusion.** The daemon's own virtual device is excluded from trigger discovery, so a macro that emits its own trigger key cannot retrigger itself.
-- **Tested without hardware.** 81 tests in the daemon package, including `macro-mcp`, run with no root and no input devices, so CI runs the suite anywhere. `cargo test --workspace` runs all 152.
+- **Tested without hardware.** 118 tests in the daemon package, including `macro-mcp`, run with no root and no input devices, so CI runs the suite anywhere. `cargo test --workspace` runs all 192.
 
 ## Build and install
 
 ```bash
 cargo build --release          # target/release/macro-daemon, macro-mcp, and macro-studio
-cargo test                     # 81 daemon-package tests, including macro-mcp, no root, no devices
+cargo test                     # 118 daemon-package tests, including macro-mcp, no root, no devices
 ```
 
-Rust 1.75 or newer. Daemon dependencies are `evdev`, `uinput`, `serde`, `serde_json`, `clap`, `anyhow`, `tracing`, `tracing-subscriber`, and `signal-hook`. The `macro-studio` app adds Rune. A windowed run on Linux needs `libxkbcommon-x11-0`. A headless `--snap` run needs a Vulkan driver. On a machine with no GPU, install `mesa-vulkan-drivers` and point `VK_ICD_FILENAMES` at lavapipe. No network calls at run time. The Rune git pin is fetched at build time.
+Rust 1.99 or newer for the workspace (`macro-e2e` sets `rust-version = "1.99"`). Building on Linux needs `libudev-dev`, `libxkbcommon-dev`, and `pkg-config`. Daemon dependencies are `evdev`, `uinput`, `serde`, `serde_json`, `clap`, `anyhow`, `tracing`, `tracing-subscriber`, and `signal-hook`. The `macro-studio` app adds Rune. A windowed run on Linux needs `libxkbcommon-x11-0`. A headless `--snap` run needs a Vulkan driver. On a machine with no GPU, install `mesa-vulkan-drivers` and point `VK_ICD_FILENAMES` at lavapipe. No network calls at run time. The Rune git pin is fetched at build time.
 
 The daemon needs write on `/dev/uinput` and read on `/dev/input/event*`.
 
@@ -129,9 +129,12 @@ macro-daemon                       # uses ./daemon.json if present
 macro-daemon --config /etc/macro-daemon/daemon.json
 macro-daemon --list-devices        # what can be read
 macro-daemon --validate            # parse configs, print bindings and both playback numberings
+macro-daemon --doctor              # config validity and device readiness, exits 1 if not runnable
 macro-daemon --trace default:m-f5x2   # timed trace of one macro, exits
 macro-daemon --dry-run             # real triggers, logged injections, no /dev/uinput writes
 ```
+
+`--validate` runs the same semantic checks as startup. Unknown fields in `daemon.json` or a profile fail with their JSON path and a suggested fix. Explicitly supported metadata (`recordingOptions`, `cloud_last_updated_at`, `is_deleted`, `is_new`, `config_id`, `os_macro_type`, `transparent_macro_data`) is kept. Unsupported chord, tap-hold, layer, and device-scoped fields are rejected instead of being discarded. `toggle_hotkey` must resolve through `keymap.json`, and `grab: true` refuses any profile with `is_passthrough` bindings. Hardware readiness (`/dev/uinput`, trigger devices, focus probe) is printed separately and does not change `--validate`'s exit code, so valid files pass on a machine with no devices. With `grab: true`, the trigger check also probes the exclusive grab and releases it. `--doctor` reports config validity and device readiness, and exits 0 only when the daemon could start.
 
 `SIGINT` and `SIGTERM` shut down cleanly. An optional hotkey in `daemon.json`, `"toggle_hotkey": "KEY_F11"`, suspends and resumes the daemon without stopping it. The event is swallowed and never reaches the macro engine.
 
@@ -163,7 +166,7 @@ Two layers. A daemon config, and a directory of profiles.
 | `toggle_hotkey` | `KEY_*` name from `keymap.json`, or a numeric evdev code |
 | `focus_poll_ms` | focus poll interval for per-app rules |
 | `debounce_ms` | per-binding re-trigger guard |
-| `grab` | `EVIOCGRAB` the trigger devices. They stop reaching the rest of the system. Refused at startup when any binding sets `is_passthrough`, because then the key cannot reach the application. |
+| `grab` | `EVIOCGRAB` the trigger devices. They stop reaching the rest of the system. Refused at startup and by `--validate` when any binding sets `is_passthrough`, because then the key cannot reach the application. |
 
 ### `profiles/<name>.json`
 
@@ -242,7 +245,7 @@ Both are modelled by one `#[repr(u8)]` enum whose discriminants are the wire val
 
 ## Testing
 
-`cargo test` runs 81 tests in the daemon package, including `macro-mcp`, with no root and no devices. The regression suite pins bugs found by running the daemon, not by reading the spec.
+`cargo test` runs 118 tests in the daemon package, including `macro-mcp`, with no root and no devices. The regression suite pins bugs found by running the daemon, not by reading the spec.
 
 - `readme_worked_example_binds_real_keys`. The README worked example parses and resolves through the keymap, so the F9 trigger is `KEY_F9` and not `KEY_SLASH`.
 - `hotkey_is_matched_in_hid_space_not_evdev_space`. The toggle hotkey resolves in HID usage space, like every other key reference.
@@ -250,7 +253,18 @@ Both are modelled by one `#[repr(u8)]` enum whose discriminants are the wire val
 - `locked_injector_does_not_hold_the_device_across_a_macro`. The device lock releases between macros, so a long macro cannot block the next one.
 - `gate_key_survives_a_profile_switch`. The toggle hotkey still resolves after a profile swap.
 
-The harness package carries 13 more tests and the studio 58. `cargo test --workspace` runs all 152. The hold-timing command and this machine's table are in [Hold timing](#hold-timing).
+The harness package carries 13 more tests and the studio 61. `cargo test --workspace` runs all 192. The hold-timing command and this machine's table are in [Hold timing](#hold-timing).
+
+### Continuous integration
+
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on every pull request on a GitHub-hosted Ubuntu 24.04 runner with a read-only `GITHUB_TOKEN`. It installs `libudev-dev`, `libxkbcommon-dev`, and `pkg-config`, installs Rust 1.99.0, and runs the locked workspace tests. It uses no secrets, input devices, or `/dev/uinput`. To reproduce the job locally:
+
+```bash
+sudo apt-get update
+sudo apt-get install -y --no-install-recommends libudev-dev libxkbcommon-dev pkg-config
+rustup toolchain install 1.99.0 --profile minimal --no-self-update
+cargo +1.99.0 test --workspace --locked
+```
 
 ## Compatibility
 

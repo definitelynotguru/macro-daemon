@@ -77,10 +77,9 @@ pub fn run_validate(dir: &PathBuf) -> i32 {
 
 pub fn validate_one(path: &PathBuf) -> anyhow::Result<()> {
     let text = std::fs::read_to_string(path)?;
-    let file: macro_daemon::config::ProfileFile = serde_json::from_str(&text)?;
-    file.validate()?;
+    let file = macro_daemon::preflight::parse_profile(&text)?;
     let round1 = serde_json::to_string(&file)?;
-    let reparsed: macro_daemon::config::ProfileFile = serde_json::from_str(&round1)?;
+    let reparsed = macro_daemon::preflight::parse_profile(&round1)?;
     let round2 = serde_json::to_string(&reparsed)?;
     anyhow::ensure!(round1 == round2, "round-trip mismatch after re-serialize");
     Ok(())

@@ -4,8 +4,8 @@ use std::time::Instant;
 use anyhow::{bail, Context, Result};
 use macro_daemon::clock::RealWait;
 use macro_daemon::config::{
-    binding_types, Binding, Macro, MacroEvent, PlaybackOptions, PlaybackType, ProfileFile,
-    ProfileMeta, ProfileSet, TriggerData, CONFIG_VERSION,
+    binding_types, Binding, EventType, Macro, MacroEvent, PlaybackOptions, PlaybackType,
+    ProfileFile, ProfileMeta, ProfileSet, TriggerData, CONFIG_VERSION,
 };
 use macro_daemon::engine::Runner;
 use macro_daemon::inject::{MockEvent, MockInjector};
@@ -15,6 +15,7 @@ use serde_json::{json, Value};
 
 const MAX_HOLD_MS: u32 = 60_000;
 const MAX_ITERS: usize = 30;
+const MAX_PROOF_TOTAL_MS: u64 = 60_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ResolvedKey {
@@ -208,7 +209,7 @@ pub fn bind_hold(args: BindHold) -> Result<Value> {
     if args.preview {
         let state = read_target_bytes(&path)?;
         let token = state_token(&args, &path, &trigger, &hold, state.as_deref());
-        ProfileSet::validate_existing(&args.profiles_dir)
+        ProfileSet::validate_existing_except(&args.profiles_dir, &path)
             .with_context(|| format!("preview rejected for {}", path.display()))?;
         let plan = build_plan(&args, &trigger, &hold, &path, state.as_deref(), false)?;
         ProfileSet::validate_replacement(&args.profiles_dir, &path, &plan.file)
@@ -249,7 +250,7 @@ fn prepare_write(
             );
         }
     }
-    ProfileSet::validate_existing(&args.profiles_dir)
+    ProfileSet::validate_existing_except(&args.profiles_dir, &path)
         .with_context(|| format!("write rejected for {}", path.display()))?;
     let plan = build_plan(args, trigger, hold, path, state.as_deref(), true)?;
     ProfileSet::validate_replacement(&args.profiles_dir, path, &plan.file)
@@ -278,8 +279,9 @@ fn build_plan(
         Some(bytes) => {
             let text = std::str::from_utf8(bytes)
                 .with_context(|| format!("parsing {}", path.display()))?;
-            let mut parsed: ProfileFile = serde_json::from_str(text)
-                .with_context(|| format!("parsing {}", path.display()))?;
+            let mut parsed =
+                macro_daemon::preflight::parse_profile_shape(text, Some(&args.profile))
+                    .with_context(|| format!("parsing {}", path.display()))?;
             if !parsed.profile.name.is_empty() && parsed.profile.name != args.profile {
                 bail!(
                     "profile file {} declares internal name `{}`, not `{}`; align profile.name with the file stem and daemon default_profile/trace references before writing",
@@ -665,19 +667,334 @@ pub fn hold_proof(hold_ms: u32, iters: usize) -> Result<Value> {
         MacroEvent::key(key.hid_usage, false),
     ];
     let samples = measure_hold(&events, key.evdev, iters)?;
-    proof_json(
+    let mut proof = proof_json(
         hold_ms,
         &samples,
         "engine-level hold of KEY_E through Runner, not a device",
-    )
+    )?;
+    proof["source"] = json!("synthetic");
+    Ok(proof)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProofKey {
+    pub evdev_name: String,
+    pub page: u8,
+    pub hid_usage: u16,
+    pub evdev: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum HoldShape {
+    KeyDownDelayKeyUp,
+    TimestampedKeyDownKeyUp,
+}
+
+struct StoredHold {
+    key: ProofKey,
+    target_ms: u32,
+    scheduled_ms: u64,
+    shape: HoldShape,
+}
+
+fn stored_hold_shape(macro_row: &Macro, keymap: &Keymap) -> Result<StoredHold> {
+    let events = &macro_row.events;
+    if events.is_empty() {
+        bail!(
+            "unsupported macro shape: macro `{}` has no events",
+            macro_row.id
+        );
+    }
+    if let Some((index, event)) = events
+        .iter()
+        .enumerate()
+        .find(|(_, event)| !matches!(event.event_type, EventType::KeyboardKey | EventType::Delay))
+    {
+        bail!(
+            "unsupported macro shape: macro `{}` event {index} is type {}; saved_hold_proof accepts only keyboard key press, delay, and keyboard key release",
+            macro_row.id,
+            event.event_type
+        );
+    }
+    let timestamped = events.iter().any(|event| event.timestamp > 0);
+    let delayed = events.iter().any(|event| event.event_type.is_delay());
+    if timestamped && delayed {
+        bail!(
+            "unsupported macro shape: macro `{}` mixes timestamps with delay events",
+            macro_row.id
+        );
+    }
+    if timestamped {
+        if events.len() != 2 {
+            bail!(
+                "unsupported macro shape: timestamped macro `{}` must have exactly [key down, key up], found {} events",
+                macro_row.id,
+                events.len()
+            );
+        }
+        let (down, up) = (&events[0], &events[1]);
+        check_key_transition(down, true, macro_row)?;
+        check_key_transition(up, false, macro_row)?;
+        if (down.page, down.code) != (up.page, up.code) {
+            bail!(
+                "unsupported macro shape: macro `{}` releases page {} code 0x{:02x} after pressing page {} code 0x{:02x}",
+                macro_row.id,
+                up.page,
+                up.code,
+                down.page,
+                down.code
+            );
+        }
+        if up.timestamp < down.timestamp {
+            bail!(
+                "unsupported macro shape: macro `{}` timestamps are not monotonic ({} then {})",
+                macro_row.id,
+                down.timestamp,
+                up.timestamp
+            );
+        }
+        if up.timestamp > MAX_HOLD_MS {
+            bail!(
+                "unsupported macro shape: macro `{}` schedules release at {} ms, above the {MAX_HOLD_MS} ms limit",
+                macro_row.id,
+                up.timestamp
+            );
+        }
+        let target_ms = up.timestamp - down.timestamp;
+        if target_ms == 0 {
+            bail!(
+                "unsupported macro shape: timestamped macro `{}` has no hold duration between press and release",
+                macro_row.id
+            );
+        }
+        let key = resolve_stored_key(keymap, down.page, down.code, &macro_row.id)?;
+        return Ok(StoredHold {
+            key,
+            target_ms,
+            scheduled_ms: u64::from(up.timestamp),
+            shape: HoldShape::TimestampedKeyDownKeyUp,
+        });
+    }
+    if events.len() != 3
+        || events[0].event_type != EventType::KeyboardKey
+        || !events[1].event_type.is_delay()
+        || events[2].event_type != EventType::KeyboardKey
+    {
+        bail!(
+            "unsupported macro shape: macro `{}` must be [key down, delay, key up] or timestamped [key down, key up], found {} events",
+            macro_row.id,
+            events.len()
+        );
+    }
+    let (down, delay, up) = (&events[0], &events[1], &events[2]);
+    check_key_transition(down, true, macro_row)?;
+    check_key_transition(up, false, macro_row)?;
+    if (down.page, down.code) != (up.page, up.code) {
+        bail!(
+            "unsupported macro shape: macro `{}` releases page {} code 0x{:02x} after pressing page {} code 0x{:02x}",
+            macro_row.id,
+            up.page,
+            up.code,
+            down.page,
+            down.code
+        );
+    }
+    if delay.page != 0 || delay.code != 0 {
+        bail!(
+            "unsupported macro shape: macro `{}` delay event uses page {} code 0x{:02x}; expected page 0 code 0",
+            macro_row.id,
+            delay.page,
+            delay.code
+        );
+    }
+    if delay.extra_data > MAX_HOLD_MS {
+        bail!(
+            "unsupported macro shape: macro `{}` delay is {} ms, above the {MAX_HOLD_MS} ms limit",
+            macro_row.id,
+            delay.extra_data
+        );
+    }
+    let key = resolve_stored_key(keymap, down.page, down.code, &macro_row.id)?;
+    Ok(StoredHold {
+        key,
+        target_ms: delay.extra_data,
+        scheduled_ms: u64::from(delay.extra_data),
+        shape: HoldShape::KeyDownDelayKeyUp,
+    })
+}
+
+fn check_key_transition(event: &MacroEvent, pressed: bool, macro_row: &Macro) -> Result<()> {
+    if event.event_type != EventType::KeyboardKey {
+        bail!(
+            "unsupported macro shape: macro `{}` expected a keyboard key {} event",
+            macro_row.id,
+            if pressed { "press" } else { "release" }
+        );
+    }
+    let expected = u32::from(pressed);
+    if event.extra_data != expected {
+        bail!(
+            "unsupported macro shape: macro `{}` key {} event must have extraData {expected}, got {}",
+            macro_row.id,
+            if pressed { "press" } else { "release" },
+            event.extra_data
+        );
+    }
+    Ok(())
+}
+
+fn resolve_stored_key(keymap: &Keymap, page: u8, code: u16, macro_id: &str) -> Result<ProofKey> {
+    if page == macro_daemon::keymap::PAGE_CONSUMER {
+        let Some(evdev) = macro_daemon::keymap::consumer_usage_to_evdev(code) else {
+            bail!(
+                "unsupported macro shape: macro `{macro_id}` uses unmapped consumer usage 0x{code:04x}"
+            );
+        };
+        return Ok(ProofKey {
+            evdev_name: format!("CONSUMER_0x{code:04X}"),
+            page,
+            hid_usage: code,
+            evdev,
+        });
+    }
+    let Some(key) = keymap.lookup(page, code) else {
+        bail!(
+            "unsupported macro shape: macro `{macro_id}` uses unmapped page {page} code 0x{code:02x}"
+        );
+    };
+    Ok(ProofKey {
+        evdev_name: key.name.clone(),
+        page: key.page,
+        hid_usage: key.code,
+        evdev: key.evdev,
+    })
+}
+
+fn binding_label(binding: &Binding) -> &str {
+    binding.id.as_deref().unwrap_or("<unnamed binding>")
+}
+
+pub fn saved_hold_proof(
+    profiles_dir: &Path,
+    profile: &str,
+    macro_id: &str,
+    iters: usize,
+) -> Result<Value> {
+    if iters == 0 || iters > MAX_ITERS {
+        bail!("iters must be from 1 to {MAX_ITERS}");
+    }
+    let set = ProfileSet::load_dir(profiles_dir)
+        .with_context(|| format!("loading profiles from {}", profiles_dir.display()))?;
+    let prof = set.profiles.get(profile).with_context(|| {
+        let names: Vec<&str> = set.profiles.keys().map(String::as_str).collect();
+        format!(
+            "no profile named `{profile}` in {} (profiles: {})",
+            profiles_dir.display(),
+            names.join(", ")
+        )
+    })?;
+    let macro_row = match prof.macro_by_id(macro_id) {
+        Some(row) => row,
+        None => {
+            if let Some(deleted) = prof.macros.iter().find(|row| row.id == macro_id) {
+                bail!(
+                    "unsupported macro shape: macro `{macro_id}` in profile `{profile}` is marked deleted (is_deleted={}); saved_hold_proof only runs live macros",
+                    deleted.is_deleted
+                );
+            }
+            let ids: Vec<&str> = prof
+                .macros
+                .iter()
+                .filter(|row| row.is_deleted == 0)
+                .map(|row| row.id.as_str())
+                .collect();
+            bail!(
+                "no macro `{macro_id}` in profile `{profile}` (macros: {})",
+                ids.join(", ")
+            );
+        }
+    };
+    let bindings: Vec<&Binding> = prof
+        .bindings
+        .iter()
+        .filter(|binding| binding.macro_id.as_deref() == Some(macro_id))
+        .collect();
+    if bindings.is_empty() {
+        bail!(
+            "unsupported macro shape: macro `{macro_id}` in profile `{profile}` is not referenced by a binding"
+        );
+    }
+    let binding = match bindings.iter().copied().find(|binding| {
+        binding.binding_type == binding_types::CUSTOM_ACTION
+            && binding.playback_options_data.playback_type == PlaybackType::PlayOnce
+    }) {
+        Some(binding) => binding,
+        None => {
+            let found: Vec<String> = bindings
+                .iter()
+                .map(|binding| {
+                    format!(
+                        "binding `{}` is type `{}` with playback `{}`",
+                        binding_label(binding),
+                        binding.binding_type,
+                        binding.playback_options_data.playback_type
+                    )
+                })
+                .collect();
+            bail!(
+                "unsupported macro shape: macro `{macro_id}` in profile `{profile}` has no playOnce customAction binding; found {}",
+                found.join("; ")
+            );
+        }
+    };
+    let keymap = Keymap::load_embedded().context("loading embedded keymap")?;
+    let hold = stored_hold_shape(macro_row, &keymap)?;
+    let total_ms = hold.scheduled_ms.saturating_mul(iters as u64);
+    if total_ms > MAX_PROOF_TOTAL_MS {
+        bail!(
+            "saved_hold_proof total duration {total_ms} ms ({} ms per run x {iters} iterations) exceeds the bounded limit of {MAX_PROOF_TOTAL_MS} ms",
+            hold.scheduled_ms
+        );
+    }
+    let samples = measure_hold_with(
+        &macro_row.events,
+        &binding.playback_options_data,
+        hold.key.evdev,
+        iters,
+    )?;
+    let note = format!(
+        "engine-level hold of {} from saved profile `{profile}` macro `{macro_id}` through Runner, not a device",
+        hold.key.evdev_name
+    );
+    let mut proof = proof_json(hold.target_ms, &samples, &note)?;
+    proof["source"] = json!("saved_profile");
+    proof["profiles_dir"] = json!(profiles_dir.display().to_string());
+    proof["profile"] = json!(profile);
+    proof["macro_id"] = json!(macro_id);
+    proof["macro_name"] = json!(macro_row.name);
+    proof["binding_id"] = json!(binding.id);
+    proof["shape"] = json!(hold.shape);
+    proof["stored_events"] = json!(&macro_row.events);
+    proof["hold_key"] = json!(hold.key);
+    Ok(proof)
 }
 
 pub fn measure_hold(events: &[MacroEvent], evdev: i32, iters: usize) -> Result<Vec<f64>> {
-    let keymap = Keymap::load_embedded().context("loading embedded keymap")?;
     let opts = PlaybackOptions {
         playback_type: PlaybackType::PlayOnce,
         ..PlaybackOptions::default()
     };
+    measure_hold_with(events, &opts, evdev, iters)
+}
+
+fn measure_hold_with(
+    events: &[MacroEvent],
+    opts: &PlaybackOptions,
+    evdev: i32,
+    iters: usize,
+) -> Result<Vec<f64>> {
+    let keymap = Keymap::load_embedded().context("loading embedded keymap")?;
     let mut samples = Vec::with_capacity(iters);
     for index in 0..iters {
         let mut mock = MockInjector::new();
@@ -688,7 +1005,7 @@ pub fn measure_hold(events: &[MacroEvent], evdev: i32, iters: usize) -> Result<V
         let mut wait = RealWait;
         let mut runner = Runner::new(&mut clocked, &keymap, &mut wait);
         runner
-            .execute(events, &opts, &mut |_| true)
+            .execute(events, opts, &mut |_| true)
             .with_context(|| format!("engine iteration {index}"))?;
         let hold = hold_ms_of(&clocked, evdev).with_context(|| {
             format!("iteration {index} did not press and release evdev {evdev}")
