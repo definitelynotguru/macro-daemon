@@ -171,6 +171,36 @@ fn tap_hold_binding(id: &str, tap: Value, hold: Value) -> Value {
     })
 }
 
+fn binding_with_trigger(id: Option<&str>, trigger: Value) -> Value {
+    let mut binding = base_profile()["bindings"][0].clone();
+    match id {
+        Some(id) => binding["id"] = json!(id),
+        None => {
+            binding.as_object_mut().unwrap().remove("id");
+        }
+    }
+    binding["trigger_data"] = trigger;
+    binding
+}
+
+fn warnings_at(root: &Path) -> Vec<String> {
+    let keymap = Keymap::load_embedded().unwrap();
+    let profiles = ProfileSet::load_dir(&root.join("profiles")).unwrap();
+    let cfg: DaemonConfig = serde_json::from_value(base_daemon()).unwrap();
+    preflight::check_daemon(&cfg, &profiles, &keymap)
+        .unwrap()
+        .warnings
+        .iter()
+        .map(|finding| finding.to_string())
+        .collect()
+}
+
+fn warnings_for(profile: &Value) -> Vec<String> {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = write_case(tmp.path(), profile, &base_daemon());
+    warnings_at(&root)
+}
+
 #[test]
 fn typed_chord_and_tap_hold_profiles_validate_and_roundtrip() {
     let mut chord = base_profile();
@@ -1102,4 +1132,321 @@ fn keyboard_trigger_keys_require_page_one_but_targets_allow_page_twelve() {
     );
     preflight::parse_profile(&target.to_string())
         .expect("consumer-page keyboard injection targets remain valid");
+}
+
+#[test]
+fn validation_warns_for_legal_trigger_overlaps_with_both_binding_identities() {
+    let mut dup_plain = base_profile();
+    dup_plain["bindings"] = json!([
+        binding_with_trigger(Some("b-plain-a"), key_trigger(92)),
+        binding_with_trigger(Some("b-plain-b"), key_trigger(92)),
+    ]);
+    preflight::parse_profile(&dup_plain.to_string()).expect("legal overlap still validates");
+    let warnings = warnings_for(&dup_plain);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    let warning = &warnings[0];
+    for needle in [
+        "bindings[1].trigger_data",
+        "profile `default`",
+        "binding `b-plain-a` (bindings[0])",
+        "binding `b-plain-b` (bindings[1])",
+        "KEY_KP4",
+        "both bindings fire together whenever KEY_KP4 fires",
+    ] {
+        assert!(warning.contains(needle), "missing {needle}: {warning}");
+    }
+
+    dup_plain["bindings"][0] = binding_with_trigger(None, key_trigger(92));
+    let warnings = warnings_for(&dup_plain);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains("binding at bindings[0]"),
+        "{}",
+        warnings[0]
+    );
+    assert!(
+        warnings[0].contains("binding `b-plain-b` (bindings[1])"),
+        "{}",
+        warnings[0]
+    );
+
+    let mut dup_chord = base_profile();
+    dup_chord["bindings"] = json!([
+        binding_with_trigger(Some("b-copy-a"), chord_trigger(&[224, 25], 100)),
+        binding_with_trigger(Some("b-copy-b"), chord_trigger(&[25, 224], 100)),
+    ]);
+    preflight::parse_profile(&dup_chord.to_string()).expect("duplicate chord still validates");
+    let warnings = warnings_for(&dup_chord);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    let warning = &warnings[0];
+    for needle in [
+        "bindings[1].trigger_data",
+        "binding `b-copy-a` (bindings[0])",
+        "binding `b-copy-b` (bindings[1])",
+        "[KEY_LEFTCTRL+KEY_V]",
+        "chord keys match in any order",
+        "wins ties",
+        "cannot fire",
+    ] {
+        assert!(warning.contains(needle), "missing {needle}: {warning}");
+    }
+
+    dup_chord["bindings"][1]["trigger_data"] = chord_trigger(&[25, 224], 200);
+    let warnings = warnings_for(&dup_chord);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains("after the earlier 100ms window closes"),
+        "{}",
+        warnings[0]
+    );
+
+    let mut nested = base_profile();
+    nested["bindings"] = json!([
+        binding_with_trigger(Some("b-short"), chord_trigger(&[224, 25], 100)),
+        binding_with_trigger(Some("b-long"), chord_trigger(&[224, 25, 8], 100)),
+    ]);
+    preflight::parse_profile(&nested.to_string()).expect("nested chords still validate");
+    let warnings = warnings_for(&nested);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    let warning = &warnings[0];
+    for needle in [
+        "bindings[1].trigger_data",
+        "binding `b-short` (bindings[0])",
+        "binding `b-long` (bindings[1])",
+        "overlaps",
+        "longer chord [KEY_E+KEY_LEFTCTRL+KEY_V] wins",
+        "shorter chord [KEY_LEFTCTRL+KEY_V] that completes first fires and blocks the longer chord until a shorter-chord key is released",
+        "longer chord can fire alone after the shorter window expires",
+    ] {
+        assert!(warning.contains(needle), "missing {needle}: {warning}");
+    }
+
+    nested["bindings"] = json!([
+        binding_with_trigger(Some("b-long"), chord_trigger(&[224, 25, 8], 100)),
+        binding_with_trigger(Some("b-short"), chord_trigger(&[224, 25], 100)),
+    ]);
+    let warnings = warnings_for(&nested);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    let warning = &warnings[0];
+    assert!(
+        warning.contains("binding `b-short` (bindings[1])"),
+        "{warning}"
+    );
+    assert!(
+        warning.contains("binding `b-long` (bindings[0])"),
+        "{warning}"
+    );
+    assert!(
+        warning.contains("longer chord [KEY_E+KEY_LEFTCTRL+KEY_V] wins"),
+        "{warning}"
+    );
+}
+
+#[test]
+fn validation_does_not_warn_for_intentional_or_disjoint_mappings() {
+    let mut plain_member = base_profile();
+    plain_member["bindings"] = json!([
+        binding_with_trigger(Some("b-v"), key_trigger(25)),
+        binding_with_trigger(Some("b-copy"), chord_trigger(&[224, 25], 100)),
+    ]);
+    preflight::parse_profile(&plain_member.to_string()).expect("plain chord member validates");
+    assert!(warnings_for(&plain_member).is_empty());
+
+    let mut tap_targets = base_profile();
+    tap_targets["bindings"] = json!([
+        tap_hold_binding(
+            "b-caps",
+            json!({"hidCode": 41, "page": 1, "type": 2}),
+            json!({"hidCode": 224, "page": 1, "type": 2})
+        ),
+        binding_with_trigger(Some("b-esc"), key_trigger(41)),
+        binding_with_trigger(Some("b-ctrl"), key_trigger(224)),
+    ]);
+    preflight::parse_profile(&tap_targets.to_string()).expect("tap-hold targets validate");
+    assert!(warnings_for(&tap_targets).is_empty());
+
+    let mut shared_modifier = base_profile();
+    shared_modifier["bindings"] = json!([
+        binding_with_trigger(Some("b-copy"), chord_trigger(&[224, 25], 100)),
+        binding_with_trigger(Some("b-select-all"), chord_trigger(&[224, 4], 100)),
+    ]);
+    assert!(warnings_for(&shared_modifier).is_empty());
+
+    let mut wheels = base_profile();
+    wheels["bindings"] = json!([
+        binding_with_trigger(
+            Some("b-wheel-down"),
+            json!({"hidCode": 0, "page": 0, "type": 1, "direction": 1})
+        ),
+        binding_with_trigger(
+            Some("b-wheel-up"),
+            json!({"hidCode": 0, "page": 0, "type": 1, "direction": -1})
+        ),
+    ]);
+    preflight::parse_profile(&wheels.to_string()).expect("wheel triggers validate");
+    assert!(
+        warnings_for(&wheels).is_empty(),
+        "opposite wheel directions are disjoint"
+    );
+    wheels["bindings"][1]["trigger_data"]["direction"] = json!(1);
+    let warnings = warnings_for(&wheels);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("wheel down"), "{}", warnings[0]);
+    assert!(
+        warnings[0].contains("both bindings fire together"),
+        "{}",
+        warnings[0]
+    );
+
+    let mut mouse_types = base_profile();
+    mouse_types["bindings"] = json!([
+        binding_with_trigger(
+            Some("b-mouse"),
+            json!({"hidCode": 6, "page": 0, "type": 0, "direction": 1})
+        ),
+        binding_with_trigger(
+            Some("b-mouse-extra"),
+            json!({"hidCode": 6, "page": 0, "type": 13, "direction": 1})
+        ),
+    ]);
+    preflight::parse_profile(&mouse_types.to_string()).expect("mouse triggers validate");
+    let warnings = warnings_for(&mouse_types);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("mouse6"), "{}", warnings[0]);
+    assert!(
+        warnings[0].contains("mouse6 (extra button)"),
+        "{}",
+        warnings[0]
+    );
+    assert!(warnings[0].contains("matches both"), "{}", warnings[0]);
+
+    let mut dead_mouse_types = base_profile();
+    dead_mouse_types["bindings"] = json!([
+        binding_with_trigger(
+            Some("b-mouse-low"),
+            json!({"hidCode": 4, "page": 0, "type": 0, "direction": 1})
+        ),
+        binding_with_trigger(
+            Some("b-mouse-low-extra"),
+            json!({"hidCode": 4, "page": 0, "type": 13, "direction": 1})
+        ),
+    ]);
+    preflight::parse_profile(&dead_mouse_types.to_string()).expect("mouse triggers validate");
+    assert!(
+        warnings_for(&dead_mouse_types).is_empty(),
+        "type 13 on buttons 1 to 5 never matches a physical sample"
+    );
+
+    let mut dead_wheel = base_profile();
+    dead_wheel["bindings"] = json!([
+        binding_with_trigger(
+            Some("b-wheel-zero-a"),
+            json!({"hidCode": 0, "page": 0, "type": 1, "direction": 0})
+        ),
+        binding_with_trigger(
+            Some("b-wheel-zero-b"),
+            json!({"hidCode": 0, "page": 0, "type": 1, "direction": 0})
+        ),
+    ]);
+    preflight::parse_profile(&dead_wheel.to_string()).expect("wheel triggers validate");
+    assert!(
+        warnings_for(&dead_wheel).is_empty(),
+        "wheel input only emits directions -1 and 1"
+    );
+
+    let mut disjoint_types = base_profile();
+    disjoint_types["bindings"] = json!([
+        binding_with_trigger(Some("b-keyboard"), key_trigger(5)),
+        binding_with_trigger(
+            Some("b-mouse-type"),
+            json!({"hidCode": 5, "page": 1, "type": 0, "direction": 1})
+        ),
+    ]);
+    preflight::parse_profile(&disjoint_types.to_string()).expect("disjoint types validate");
+    assert!(warnings_for(&disjoint_types).is_empty());
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = write_case(tmp.path(), &base_profile(), &base_daemon());
+    let mut other = base_profile();
+    other["profile"]["name"] = json!("other");
+    other["profile"]["apps"] = json!(["code"]);
+    std::fs::write(
+        root.join("profiles/other.json"),
+        serde_json::to_string_pretty(&other).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        warnings_at(&root).is_empty(),
+        "bindings in different profiles are disjoint"
+    );
+}
+
+#[test]
+fn overlap_warnings_surface_on_cli_runtime_and_mcp_without_failing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut profile = base_profile();
+    profile["bindings"] = json!([
+        binding_with_trigger(Some("b-plain-a"), key_trigger(92)),
+        binding_with_trigger(Some("b-plain-b"), key_trigger(92)),
+    ]);
+    let case = write_case(&tmp.path().join("dup"), &profile, &base_daemon());
+    let out = daemon_cmd(&case, &["--validate"]);
+    assert!(
+        out.status.success(),
+        "stdout={} stderr={}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let err = stderr(&out);
+    assert!(err.contains("warning:"), "{err}");
+    assert!(err.contains("bindings[1].trigger_data"), "{err}");
+    assert!(err.contains("binding `b-plain-a` (bindings[0])"), "{err}");
+    assert!(err.contains("binding `b-plain-b` (bindings[1])"), "{err}");
+    assert!(err.contains("both bindings fire together"), "{err}");
+
+    let keymap = Keymap::load_embedded().unwrap();
+    let profiles = ProfileSet::load_dir(&case.join("profiles")).unwrap();
+    let cfg: DaemonConfig = serde_json::from_value(base_daemon()).unwrap();
+    let runtime =
+        macro_daemon::runtime::RuntimeState::from_loaded(cfg, profiles, &keymap, None, false)
+            .unwrap();
+    let runtime_warnings = runtime
+        .warnings
+        .iter()
+        .map(|finding| finding.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        runtime_warnings.contains("binding `b-plain-a` (bindings[0])"),
+        "{runtime_warnings}"
+    );
+    assert!(
+        runtime_warnings.contains("binding `b-plain-b` (bindings[1])"),
+        "{runtime_warnings}"
+    );
+
+    let result = mcp_call(
+        "validate",
+        json!({"profiles_dir": case.join("profiles").display().to_string()}),
+    );
+    assert_eq!(result["isError"], false, "{result}");
+    let body: Value = serde_json::from_str(&tool_text(&result)).unwrap();
+    assert_eq!(body["ok"], true, "{body}");
+    let warnings = body["warnings"].as_array().expect("warnings array");
+    assert_eq!(warnings.len(), 1, "{body}");
+    let warning = warnings[0].as_str().unwrap();
+    assert!(
+        warning.contains("binding `b-plain-a` (bindings[0])"),
+        "{warning}"
+    );
+    assert!(
+        warning.contains("binding `b-plain-b` (bindings[1])"),
+        "{warning}"
+    );
+
+    let out = daemon_cmd(&case, &["--doctor"]);
+    let text = stdout(&out);
+    assert!(text.contains("config: OK"), "{text}");
+    assert!(text.contains("warning:"), "{text}");
+    assert!(text.contains("both bindings fire together"), "{text}");
 }

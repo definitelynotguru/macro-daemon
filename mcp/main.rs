@@ -314,7 +314,7 @@ const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "validate",
-        description: "Load every profile in a directory the way macro-daemon --validate does. Fails when ProfileSet::load_dir fails, including duplicate internal profile names.",
+        description: "Load every profile in a directory the way macro-daemon --validate does. Fails when ProfileSet::load_dir fails, including duplicate internal profile names. Legal trigger overlaps are returned as warnings without failing.",
         args: VALIDATE_ARGS,
     },
     ToolSpec {
