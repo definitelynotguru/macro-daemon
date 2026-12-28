@@ -10,12 +10,15 @@ use anyhow::{bail, Context, Result};
 use clap::Parser;
 
 use macro_daemon::apprule;
-use macro_daemon::clock::{CancelToken, Jitter};
+use macro_daemon::clock::{CancelToken, Jitter, RealWait};
 use macro_daemon::config::{
     binding_types, Binding, DaemonConfig, MacroEvent, PlaybackOptions, PlaybackType, ProfileSet,
     TriggerData,
 };
-use macro_daemon::engine::{plan_offsets, Runner};
+use macro_daemon::diagnostics::{
+    EngineObservation, ReceiverTiming, RunFinish, RunMeta, RunMonitor, TimingPlan,
+};
+use macro_daemon::engine::Runner;
 use macro_daemon::inject::{Injector, MockInjector, SharedInjector, UinputInjector};
 use macro_daemon::keymap::Keymap;
 use macro_daemon::preflight;
@@ -64,6 +67,18 @@ struct Cli {
     #[arg(long, value_name = "PROFILE:MACRO")]
     trace: Option<String>,
 
+    /// With --trace, play the macro through the real engine once and report observed engine timings.
+    #[arg(long)]
+    execute: bool,
+
+    /// With --trace, print one JSON object on stdout instead of text.
+    #[arg(long)]
+    json: bool,
+
+    /// Write live active runs and held keys/buttons to this JSON file.
+    #[arg(long, value_name = "PATH")]
+    status_file: Option<PathBuf>,
+
     /// Explain which profile and app rule win for an executable path, then exit.
     #[arg(long, value_name = "PATH")]
     explain_app: Option<PathBuf>,
@@ -75,6 +90,7 @@ struct Cli {
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    validate_cli_flags(&cli)?;
 
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -104,14 +120,34 @@ fn main() -> Result<()> {
     }
 
     if let Some(spec) = cli.trace {
-        return trace_macro(&cfg, &profiles, &spec);
+        return trace_macro(&profiles, &spec, cli.execute, cli.json);
     }
 
     if cli.validate {
         return validate_report(&cfg, &profiles);
     }
 
-    daemon(cfg, profiles, cli.dry_run, source, implicit_config_loaded)
+    daemon(
+        cfg,
+        profiles,
+        cli.dry_run,
+        source,
+        implicit_config_loaded,
+        cli.status_file,
+    )
+}
+
+fn validate_cli_flags(cli: &Cli) -> Result<()> {
+    if cli.execute && cli.trace.is_none() {
+        bail!("--execute requires --trace PROFILE:MACRO");
+    }
+    if cli.json && cli.trace.is_none() {
+        bail!("--json requires --trace PROFILE:MACRO");
+    }
+    if cli.status_file.is_some() && cli.trace.is_some() {
+        bail!("--status-file cannot be combined with --trace");
+    }
+    Ok(())
 }
 
 fn config_source(cli: &Cli) -> ConfigSource {
@@ -296,7 +332,7 @@ fn status_label(ready: bool) -> &'static str {
 // Trace mode
 // ---------------------------------------------------------------------------
 
-fn trace_macro(_cfg: &DaemonConfig, profiles: &ProfileSet, spec: &str) -> Result<()> {
+fn trace_macro(profiles: &ProfileSet, spec: &str, execute: bool, json: bool) -> Result<()> {
     let (profile_name, macro_id) = spec
         .split_once(':')
         .context("--trace expects PROFILE:MACRO_ID")?;
@@ -327,7 +363,65 @@ fn trace_macro(_cfg: &DaemonConfig, profiles: &ProfileSet, spec: &str) -> Result
 
     let opts = binding.playback_options_data;
     let keymap = Keymap::load_embedded()?;
-    let plan = plan_offsets(&mac.events);
+    let plan = TimingPlan::from_events(&mac.events, &opts);
+    let receiver = ReceiverTiming::unavailable(
+        "no receiver attached; this command observes the engine call boundary only",
+    );
+    if execute
+        && !matches!(
+            opts.playback_type,
+            PlaybackType::PlayOnce | PlaybackType::RepeatNTimes
+        )
+    {
+        bail!(
+            "--execute supports playOnce and repeatNTimes only; `{}` runs on a trigger gate, use --trace for its plan",
+            opts.playback_type
+        );
+    }
+
+    let engine_observation = if execute {
+        let monitor = RunMonitor::new();
+        let tracker = monitor.start_run(RunMeta {
+            label: mac.name.clone(),
+            binding_key: binding
+                .id
+                .clone()
+                .unwrap_or_else(|| format!("{profile_name}:{macro_id}")),
+            playback: opts.playback_type,
+            planned_ms: plan.total_ms,
+        });
+        let mut mock = MockInjector::new();
+        let mut wait = RealWait;
+        let mut gate = |_iteration: u32| false;
+        let mut runner = Runner::new(&mut mock, &keymap, &mut wait).with_monitor(tracker);
+        runner
+            .execute(&mac.events, &opts, &mut gate)
+            .with_context(|| format!("observed engine execution failed for `{macro_id}`"))?;
+        runner.last_observation().cloned()
+    } else {
+        None
+    };
+
+    if json {
+        let report = serde_json::json!({
+            "profile": profile_name,
+            "macro_id": mac.id,
+            "macro_name": mac.name,
+            "playback": opts.playback_type.to_string(),
+            "source": if execute { "observed_engine" } else { "plan" },
+            "plan": plan,
+            "injector": if execute {
+                Some("mock (engine call boundary; not /dev/uinput)")
+            } else {
+                None
+            },
+            "engine": engine_observation,
+            "receiver": receiver,
+            "receiver_pass": serde_json::Value::Null,
+        });
+        println!("{}", serde_json::to_string(&report)?);
+        return Ok(());
+    }
 
     println!(
         "macro `{}` ({}) from profile `{}`",
@@ -341,22 +435,33 @@ fn trace_macro(_cfg: &DaemonConfig, profiles: &ProfileSet, spec: &str) -> Result
         opts.num_repeat,
         opts.repeat_delay
     );
+    if execute {
+        println!(
+            "measurement: plan + observed engine (wall clock at Injector call boundary; MockInjector, not /dev/uinput or a receiver)"
+        );
+    } else {
+        println!("measurement: plan only (authored offsets; not executed)");
+    }
     println!();
+    println!("plan (authored offsets; not a measurement):");
 
-    let runs = match opts.playback_type {
-        PlaybackType::PlayOnce => 1u32,
-        PlaybackType::RepeatNTimes => u32::from(opts.num_repeat.max(1)),
-        _ => 1,
-    };
-
-    let mut t_total = 0u64;
-    for run in 0..runs {
-        if run > 0 && opts.playback_type.uses_repeat_delay() {
-            println!("  +{:>5}ms  [repeat_delay]", u64::from(opts.repeat_delay));
-            t_total += u64::from(opts.repeat_delay);
+    let repeat_delay = u64::from(plan.repeat_delay_ms);
+    let stagger = opts.playback_type.uses_repeat_delay();
+    for run in 0..plan.runs {
+        let run_base = if stagger {
+            u64::from(run) * (plan.single_run_ms + repeat_delay)
+        } else {
+            u64::from(run) * plan.single_run_ms
+        };
+        if run > 0 && stagger {
+            println!(
+                "  +{:>5}ms  [repeat_delay {}ms]",
+                run_base - repeat_delay,
+                repeat_delay
+            );
         }
         for (i, ev) in mac.events.iter().enumerate() {
-            let at = plan.get(i).copied().unwrap_or(0);
+            let at = run_base + plan.event_offsets_ms.get(i).copied().unwrap_or(0);
             println!(
                 "  +{:>5}ms  run{}  type={} page={} code=0x{:02x} extra={} -> {}",
                 at,
@@ -367,15 +472,78 @@ fn trace_macro(_cfg: &DaemonConfig, profiles: &ProfileSet, spec: &str) -> Result
                 ev.extra_data,
                 describe_event(&keymap, ev)
             );
-            t_total = t_total.max(at);
         }
     }
     println!();
     println!(
-        "runs={runs}  single_run_ms={}  total_ms≈{}",
-        plan.last().copied().unwrap_or(0),
-        t_total
+        "runs={}  single_run_ms={}  total_ms={}",
+        plan.runs, plan.single_run_ms, plan.total_ms
     );
+
+    if let Some(obs) = &engine_observation {
+        println!();
+        println!(
+            "observed engine (wall clock at Injector call boundary; MockInjector, not /dev/uinput):"
+        );
+        if let Some(error) = &obs.error {
+            println!("  error: {error}");
+        }
+        for ev in &obs.events {
+            let planned = match (ev.plan_index, ev.planned_offset_ms) {
+                (Some(index), Some(offset)) => format!("macro event {index}, planned +{offset}ms"),
+                _ => "cleanup release".to_string(),
+            };
+            println!(
+                "  run{} event {} ({planned}) observed +{:.3}ms  {}",
+                ev.iteration,
+                ev.sequence,
+                ev.observed_ms,
+                ev.action.describe(&keymap)
+            );
+        }
+        for hold in &obs.holds {
+            let planned = hold
+                .planned_hold_ms
+                .map(|ms| format!(" (planned {ms:.0} ms)"))
+                .unwrap_or_default();
+            println!(
+                "  hold {}: observed {:.3} ms{}",
+                hold.input.describe(&keymap),
+                hold.duration_ms,
+                planned
+            );
+        }
+        if obs.holds.is_empty() {
+            println!("  holds: none observed");
+        }
+        println!(
+            "  total elapsed {:.3} ms, iterations {}, injected {}, skipped {}, cancelled {}",
+            obs.elapsed_ms, obs.iterations, obs.injected, obs.skipped, obs.cancelled
+        );
+        if obs.held_at_end.is_empty() {
+            println!("  held keys at completion: none");
+        } else {
+            let held: Vec<String> = obs
+                .held_at_end
+                .iter()
+                .map(|input| input.describe(&keymap))
+                .collect();
+            println!("  held keys at completion: {}", held.join(", "));
+        }
+    }
+    println!();
+    match &receiver {
+        ReceiverTiming::Observed { samples, .. } => {
+            println!(
+                "receiver: observed ({} samples; trace does not score a pass)",
+                samples.len()
+            );
+        }
+        ReceiverTiming::Unavailable { reason } => {
+            println!("receiver: unavailable ({reason})");
+            println!("receiver_pass: not evaluated (no receiver measurement)");
+        }
+    }
     Ok(())
 }
 
@@ -433,9 +601,18 @@ fn daemon(
     dry_run: bool,
     config_source: ConfigSource,
     implicit_config_loaded: bool,
+    status_file: Option<PathBuf>,
 ) -> Result<()> {
     let keymap = Arc::new(Keymap::load_embedded()?);
     tracing::info!(keys = keymap.len(), "keymap loaded");
+
+    let monitor = RunMonitor::with_status_file(status_file.clone());
+    monitor
+        .write_snapshot()
+        .context("writing initial diagnostics status file")?;
+    if let Some(path) = &status_file {
+        tracing::info!(status_file = %path.display(), "live diagnostics status file");
+    }
 
     let mut runtime =
         RuntimeState::from_loaded(cfg, profiles, &keymap, None, implicit_config_loaded)?;
@@ -552,7 +729,7 @@ fn daemon(
                     runtime = outcome.state;
                     focus_poll_ms.store(runtime.cfg.focus_poll_ms, Ordering::Relaxed);
                     let _ = focus_wake_tx.send(());
-                    stop_active_macros(&held, &toggles, &runs, &injector);
+                    stop_active_macros(&held, &toggles, &runs, &injector, &monitor);
                 }
                 Err(e) => {
                     let error = format!("{e:#}");
@@ -577,7 +754,7 @@ fn daemon(
                     );
                     // Bindings from the profile we left are gone; close their loops now or they
                     // keep running until the iteration cap.
-                    stop_active_macros(&held, &toggles, &runs, &injector);
+                    stop_active_macros(&held, &toggles, &runs, &injector, &monitor);
                 }
             }
         }
@@ -594,7 +771,7 @@ fn daemon(
                 let now_enabled = !was;
                 tracing::warn!(enabled = now_enabled, "daemon toggled by hotkey");
                 if !now_enabled {
-                    stop_active_macros(&held, &toggles, &runs, &injector);
+                    stop_active_macros(&held, &toggles, &runs, &injector, &monitor);
                 }
                 continue;
             }
@@ -650,6 +827,7 @@ fn daemon(
                         &toggles,
                         &runs,
                         &next_run,
+                        &monitor,
                         key,
                         mac.events,
                         binding.playback_options_data,
@@ -689,6 +867,7 @@ fn daemon(
                         &toggles,
                         &runs,
                         &next_run,
+                        &monitor,
                         key,
                         vec![pressed, release],
                         PlaybackOptions {
@@ -716,7 +895,7 @@ fn daemon(
     }
 
     tracing::info!("shutting down");
-    stop_active_macros(&held, &toggles, &runs, &injector);
+    stop_active_macros(&held, &toggles, &runs, &injector, &monitor);
     Ok(())
 }
 
@@ -740,6 +919,7 @@ fn stop_active_macros(
     toggles: &Arc<Mutex<HashMap<String, bool>>>,
     runs: &RunRegistry,
     injector: &SharedInjector,
+    monitor: &RunMonitor,
 ) {
     for (_, flag) in held.lock().unwrap().drain() {
         flag.store(false, Ordering::SeqCst);
@@ -756,6 +936,7 @@ fn stop_active_macros(
     }
     toggles.lock().unwrap().clear();
     injector.release_all();
+    monitor.clear_held();
 }
 
 fn cancel_runs_for_key(runs: &RunRegistry, key: &str) {
@@ -795,6 +976,30 @@ fn remove_own_run(runs: &RunRegistry, run_id: u64) {
     runs.lock().unwrap().remove(&run_id);
 }
 
+fn describe_holds(keymap: &Keymap, observation: &EngineObservation) -> String {
+    if observation.holds.is_empty() {
+        return "none".to_string();
+    }
+    observation
+        .holds
+        .iter()
+        .map(|hold| format!("{} {:.3}ms", hold.input.describe(keymap), hold.duration_ms))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn describe_held_at_end(keymap: &Keymap, observation: &EngineObservation) -> String {
+    if observation.held_at_end.is_empty() {
+        return "none".to_string();
+    }
+    observation
+        .held_at_end
+        .iter()
+        .map(|input| input.describe(keymap))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fire(
     cfg: &DaemonConfig,
@@ -805,6 +1010,7 @@ fn fire(
     toggles: &Arc<Mutex<HashMap<String, bool>>>,
     runs: &RunRegistry,
     next_run: &Arc<AtomicU64>,
+    monitor: &RunMonitor,
     key: String,
     events: Vec<MacroEvent>,
     opts: PlaybackOptions,
@@ -863,6 +1069,15 @@ fn fire(
         },
     );
 
+    let planned_ms = TimingPlan::from_events(&events, &opts).total_ms;
+    let tracker = monitor.start_run(RunMeta {
+        label: label.clone(),
+        binding_key: key.clone(),
+        playback: opts.playback_type,
+        planned_ms,
+    });
+    let tracker_worker = tracker.clone();
+
     let keymap = keymap.clone();
     let inflight = inflight.clone();
     let held_worker = held.clone();
@@ -886,7 +1101,8 @@ fn fire(
             let mut wait = macro_daemon::clock::RealWait;
             let mut runner = Runner::new(&mut injection, &keymap, &mut wait)
                 .with_jitter(jitter)
-                .with_cancel(cancel);
+                .with_cancel(cancel)
+                .with_monitor(tracker_worker);
 
             let worker_gate = gate_flag.clone();
             let mut gate = move |_iteration: u32| -> bool {
@@ -896,17 +1112,49 @@ fn fire(
                 }
             };
 
-            match runner.execute(&events, &opts_copy, &mut gate) {
-                Ok(stats) => tracing::info!(
-                    macro = %label_worker,
-                    iterations = stats.iterations,
-                    injected = stats.injected,
-                    skipped = stats.skipped,
-                    planned_ms = stats.planned_ms,
-                    cancelled = stats.cancelled,
-                    "macro finished"
-                ),
-                Err(e) => tracing::error!(macro = %label_worker, error = %e, "macro failed"),
+            let result = runner.execute(&events, &opts_copy, &mut gate);
+            let observation = runner.last_observation().cloned();
+            match result {
+                Ok(stats) => {
+                    if let Some(observation) = &observation {
+                        tracing::info!(
+                            macro = %label_worker,
+                            iterations = stats.iterations,
+                            injected = stats.injected,
+                            skipped = stats.skipped,
+                            planned_ms = stats.planned_ms,
+                            plan_total_ms = observation.planned_ms,
+                            observed_ms = observation.elapsed_ms,
+                            observed_holds = %describe_holds(&keymap, observation),
+                            cancelled = stats.cancelled,
+                            held_at_end = %describe_held_at_end(&keymap, observation),
+                            "macro finished"
+                        );
+                    } else {
+                        tracing::info!(
+                            macro = %label_worker,
+                            iterations = stats.iterations,
+                            injected = stats.injected,
+                            skipped = stats.skipped,
+                            planned_ms = stats.planned_ms,
+                            cancelled = stats.cancelled,
+                            "macro finished"
+                        );
+                    }
+                }
+                Err(e) => {
+                    if let Some(observation) = &observation {
+                        tracing::error!(
+                            macro = %label_worker,
+                            error = %e,
+                            observed_ms = observation.elapsed_ms,
+                            held_at_end = %describe_held_at_end(&keymap, observation),
+                            "macro failed"
+                        );
+                    } else {
+                        tracing::error!(macro = %label_worker, error = %e, "macro failed");
+                    }
+                }
             }
 
             remove_own_gate(&held_worker, &run_key, worker_gate.as_ref());
@@ -915,6 +1163,13 @@ fn fire(
         });
 
     if let Err(e) = spawn {
+        let _ = tracker.finish(
+            RunFinish {
+                cancelled: true,
+                ..RunFinish::default()
+            },
+            Some(format!("could not spawn macro thread: {e}")),
+        );
         remove_own_run(runs, run_id);
         inflight.fetch_sub(1, Ordering::SeqCst);
         tracing::error!(macro = %label, error = %e, "could not spawn macro thread");
@@ -975,8 +1230,9 @@ mod tests {
             },
         );
         let injector = SharedInjector::new(Box::new(MockInjector::new()));
+        let monitor = RunMonitor::new();
 
-        stop_active_macros(&held, &toggles, &runs, &injector);
+        stop_active_macros(&held, &toggles, &runs, &injector, &monitor);
 
         assert!(!flag.load(Ordering::SeqCst), "loop gates must close");
         assert!(cancel.is_cancelled(), "active runs must be cancelled");
@@ -1149,6 +1405,7 @@ mod tests {
         toggles: Arc<Mutex<HashMap<String, bool>>>,
         runs: RunRegistry,
         next_run: Arc<AtomicU64>,
+        monitor: RunMonitor,
         recorder: ThreadRecorder,
     }
 
@@ -1165,8 +1422,14 @@ mod tests {
                 toggles: Arc::new(Mutex::new(HashMap::new())),
                 runs: Arc::new(Mutex::new(HashMap::new())),
                 next_run: Arc::new(AtomicU64::new(1)),
+                monitor: RunMonitor::new(),
                 recorder,
             }
+        }
+
+        fn with_monitor(mut self, monitor: RunMonitor) -> Self {
+            self.monitor = monitor;
+            self
         }
 
         fn fire(&self, key: &str, events: Vec<MacroEvent>, opts: PlaybackOptions, label: &str) {
@@ -1179,6 +1442,7 @@ mod tests {
                 &self.toggles,
                 &self.runs,
                 &self.next_run,
+                &self.monitor,
                 key.to_string(),
                 events,
                 opts,
@@ -1230,6 +1494,7 @@ mod tests {
             &fixture.toggles,
             &fixture.runs,
             &fixture.injector,
+            &fixture.monitor,
         );
         let stop_returned = Instant::now();
         fixture
@@ -1315,6 +1580,7 @@ mod tests {
             &fixture.toggles,
             &fixture.runs,
             &fixture.injector,
+            &fixture.monitor,
         );
         fixture
             .recorder
@@ -1436,6 +1702,7 @@ mod tests {
             &fixture.toggles,
             &fixture.runs,
             &fixture.injector,
+            &fixture.monitor,
         );
         fixture.wait_for_idle(Duration::from_millis(500));
         assert!(fixture.recorder.down_keys().is_empty());
@@ -1527,5 +1794,173 @@ mod tests {
         );
         assert!(!other_cancel.is_cancelled(), "other bindings keep running");
         assert_eq!(runs.lock().unwrap().len(), 3);
+    }
+
+    fn read_status(path: &std::path::Path) -> serde_json::Value {
+        serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+    }
+
+    fn wait_for_status(
+        path: &std::path::Path,
+        timeout: Duration,
+        ready: impl Fn(&serde_json::Value) -> bool,
+    ) -> serde_json::Value {
+        let deadline = Instant::now() + timeout;
+        let mut last = serde_json::Value::Null;
+        loop {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
+                    last = value;
+                    if ready(&last) {
+                        return last;
+                    }
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for status file; last={last}"
+            );
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn live_status_file_shows_active_run_and_held_key_during_hold_then_clears() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("status.json");
+        let monitor = RunMonitor::with_status_file(Some(path.clone()));
+        monitor.write_snapshot().unwrap();
+
+        let initial = read_status(&path);
+        assert_eq!(initial["active_runs"], serde_json::json!([]));
+        assert_eq!(initial["held_inputs"], serde_json::json!([]));
+
+        let fixture = FireFixture::new().with_monitor(monitor);
+        let events = vec![
+            MacroEvent::key(4, true),
+            MacroEvent::delay(300),
+            MacroEvent::key(4, false),
+        ];
+        fixture.fire(
+            "b-status",
+            events,
+            PlaybackOptions {
+                playback_type: PlaybackType::PlayOnce,
+                ..Default::default()
+            },
+            "status-hold",
+        );
+
+        let live = wait_for_status(&path, Duration::from_secs(2), |value| {
+            value["held_inputs"]
+                .as_array()
+                .is_some_and(|held| held.iter().any(|item| item["input"]["evdev"] == 30))
+        });
+        let runs = live["active_runs"].as_array().unwrap();
+        assert_eq!(runs.len(), 1, "{live}");
+        assert_eq!(runs[0]["label"], "status-hold");
+        assert_eq!(runs[0]["binding_key"], "b-status");
+        assert_eq!(runs[0]["playback"], "playOnce");
+        assert_eq!(runs[0]["planned_ms"], 300);
+        assert_eq!(runs[0]["iteration"], 1);
+        assert_eq!(runs[0]["injected"], 1);
+        assert_eq!(
+            runs[0]["held_inputs"],
+            serde_json::json!([{"kind": "key", "evdev": 30}])
+        );
+        let run_id = runs[0]["run_id"].as_u64().unwrap();
+        let held = live["held_inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["input"]["evdev"] == 30)
+            .unwrap();
+        assert_eq!(
+            held["input"],
+            serde_json::json!({"kind": "key", "evdev": 30})
+        );
+        assert_eq!(held["owner_runs"], serde_json::json!([run_id]));
+        assert_eq!(held["intentional"], false);
+
+        fixture.wait_for_idle(Duration::from_secs(2));
+        let done = wait_for_status(&path, Duration::from_secs(1), |value| {
+            value["active_runs"] == serde_json::json!([])
+        });
+        assert_eq!(done["active_runs"], serde_json::json!([]));
+        assert_eq!(done["held_inputs"], serde_json::json!([]));
+
+        let finished = fixture.monitor.recent_finished();
+        assert_eq!(finished.len(), 1);
+        let observation = &finished[0];
+        assert_eq!(
+            observation.source,
+            macro_daemon::diagnostics::TimingSource::ObservedEngine
+        );
+        assert_eq!(observation.label, "status-hold");
+        assert_eq!(observation.planned_ms, 300);
+        assert_eq!(observation.holds.len(), 1);
+        assert_eq!(
+            observation.holds[0].input,
+            macro_daemon::diagnostics::HeldInput::Key { evdev: 30 }
+        );
+        assert!(
+            (250.0..=600.0).contains(&observation.holds[0].duration_ms),
+            "observed hold should be near 300 ms: {:?}",
+            observation.holds[0]
+        );
+        assert!(observation.elapsed_ms >= observation.holds[0].duration_ms);
+        assert!(observation.held_at_end.is_empty());
+    }
+
+    #[test]
+    fn stop_barrier_clears_live_status_and_records_cancelled_observation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("status.json");
+        let monitor = RunMonitor::with_status_file(Some(path.clone()));
+        let fixture = FireFixture::new().with_monitor(monitor);
+        fixture.fire(
+            "b-hold",
+            key_a_wait_events(),
+            PlaybackOptions {
+                playback_type: PlaybackType::PlayOnce,
+                ..Default::default()
+            },
+            "long-hold",
+        );
+        fixture.recorder.wait_for_down(30, Duration::from_secs(2));
+        wait_for_status(&path, Duration::from_secs(2), |value| {
+            !value["held_inputs"].as_array().unwrap().is_empty()
+        });
+
+        stop_active_macros(
+            &fixture.held,
+            &fixture.toggles,
+            &fixture.runs,
+            &fixture.injector,
+            &fixture.monitor,
+        );
+        let cleared = read_status(&path);
+        assert_eq!(
+            cleared["held_inputs"],
+            serde_json::json!([]),
+            "the stop barrier clears held keys in the status file immediately"
+        );
+
+        fixture.wait_for_idle(Duration::from_secs(2));
+        let done = wait_for_status(&path, Duration::from_secs(1), |value| {
+            value["active_runs"] == serde_json::json!([])
+        });
+        assert_eq!(done["held_inputs"], serde_json::json!([]));
+        let finished = fixture.monitor.recent_finished();
+        assert_eq!(finished.len(), 1);
+        let observation = &finished[0];
+        assert!(observation.cancelled, "{observation:?}");
+        assert!(observation.held_at_end.is_empty(), "{observation:?}");
+        assert_eq!(observation.holds.len(), 1);
+        assert_eq!(
+            observation.events.last().unwrap().plan_index,
+            None,
+            "cleanup release is observed after the press"
+        );
     }
 }

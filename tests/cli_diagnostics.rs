@@ -1,0 +1,364 @@
+//! CLI diagnostics: plan trace, observed engine trace, JSON layers, and status file.
+use std::path::Path;
+use std::process::{Command, Output};
+
+use serde_json::{json, Value};
+
+fn profile_json() -> String {
+    json!({
+        "version": 1,
+        "profile": { "name": "diag", "apps": [] },
+        "macros": [
+            {
+                "id": "m-hold",
+                "name": "hold-e",
+                "events": [
+                    { "type": 2, "page": 1, "code": 8, "extraData": 1, "timestamp": 0 },
+                    { "type": 4, "page": 0, "code": 0, "extraData": 100, "timestamp": 0 },
+                    { "type": 2, "page": 1, "code": 8, "extraData": 0, "timestamp": 0 }
+                ]
+            },
+            {
+                "id": "m-repeat",
+                "name": "repeat-a",
+                "events": [
+                    { "type": 2, "page": 1, "code": 4, "extraData": 1, "timestamp": 0 },
+                    { "type": 4, "page": 0, "code": 0, "extraData": 40, "timestamp": 0 },
+                    { "type": 2, "page": 1, "code": 4, "extraData": 0, "timestamp": 0 }
+                ]
+            },
+            {
+                "id": "m-loop",
+                "name": "loop-e",
+                "events": [
+                    { "type": 2, "page": 1, "code": 8, "extraData": 1, "timestamp": 0 },
+                    { "type": 4, "page": 0, "code": 0, "extraData": 100, "timestamp": 0 },
+                    { "type": 2, "page": 1, "code": 8, "extraData": 0, "timestamp": 0 }
+                ]
+            }
+        ],
+        "bindings": [
+            {
+                "type": "customAction",
+                "id": "b-hold",
+                "macro_id": "m-hold",
+                "trigger_data": { "hidCode": 92, "page": 1, "type": 2, "direction": 1 },
+                "playback_options_data": { "type": 0, "num_repeat": 1, "repeat_delay": 0 }
+            },
+            {
+                "type": "customAction",
+                "id": "b-repeat",
+                "macro_id": "m-repeat",
+                "trigger_data": { "hidCode": 93, "page": 1, "type": 2, "direction": 1 },
+                "playback_options_data": { "type": 1, "num_repeat": 2, "repeat_delay": 30 }
+            },
+            {
+                "type": "customAction",
+                "id": "b-loop",
+                "macro_id": "m-loop",
+                "trigger_data": { "hidCode": 94, "page": 1, "type": 2, "direction": 1 },
+                "playback_options_data": { "type": 2, "num_repeat": 1, "repeat_delay": 0 }
+            }
+        ]
+    })
+    .to_string()
+}
+
+fn profiles_dir() -> tempfile::TempDir {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("profiles");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("diag.json"), profile_json()).unwrap();
+    tmp
+}
+
+fn cli(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_macro-daemon"))
+        .arg("--profiles")
+        .arg(dir)
+        .args(args)
+        .output()
+        .expect("macro-daemon runs")
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn parse_one_json(output: &Output) -> Value {
+    let text = stdout(output);
+    let lines: Vec<&str> = text.trim().split('\n').collect();
+    assert_eq!(lines.len(), 1, "stdout must be one JSON object: {text:?}");
+    serde_json::from_str(lines[0]).expect("stdout is valid JSON")
+}
+
+#[test]
+fn trace_is_labeled_as_a_plan_with_unavailable_receiver() {
+    let tmp = profiles_dir();
+    let dir = tmp.path().join("profiles");
+    let out = cli(&dir, &["--trace", "diag:m-hold"]);
+    assert!(out.status.success(), "{out:?}");
+    let text = stdout(&out);
+    assert!(
+        text.contains("measurement: plan only (authored offsets; not executed)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("plan (authored offsets; not a measurement):"),
+        "{text}"
+    );
+    assert!(text.contains("KEY_E (18) down"), "{text}");
+    assert!(text.contains("sleep 100ms"), "{text}");
+    assert!(text.contains("KEY_E (18) up"), "{text}");
+    assert!(
+        text.contains("runs=1  single_run_ms=100  total_ms=100"),
+        "{text}"
+    );
+    assert!(
+        text.contains("receiver: unavailable (no receiver attached"),
+        "{text}"
+    );
+    assert!(
+        text.contains("receiver_pass: not evaluated (no receiver measurement)"),
+        "{text}"
+    );
+    assert!(!text.contains("observed +"), "{text}");
+    assert!(!text.contains("observed engine"), "{text}");
+
+    let json_out = cli(&dir, &["--trace", "diag:m-hold", "--json"]);
+    assert!(json_out.status.success(), "{json_out:?}");
+    let parsed = parse_one_json(&json_out);
+    assert_eq!(parsed["profile"], "diag");
+    assert_eq!(parsed["macro_id"], "m-hold");
+    assert_eq!(parsed["macro_name"], "hold-e");
+    assert_eq!(parsed["playback"], "playOnce");
+    assert_eq!(parsed["source"], "plan");
+    assert_eq!(parsed["plan"]["single_run_ms"], 100);
+    assert_eq!(parsed["plan"]["runs"], 1);
+    assert_eq!(parsed["plan"]["total_ms"], 100);
+    assert_eq!(parsed["plan"]["event_offsets_ms"], json!([0, 100, 100]));
+    assert!(parsed["engine"].is_null(), "{parsed}");
+    assert!(parsed["injector"].is_null(), "{parsed}");
+    assert_eq!(parsed["receiver"]["status"], "unavailable");
+    assert!(parsed["receiver"]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("no receiver attached"));
+    assert!(parsed.get("receiver_pass").is_some());
+    assert!(parsed["receiver_pass"].is_null(), "{parsed}");
+}
+
+#[test]
+fn trace_execute_reports_observed_engine_times_and_keeps_receiver_unavailable() {
+    let tmp = profiles_dir();
+    let dir = tmp.path().join("profiles");
+    let out = cli(&dir, &["--trace", "diag:m-hold", "--execute"]);
+    assert!(out.status.success(), "{out:?}");
+    let text = stdout(&out);
+    assert!(
+        text.contains("measurement: plan + observed engine (wall clock at Injector call boundary; MockInjector, not /dev/uinput or a receiver)"),
+        "{text}"
+    );
+    assert!(
+        text.contains("observed engine (wall clock at Injector call boundary; MockInjector, not /dev/uinput):"),
+        "{text}"
+    );
+    assert!(text.contains("macro event 0, planned +0ms"), "{text}");
+    assert!(text.contains("observed +"), "{text}");
+    assert!(text.contains("KEY_E (18) down"), "{text}");
+    assert!(text.contains("KEY_E (18) up"), "{text}");
+    assert!(text.contains("hold KEY_E (18): observed "), "{text}");
+    assert!(text.contains("(planned 100 ms)"), "{text}");
+    assert!(text.contains("held keys at completion: none"), "{text}");
+    assert!(
+        text.contains("receiver: unavailable (no receiver attached"),
+        "{text}"
+    );
+    assert!(
+        text.contains("receiver_pass: not evaluated (no receiver measurement)"),
+        "{text}"
+    );
+
+    let json_out = cli(&dir, &["--trace", "diag:m-hold", "--execute", "--json"]);
+    assert!(json_out.status.success(), "{json_out:?}");
+    let parsed = parse_one_json(&json_out);
+    assert_eq!(parsed["source"], "observed_engine");
+    assert!(parsed["injector"]
+        .as_str()
+        .unwrap()
+        .contains("mock (engine call boundary; not /dev/uinput)"));
+    let engine = &parsed["engine"];
+    assert_eq!(engine["source"], "observed_engine");
+    assert!(engine["boundary"]
+        .as_str()
+        .unwrap()
+        .contains("not device readback"));
+    assert_eq!(engine["planned_ms"], 100);
+    assert_eq!(engine["iterations"], 1);
+    assert_eq!(engine["injected"], 2);
+    assert_eq!(engine["skipped"], 0);
+    assert_eq!(engine["cancelled"], false);
+    assert!(engine["error"].is_null());
+    assert_eq!(engine["held_at_end"], json!([]));
+    assert_eq!(engine["events"].as_array().unwrap().len(), 2);
+    assert_eq!(engine["events"][0]["plan_index"], 0);
+    assert_eq!(engine["events"][0]["planned_offset_ms"], 0);
+    assert_eq!(
+        engine["events"][0]["action"],
+        json!({"kind": "key", "evdev": 18, "pressed": true})
+    );
+    assert_eq!(engine["events"][1]["plan_index"], 2);
+    assert_eq!(engine["events"][1]["planned_offset_ms"], 100);
+    assert_eq!(
+        engine["events"][1]["action"],
+        json!({"kind": "key", "evdev": 18, "pressed": false})
+    );
+    let press_ms = engine["events"][0]["observed_ms"].as_f64().unwrap();
+    let release_ms = engine["events"][1]["observed_ms"].as_f64().unwrap();
+    assert!((0.0..20.0).contains(&press_ms), "{press_ms}");
+    assert!(release_ms > 80.0, "{release_ms}");
+    assert_eq!(engine["holds"].as_array().unwrap().len(), 1);
+    let hold = &engine["holds"][0];
+    assert_eq!(hold["input"], json!({"kind": "key", "evdev": 18}));
+    assert_eq!(hold["planned_hold_ms"], 100.0);
+    let duration_ms = hold["duration_ms"].as_f64().unwrap();
+    assert!(
+        (85.0..=300.0).contains(&duration_ms),
+        "observed hold should be near 100 ms: {hold}"
+    );
+    assert!(engine["elapsed_ms"].as_f64().unwrap() >= duration_ms);
+    assert_eq!(parsed["receiver"]["status"], "unavailable");
+    assert!(parsed["receiver_pass"].is_null(), "{parsed}");
+}
+
+#[test]
+fn trace_execute_refuses_gate_driven_playback_modes() {
+    let tmp = profiles_dir();
+    let dir = tmp.path().join("profiles");
+    let out = cli(&dir, &["--trace", "diag:m-loop", "--execute"]);
+    assert!(
+        !out.status.success(),
+        "looping playback cannot execute without a gate"
+    );
+    let errors = stderr(&out);
+    assert!(
+        errors.contains("--execute supports playOnce and repeatNTimes only"),
+        "{errors}"
+    );
+    assert!(errors.contains("repeatWhilePressed"), "{errors}");
+    assert!(stdout(&out).is_empty(), "{}", stdout(&out));
+
+    let plan = cli(&dir, &["--trace", "diag:m-loop"]);
+    assert!(plan.status.success(), "{plan:?}");
+    assert!(
+        stdout(&plan).contains("measurement: plan only (authored offsets; not executed)"),
+        "{}",
+        stdout(&plan)
+    );
+}
+
+#[test]
+fn trace_execute_reports_each_repeat_iteration_and_hold() {
+    let tmp = profiles_dir();
+    let dir = tmp.path().join("profiles");
+    let out = cli(&dir, &["--trace", "diag:m-repeat", "--execute", "--json"]);
+    assert!(out.status.success(), "{out:?}");
+    let parsed = parse_one_json(&out);
+    assert_eq!(parsed["plan"]["runs"], 2);
+    assert_eq!(parsed["plan"]["single_run_ms"], 40);
+    assert_eq!(parsed["plan"]["repeat_delay_ms"], 30);
+    assert_eq!(parsed["plan"]["total_ms"], 110);
+    let engine = &parsed["engine"];
+    assert_eq!(engine["iterations"], 2);
+    assert_eq!(engine["injected"], 4);
+    let events = engine["events"].as_array().unwrap();
+    assert_eq!(events.len(), 4);
+    assert_eq!(
+        events
+            .iter()
+            .map(|event| event["iteration"].as_u64().unwrap())
+            .collect::<Vec<_>>(),
+        vec![1, 1, 2, 2]
+    );
+    let holds = engine["holds"].as_array().unwrap();
+    assert_eq!(holds.len(), 2);
+    for hold in holds {
+        assert_eq!(hold["input"], json!({"kind": "key", "evdev": 30}));
+        assert_eq!(hold["planned_hold_ms"], 40.0);
+        let duration = hold["duration_ms"].as_f64().unwrap();
+        assert!((30.0..=200.0).contains(&duration), "{hold}");
+    }
+    assert!(engine["elapsed_ms"].as_f64().unwrap() >= 90.0, "{engine}");
+    assert_eq!(parsed["receiver"]["status"], "unavailable");
+    assert!(parsed["receiver_pass"].is_null());
+}
+
+#[test]
+fn flag_validation_requires_trace_for_execute_and_json() {
+    let tmp = profiles_dir();
+    let dir = tmp.path().join("profiles");
+
+    let execute = cli(&dir, &["--execute"]);
+    assert!(!execute.status.success());
+    assert!(
+        stderr(&execute).contains("--execute requires --trace PROFILE:MACRO"),
+        "{}",
+        stderr(&execute)
+    );
+
+    let json_out = cli(&dir, &["--json"]);
+    assert!(!json_out.status.success());
+    assert!(
+        stderr(&json_out).contains("--json requires --trace PROFILE:MACRO"),
+        "{}",
+        stderr(&json_out)
+    );
+
+    let status = tmp.path().join("status.json");
+    let combined = cli(
+        &dir,
+        &[
+            "--trace",
+            "diag:m-hold",
+            "--status-file",
+            status.to_str().unwrap(),
+        ],
+    );
+    assert!(!combined.status.success());
+    assert!(
+        stderr(&combined).contains("--status-file cannot be combined with --trace"),
+        "{}",
+        stderr(&combined)
+    );
+    assert!(
+        !status.exists(),
+        "rejected flags must not create a status file"
+    );
+}
+
+#[test]
+fn dry_run_daemon_creates_empty_status_snapshot() {
+    let tmp = profiles_dir();
+    let dir = tmp.path().join("profiles");
+    let status = tmp.path().join("state").join("diagnostics.json");
+    let out = cli(
+        &dir,
+        &["--dry-run", "--status-file", status.to_str().unwrap()],
+    );
+    assert!(out.status.success(), "{out:?}");
+    let text = std::fs::read_to_string(&status).expect("status file written");
+    let parsed: Value = serde_json::from_str(&text).expect("status file is JSON");
+    assert_eq!(parsed, json!({"active_runs": [], "held_inputs": []}));
+    assert_eq!(
+        std::fs::read_dir(status.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .count(),
+        1,
+        "atomic status write leaves no temp file behind"
+    );
+}

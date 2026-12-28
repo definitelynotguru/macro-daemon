@@ -199,6 +199,35 @@ fn summary_reports_distribution_and_tolerance_count() {
 }
 
 #[test]
+fn delayed_first_press_shortens_only_the_browser_receiver_hold() {
+    let engine_hold = 400.0;
+    let normal = macro_daemon::diagnostics::ReceiverDelivery {
+        press_ms: 0.1,
+        release_ms: 0.1,
+    };
+    let delayed = macro_daemon::diagnostics::ReceiverDelivery {
+        press_ms: 25.1,
+        release_ms: 0.1,
+    };
+    let normal_hold = macro_daemon::diagnostics::project_receiver_hold_ms(engine_hold, normal);
+    let delayed_hold = macro_daemon::diagnostics::project_receiver_hold_ms(engine_hold, delayed);
+    assert!((normal_hold - 400.0).abs() < 1e-9, "{normal_hold}");
+    assert!((delayed_hold - 375.0).abs() < 1e-9, "{delayed_hold}");
+
+    let scored = score_holds(
+        400.0,
+        HOLD_TOLERANCE_MS,
+        &[timing(engine_hold)],
+        &[delayed_hold],
+    )
+    .unwrap();
+    assert_eq!(scored[0].engine_hold_ms, 400.0);
+    assert_eq!(scored[0].browser_hold_ms, 375.0);
+    assert_eq!(scored[0].bridge_delta_ms, -25.0);
+    assert!(!scored[0].within_tolerance);
+}
+
+#[test]
 fn receiver_page_uses_event_timestamps_and_no_page_timer() {
     let html = include_str!("../examples/browser-hold.html");
     for needle in ["keydown", "keyup", "timeStamp", "KeyE", "__browserHold"] {
