@@ -90,17 +90,17 @@ The opt-in browser receiver example ([docs/browser-hold-example.md](docs/browser
 ## Behavior
 
 - **Recovered pacing.** Timestamp offsets and `type:4` delay events replay exactly as recorded. `jitter_ms` exists because a user may want it and ships at 0. The recovered format has no jitter field, and adding randomness makes replay less faithful.
-- **Per-app profiles.** Profile selection follows the focused window's executable path, never a window title. Focus comes from `hyprctl`, `swaymsg`, `xdotool`, or `xprop`, tried in that order.
-- **Hot-reload.** `SIGHUP` re-reads the profiles directory and swaps it in atomically. A parse error logs and keeps the previous set. The daemon does not exit on a bad edit.
+- **Per-app profiles.** Profile selection follows the focused window's executable path, never a window title. Focus comes from `hyprctl`, `swaymsg`, `xdotool`, or `xprop`, tried in that order. Exact path rules outrank basename rules; ties break by profile name, then rule order. `--explain-app PATH` prints the winning rule and every lower-ranked match.
+- **Hot-reload.** `SIGHUP` re-reads `daemon.json` and the profiles directory atomically, then re-evaluates the focused app without waiting for a focus change. Live fields are `profiles_dir`, `default_profile`, `jitter_ms`, `toggle_hotkey`, `focus_poll_ms`, and `debounce_ms`; changing `focus_poll_ms` wakes the focus watcher immediately. `devices` and `grab` are restart-only; the reload log names them when they differ. Any read, parse, semantic, or duplicate-name error logs and keeps the previous working config, profiles, hotkey, and selection. The daemon does not exit on a bad edit. CLI `--profiles` and `-d` overrides persist across reload. If startup read the implicit `./daemon.json`, removing it or leaving it dangling makes reload fail and retain the running settings.
 - **Prompt stop.** Disabling the daemon, a `SIGHUP` reload, a profile switch, and shutdown cancel every active run, including `playOnce` and `repeatNTimes`, during waits. Held keys release in reverse order, stopped runs emit no new presses, and releasing a held trigger stops its looping run. An unmatched press at normal completion remains an intentional hold. In the library, `Runner::with_cancel(CancelToken)` is the stop signal, separate from the loop gate, and `RunStats::cancelled` reports a stop.
 - **Self-exclusion.** The daemon's own virtual device is excluded from trigger discovery, so a macro that emits its own trigger key cannot retrigger itself.
-- **Tested without hardware.** 135 tests in the daemon package, including `macro-mcp`, run with no root and no input devices, so CI runs the suite anywhere. `cargo test --workspace` runs all 223.
+- **Tested without hardware.** 150 tests in the daemon package, including `macro-mcp`, run with no root and no input devices, so CI runs the suite anywhere. `cargo test --workspace` runs all 238.
 
 ## Build and install
 
 ```bash
 cargo build --release          # target/release/macro-daemon, macro-mcp, and macro-studio
-cargo test                     # 135 daemon-package tests, including macro-mcp, no root, no devices
+cargo test                     # 150 daemon-package tests, including macro-mcp, no root, no devices
 ```
 
 Rust 1.99 or newer for the workspace (`macro-e2e` sets `rust-version = "1.99"`). Building on Linux needs `libudev-dev`, `libxkbcommon-dev`, and `pkg-config`. Daemon dependencies are `evdev`, `uinput`, `serde`, `serde_json`, `clap`, `anyhow`, `tracing`, `tracing-subscriber`, and `signal-hook`. The `macro-studio` app adds Rune. A windowed run on Linux needs `libxkbcommon-x11-0`. A headless `--snap` run needs a Vulkan driver. On a machine with no GPU, install `mesa-vulkan-drivers` and point `VK_ICD_FILENAMES` at lavapipe. No network calls at run time. The Rune git pin is fetched at build time.
@@ -136,12 +136,13 @@ macro-daemon --list-devices        # what can be read
 macro-daemon --validate            # parse configs, print bindings and both playback numberings
 macro-daemon --doctor              # config validity and device readiness, exits 1 if not runnable
 macro-daemon --trace default:m-f5x2   # timed trace of one macro, exits
+macro-daemon --explain-app /usr/bin/code  # winning profile, rule, and matches for a path
 macro-daemon --dry-run             # real triggers, logged injections, no /dev/uinput writes
 ```
 
 `--validate` runs the same semantic checks as startup. Unknown fields in `daemon.json` or a profile fail with their JSON path and a suggested fix. Explicitly supported metadata (`recordingOptions`, `cloud_last_updated_at`, `is_deleted`, `is_new`, `config_id`, `os_macro_type`, `transparent_macro_data`) is kept. Unsupported chord, tap-hold, layer, and device-scoped fields are rejected instead of being discarded. `toggle_hotkey` must resolve through `keymap.json`, and `grab: true` refuses any profile with `is_passthrough` bindings. Hardware readiness (`/dev/uinput`, trigger devices, focus probe) is printed separately and does not change `--validate`'s exit code, so valid files pass on a machine with no devices. With `grab: true`, the trigger check also probes the exclusive grab and releases it. `--doctor` reports config validity and device readiness, and exits 0 only when the daemon could start.
 
-`SIGINT` and `SIGTERM` shut down cleanly. An optional hotkey in `daemon.json`, `"toggle_hotkey": "KEY_F11"`, suspends and resumes the daemon without stopping it. The event is swallowed and never reaches the macro engine. Suspending the daemon stops active playback before ignoring later triggers.
+`SIGINT` and `SIGTERM` shut down cleanly. An optional hotkey in `daemon.json`, `"toggle_hotkey": "KEY_F11"`, suspends and resumes the daemon without stopping it. The event is swallowed and never reaches the macro engine. `SIGHUP` reloads `daemon.json` and profiles from disk, validating both as one atomic replacement before applying the winning app rule for the current focus. A failed reload keeps the previous working config and profiles. Suspending the daemon stops active playback before ignoring later triggers.
 
 ## Configuration
 
@@ -162,16 +163,18 @@ Two layers. A daemon config, and a directory of profiles.
 }
 ```
 
-| field | meaning |
-|---|---|
-| `devices` | evdev nodes to read. Empty means autodiscover readable keyboards. The daemon's own virtual device is always excluded. Otherwise an F5-emitting macro bound to F5 would retrigger itself. |
-| `profiles_dir` | directory of `*.json` profiles |
-| `default_profile` | profile used when no per-app rule matches |
-| `jitter_ms` | uniform ±ms around every delay. **0 means off**, which is the faithful setting. The recovered format has no jitter field. See `MACRO_SPEC.md` §A.4. |
-| `toggle_hotkey` | `KEY_*` name from `keymap.json`, or a numeric evdev code |
-| `focus_poll_ms` | focus poll interval for per-app rules |
-| `debounce_ms` | per-binding re-trigger guard |
-| `grab` | `EVIOCGRAB` the trigger devices. They stop reaching the rest of the system. Refused at startup and by `--validate` when any binding sets `is_passthrough`, because then the key cannot reach the application. |
+`SIGHUP` applies `profiles_dir`, `default_profile`, `jitter_ms`, `toggle_hotkey`, `focus_poll_ms`, and `debounce_ms` live. `devices` and `grab` are restart-only; a reload logs them when the file differs and keeps the running values.
+
+| field | meaning | reload |
+|---|---|---|
+| `devices` | evdev nodes to read. Empty means autodiscover readable keyboards. The daemon's own virtual device is always excluded. Otherwise an F5-emitting macro bound to F5 would retrigger itself. | restart-only |
+| `profiles_dir` | directory of `*.json` profiles | live |
+| `default_profile` | profile used when no per-app rule matches | live |
+| `jitter_ms` | uniform ±ms around every delay. **0 means off**, which is the faithful setting. The recovered format has no jitter field. See `MACRO_SPEC.md` §A.4. | live |
+| `toggle_hotkey` | `KEY_*` name from `keymap.json`, or a numeric evdev code | live |
+| `focus_poll_ms` | focus poll interval for per-app rules | live |
+| `debounce_ms` | per-binding re-trigger guard | live |
+| `grab` | `EVIOCGRAB` the trigger devices. They stop reaching the rest of the system. Refused at startup and by `--validate` when any binding sets `is_passthrough`, because then the key cannot reach the application. | restart-only |
 
 ### `profiles/<name>.json`
 
@@ -231,7 +234,7 @@ Worked example. `ctrl+shift+v`, once, bound to F9.
 }
 ```
 
-`apps` entries are matched against the focused process's executable path, exact or basename equality, never a window title. That is what the original does with `applications.path`, `MACRO_SPEC.md` §D.4. If no focus source is available the daemon logs once and stays on the current profile.
+`apps` entries are matched against the focused process's executable path by exact path or basename equality, never a window title, following `applications.path` (`MACRO_SPEC.md` §D.4). Exact path matches outrank basename matches. Ties within a kind break by profile name, then rule order, so file order never decides. `macro-daemon --explain-app /usr/bin/code` prints the selected profile, winning rule, and every matching rule in precedence order. If no focus source is available the daemon logs once and stays on the current profile.
 
 ### Playback types
 
@@ -250,16 +253,18 @@ Both are modelled by one `#[repr(u8)]` enum whose discriminants are the wire val
 
 ## Testing
 
-`cargo test` runs 135 tests in the daemon package, including `macro-mcp`, with no root and no devices. The regression suite pins bugs found by running the daemon, not by reading the spec.
+`cargo test` runs 150 tests in the daemon package, including `macro-mcp`, with no root and no devices. The regression suite pins bugs found by running the daemon, not by reading the spec.
 
 - `readme_worked_example_binds_real_keys`. The README worked example parses and resolves through the keymap, so the F9 trigger is `KEY_F9` and not `KEY_SLASH`.
 - `hotkey_is_matched_in_hid_space_not_evdev_space`. The toggle hotkey resolves in HID usage space, like every other key reference.
 - `synthetic_devices_are_recognised_by_name`. `ydotoold`, `wtype`, and the daemon's own virtual device are excluded from autodiscovery, so injected output cannot feed back in as input.
 - `locked_injector_does_not_hold_the_device_across_a_macro`. The device lock releases between macros, so a long macro cannot block the next one.
 - `gate_key_survives_a_profile_switch`. The toggle hotkey still resolves after a profile swap.
+- `reload_failures_retain_previous_working_state`. Invalid daemon config, duplicate profile names, missing directories, and grab/passthrough conflicts keep the previous config, profiles, hotkey, and active selection on SIGHUP.
+- `reload_reevaluates_exact_priority_while_focus_stays_fixed`. An exact path rule beats an alphabetically earlier basename rule, and reload reselects the fixed focused app so simulated input hits the new profile on the very next trigger.
 - `cancel_mid_wait_interrupts_every_playback_mode_and_only_cleans_up`. A stop during a wait releases held keys and emits no later press in every playback mode. Daemon disable, reload, profile switch, shutdown, and trigger release use the same stop path.
 
-The harness package carries 19 more tests and the studio 69. `cargo test --workspace` runs all 223. The hold-timing command and this machine's table are in [Hold timing](#hold-timing).
+The harness package carries 19 more tests and the studio 69. `cargo test --workspace` runs all 238. The hold-timing command and this machine's table are in [Hold timing](#hold-timing).
 
 ### Continuous integration
 
@@ -292,7 +297,7 @@ Comments in the source cite `MACRO_SPEC.md §X`. That file is the behavioural sp
 | §D.1 `bindings` row | `config::Binding` |
 | §D.2 `trigger_data` | `config::TriggerData`, `trigger::InputSample::matches` |
 | §D.3 binding types and transparent macros | `config::binding_types`, `main::daemon` |
-| §D.4 per-app profile by executable path | `config::ProfileSet::select_for`, `apprule::FocusWatcher` |
+| §D.4 per-app profile by executable path | `config::ProfileSet::explain_app`, `runtime::RuntimeState`, `apprule::FocusWatcher` |
 | §B.3 onboard blob authoring | not implemented, out of scope |
 
 ## Spec gaps
