@@ -172,6 +172,7 @@ fn saved_profile_proof_measures_another_stored_key_through_stdio() {
         [
             "resolve_key",
             "bind_hold",
+            "bind_sequence",
             "validate",
             "hold_proof",
             "saved_hold_proof"
