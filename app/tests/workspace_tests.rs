@@ -2192,9 +2192,65 @@ fn tap_hold_target_macro_displays_trigger_and_blocks_trigger_replacement() {
     assert!(!ws.dirty());
 
     ws.set_direction("m-target", -1);
-    assert!(ws.dirty());
+    assert!(matches!(ws.status, Status::Error(_)));
+    assert!(status_text(&ws).contains("playback"));
+    assert!(!ws.dirty());
     assert_eq!(
         ws.selected_binding().unwrap().playback_options_data.direction,
-        -1
+        1
     );
+}
+
+#[test]
+fn studio_edits_plain_binding_when_tap_hold_binding_shares_the_macro() {
+    let mut file = sample_file();
+    let tap_hold = Binding {
+        binding_type: binding_types::CUSTOM_ACTION.to_string(),
+        id: Some("b-caps".to_string()),
+        config_id: None,
+        macro_id: None,
+        trigger_data: serde_json::from_str(
+            r#"{"kind":"tap_hold","hidCode":57,"page":1,"type":2,"tapping_term_ms":400,"tap":{"macro_id":"m-1"},"hold":{"hidCode":224,"page":1,"type":2}}"#,
+        )
+        .unwrap(),
+        playback_options_data: PlaybackOptions::default(),
+        os_macro_type: String::new(),
+        transparent_macro_data: None,
+        is_passthrough: false,
+    };
+    let plain = Binding {
+        binding_type: binding_types::CUSTOM_ACTION.to_string(),
+        id: Some("b-f5".to_string()),
+        config_id: None,
+        macro_id: Some("m-1".to_string()),
+        trigger_data: TriggerData::key(62),
+        playback_options_data: PlaybackOptions::default(),
+        os_macro_type: String::new(),
+        transparent_macro_data: None,
+        is_passthrough: false,
+    };
+    file.bindings = vec![tap_hold, plain];
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("profiles");
+    write_profile(&dir, "sample.json", &file);
+    let mut ws = Workspace::new();
+    ws.load_dir(&dir);
+    ws.select_profile("sample.json");
+    ws.select_macro("m-1");
+
+    assert_eq!(ws.selected_binding().unwrap().id.as_deref(), Some("b-f5"));
+    assert_eq!(
+        human_trigger(&ws.selected_trigger().unwrap(), &ws.keymap),
+        "F5 (press)"
+    );
+    assert!(ws.begin_picker(PickerKind::Trigger));
+    assert!(ws.choose_trigger(92));
+    let bindings = &ws.open().unwrap().file.bindings;
+    assert!(matches!(bindings[0].trigger_data, TriggerData::TapHold(_)));
+    assert_eq!(bindings[1].trigger_data.as_key().unwrap().hid_code, 92);
+
+    ws.set_direction("m-1", -1);
+    let bindings = &ws.open().unwrap().file.bindings;
+    assert_eq!(bindings[0].playback_options_data.direction, 1);
+    assert_eq!(bindings[1].playback_options_data.direction, -1);
 }

@@ -106,7 +106,7 @@ The opt-in browser receiver example ([docs/browser-hold-example.md](docs/browser
 - **Hot-reload.** `SIGHUP` re-reads `daemon.json` and the profiles directory atomically, then re-evaluates the focused app without waiting for a focus change. Live fields are `profiles_dir`, `default_profile`, `jitter_ms`, `toggle_hotkey`, `focus_poll_ms`, and `debounce_ms`; changing `focus_poll_ms` wakes the focus watcher immediately. `devices` and `grab` are restart-only; the reload log names them when they differ. Any read, parse, semantic, or duplicate-name error logs and keeps the previous working config, profiles, hotkey, and selection. The daemon does not exit on a bad edit. CLI `--profiles` and `-d` overrides persist across reload. If startup read the implicit `./daemon.json`, removing it or leaving it dangling makes reload fail and retain the running settings.
 - **Prompt stop.** Disabling the daemon, a `SIGHUP` reload, a profile switch, and shutdown cancel every active run, including `playOnce` and `repeatNTimes`, during waits. Held keys release in reverse order, stopped runs emit no new presses, and releasing a held trigger stops a while-pressed loop, while toggle loops finish the current pass before the gate closes. An unmatched press at normal completion remains an intentional hold. In the library, `Runner::with_cancel(CancelToken)` is the stop signal, separate from the loop gate, and `RunStats::cancelled` reports a stop.
 - **Self-exclusion.** The daemon's own virtual device is excluded from trigger discovery, so a macro that emits its own trigger key cannot retrigger itself.
-- **Tested without hardware.** 199 tests in the daemon package, including `macro-mcp`, run with no root and no input devices, so CI runs the suite anywhere. `cargo test --workspace` runs all 332.
+- **Tested without hardware.** 199 tests in the daemon package, including `macro-mcp`, run with no root and no input devices, so CI runs the suite anywhere. `cargo test --workspace` runs all 333.
 
 ## Build and install
 
@@ -347,7 +347,7 @@ Both are modelled by one `#[repr(u8)]` enum whose discriminants are the wire val
 - `chord_fires_in_both_key_orders_without_firing_the_single_key_binding`. Ctrl then V and V then Ctrl each fire the chord once, suppress the lone-key binding, and respect the inclusive window and release cancellation.
 - `tap_hold_boundaries_399_taps_and_400_or_401_holds`. A 400 ms threshold taps at 399 ms and holds at 400 or 401 ms, with repeated cycles leaving no held state; hold targets release on trigger release and on lifecycle reset.
 
-The harness package carries 19 more tests and the studio 114, including Rune-driven recording, focus-loss, and trim tests. `cargo test --workspace` runs all 332. The hold-timing command and this machine's table are in [Hold timing](#hold-timing).
+The harness package carries 19 more tests and the studio 115, including Rune-driven recording, focus-loss, and trim tests. `cargo test --workspace` runs all 333. The hold-timing command and this machine's table are in [Hold timing](#hold-timing).
 
 ### Continuous integration
 

@@ -316,13 +316,26 @@ impl Workspace {
         }
     }
 
-    pub fn selected_binding(&self) -> Option<&macro_daemon::config::Binding> {
+    fn plain_binding_for_macro(&self, id: &str) -> Option<&macro_daemon::config::Binding> {
         let doc = self.open()?;
-        let id = self.selected_macro.as_ref()?;
         doc.file.bindings.iter().find(|b| {
-            b.references_macro(id.as_str())
+            b.macro_id.as_deref() == Some(id)
                 && b.binding_type == macro_daemon::config::binding_types::CUSTOM_ACTION
         })
+    }
+
+    fn referencing_binding_for_macro(&self, id: &str) -> Option<&macro_daemon::config::Binding> {
+        let doc = self.open()?;
+        doc.file.bindings.iter().find(|b| {
+            b.references_macro(id)
+                && b.binding_type == macro_daemon::config::binding_types::CUSTOM_ACTION
+        })
+    }
+
+    pub fn selected_binding(&self) -> Option<&macro_daemon::config::Binding> {
+        let id = self.selected_macro.as_ref()?;
+        self.plain_binding_for_macro(id.as_str())
+            .or_else(|| self.referencing_binding_for_macro(id.as_str()))
     }
 
     fn events_for_macro(&self, macro_id: &str) -> Option<&[MacroEvent]> {
@@ -951,17 +964,18 @@ impl Workspace {
         id: &str,
         apply: impl FnOnce(&mut macro_daemon::config::TriggerData),
     ) {
-        let non_key_binding = self.open().is_some_and(|doc| {
-            doc.file.bindings.iter().any(|b| {
-                b.binding_type == macro_daemon::config::binding_types::CUSTOM_ACTION
-                    && b.references_macro(id)
-                    && b.trigger_data.as_key().is_none()
-            })
-        });
-        if non_key_binding {
+        let has_plain = self.plain_binding_for_macro(id).is_some();
+        let plain_is_key = self
+            .plain_binding_for_macro(id)
+            .is_some_and(|b| b.trigger_data.as_key().is_some());
+        let has_reference = self.referencing_binding_for_macro(id).is_some();
+        if (has_plain && !plain_is_key) || (!has_plain && has_reference) {
             self.status = Status::Error(
                 "chord and tap-hold triggers are not editable in the studio".to_string(),
             );
+            return;
+        }
+        if !has_plain {
             return;
         }
         self.mutate_binding(id, |b| apply(&mut b.trigger_data));
@@ -972,6 +986,14 @@ impl Workspace {
         id: &str,
         apply: impl FnOnce(&mut macro_daemon::config::PlaybackOptions),
     ) {
+        let has_plain = self.plain_binding_for_macro(id).is_some();
+        if !has_plain && self.referencing_binding_for_macro(id).is_some() {
+            self.status = Status::Error(
+                "tap-hold target macros run once and do not use studio playback options"
+                    .to_string(),
+            );
+            return;
+        }
         self.mutate_binding(id, |b| apply(&mut b.playback_options_data));
     }
 
@@ -980,7 +1002,7 @@ impl Workspace {
             return;
         };
         let Some(binding) = doc.file.bindings.iter_mut().find(|b| {
-            b.references_macro(id)
+            b.macro_id.as_deref() == Some(id)
                 && b.binding_type == macro_daemon::config::binding_types::CUSTOM_ACTION
         }) else {
             return;
@@ -1731,6 +1753,11 @@ impl Workspace {
             .unwrap_or_else(|| "macro".to_string());
         let opts = self
             .selected_binding()
+            .filter(|binding| {
+                self.selected_macro
+                    .as_deref()
+                    .is_some_and(|id| binding.macro_id.as_deref() == Some(id))
+            })
             .map(|binding| binding.playback_options_data)
             .unwrap_or_default();
         let mut injector = macro_daemon::MockInjector::new();
