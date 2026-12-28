@@ -81,6 +81,13 @@ fn lookup_resolves_keypad_and_top_row_without_config_or_devices() {
         "F9: hid=0x42 (66), page=1, evdev=KEY_F9 (67)"
     );
 
+    let out = lookup(dir, "54");
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        stdout(&out).trim(),
+        "KEY_COMMA: hid=0x36 (54), page=1, evdev=KEY_COMMA (51)"
+    );
+
     assert_eq!(
         std::fs::read_dir(dir).unwrap().count(),
         0,

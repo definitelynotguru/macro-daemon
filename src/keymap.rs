@@ -179,7 +179,9 @@ impl Keymap {
             .forward
             .values()
             .filter(|key| {
-                key_terms(key).iter().any(|term| {
+                let terms = key_terms(key);
+                let terms = if substring { &terms[1..] } else { &terms[..] };
+                terms.iter().any(|term| {
                     variants.iter().any(|variant| {
                         if substring {
                             term.contains(variant.as_str())
@@ -267,6 +269,7 @@ fn query_variants(query: &str) -> Vec<String> {
     variants
 }
 
+/// Match terms for a key: its full evdev name first, then the short name and keycap label.
 fn key_terms(key: &Key) -> Vec<String> {
     let name = key.name.to_lowercase();
     let mut terms = vec![normalize_key_text(&name)];
@@ -431,6 +434,8 @@ mod tests {
         let f9 = km.search("0x42").unwrap();
         assert_eq!((f9.name.as_str(), f9.code), ("KEY_F9", 66));
         assert_eq!(km.search("66").unwrap(), f9);
+        let ret = km.search("Return").unwrap();
+        assert_eq!((ret.name.as_str(), ret.code), ("KEY_ENTER", 40));
     }
 
     #[test]
