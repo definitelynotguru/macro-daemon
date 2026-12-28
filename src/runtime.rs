@@ -35,14 +35,34 @@ impl ConfigSource {
         }
     }
 
-    pub fn load(&self) -> Result<DaemonConfig> {
-        let mut cfg = match &self.config {
-            Some(path) => DaemonConfig::load(path)?,
+    /// Load startup config plus whether the implicit `./daemon.json` was read.
+    pub fn load_startup(&self) -> Result<(DaemonConfig, bool)> {
+        self.load_inner(false)
+    }
+
+    fn load_inner(&self, implicit_required: bool) -> Result<(DaemonConfig, bool)> {
+        let (mut cfg, implicit_loaded) = match &self.config {
+            Some(path) => (DaemonConfig::load(path)?, false),
             None => {
-                if self.default_config.exists() {
-                    DaemonConfig::load(&self.default_config)?
+                let exists = match std::fs::symlink_metadata(&self.default_config) {
+                    Ok(_) => true,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(err) => {
+                        return Err(err).with_context(|| {
+                            format!("checking daemon config {}", self.default_config.display())
+                        })
+                    }
+                };
+                if implicit_required && !exists {
+                    anyhow::bail!(
+                        "daemon config {} disappeared since startup",
+                        self.default_config.display()
+                    );
+                }
+                if exists {
+                    (DaemonConfig::load(&self.default_config)?, true)
                 } else {
-                    DaemonConfig::default()
+                    (DaemonConfig::default(), false)
                 }
             }
         };
@@ -52,7 +72,7 @@ impl ConfigSource {
         if let Some(devices) = &self.devices_override {
             cfg.devices = devices.clone();
         }
-        Ok(cfg)
+        Ok((cfg, implicit_loaded))
     }
 }
 
@@ -77,10 +97,10 @@ impl RestartOnly {
 pub struct RuntimeState {
     pub cfg: DaemonConfig,
     pub profiles: ProfileSet,
-    pub default_profile: String,
     pub hotkey: Option<(u8, u16)>,
     pub selection: Selection,
     pub warnings: Vec<Finding>,
+    implicit_config_loaded: bool,
 }
 
 /// A focused-app selection change.
@@ -118,6 +138,7 @@ impl RuntimeState {
         profiles: ProfileSet,
         keymap: &Keymap,
         app: Option<&Path>,
+        implicit_config_loaded: bool,
     ) -> Result<Self> {
         let check = preflight::check_daemon(&cfg, &profiles, keymap)?;
         Ok(Self::assemble(
@@ -126,14 +147,15 @@ impl RuntimeState {
             check.hotkey,
             check.warnings,
             app,
+            implicit_config_loaded,
         ))
     }
 
     /// Load daemon config, profiles, and preflight checks, selecting for `app`.
     pub fn load(source: &ConfigSource, keymap: &Keymap, app: Option<&Path>) -> Result<Self> {
-        let cfg = source.load()?;
+        let (cfg, implicit_loaded) = source.load_startup()?;
         let profiles = load_profiles(&cfg)?;
-        Self::from_loaded(cfg, profiles, keymap, app)
+        Self::from_loaded(cfg, profiles, keymap, app, implicit_loaded)
     }
 
     fn assemble(
@@ -142,16 +164,16 @@ impl RuntimeState {
         hotkey: Option<(u8, u16)>,
         warnings: Vec<Finding>,
         app: Option<&Path>,
+        implicit_config_loaded: bool,
     ) -> Self {
-        let default_profile = effective_default(&cfg, &profiles);
-        let selection = profiles.explain_app(app, &default_profile).selection;
+        let selection = profiles.explain_app(app, &cfg.default_profile).selection;
         Self {
             cfg,
             profiles,
-            default_profile,
             hotkey,
             selection,
             warnings,
+            implicit_config_loaded,
         }
     }
 
@@ -166,14 +188,23 @@ impl RuntimeState {
         keymap: &Keymap,
         app: Option<&Path>,
     ) -> Result<ReloadOutcome> {
-        let loaded = source.load()?;
+        let (loaded, implicit_loaded) = source.load_inner(self.implicit_config_loaded)?;
         let profiles = load_profiles(&loaded)?;
-        let check = preflight::check_daemon(&loaded, &profiles, keymap)?;
+        preflight::check_daemon(&loaded, &profiles, keymap)?;
         let restart_only = restart_only_changes(&self.cfg, &loaded);
         let mut cfg = loaded;
         cfg.devices = self.cfg.devices.clone();
         cfg.grab = self.cfg.grab;
-        let state = Self::assemble(cfg, profiles, check.hotkey, check.warnings, app);
+        let check = preflight::check_daemon(&cfg, &profiles, keymap)
+            .context("validating reloaded config with running devices and grab")?;
+        let state = Self::assemble(
+            cfg,
+            profiles,
+            check.hotkey,
+            check.warnings,
+            app,
+            implicit_loaded,
+        );
         let previous_profile = self.selection.profile.clone();
         Ok(ReloadOutcome {
             state,
@@ -186,7 +217,7 @@ impl RuntimeState {
     pub fn apply_focus(&mut self, app: Option<&Path>) -> Option<FocusChange> {
         let selection = self
             .profiles
-            .explain_app(app, &self.default_profile)
+            .explain_app(app, &self.cfg.default_profile)
             .selection;
         let previous = std::mem::replace(&mut self.selection, selection);
         if previous == self.selection {
@@ -223,14 +254,6 @@ impl RuntimeState {
                 ),
             })
             .collect()
-    }
-}
-
-pub fn effective_default(cfg: &DaemonConfig, profiles: &ProfileSet) -> String {
-    if cfg.default_profile.is_empty() {
-        profiles.profiles.keys().next().cloned().unwrap_or_default()
-    } else {
-        cfg.default_profile.clone()
     }
 }
 

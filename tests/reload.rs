@@ -124,7 +124,7 @@ fn exact_path_rule_beats_alphabetically_earlier_basename_rule() {
 
     let explanation = runtime
         .profiles
-        .explain_app(Some(app), &runtime.default_profile);
+        .explain_app(Some(app), &runtime.cfg.default_profile);
     assert_eq!(explanation.matches.len(), 2);
     assert_eq!(explanation.matches[0].profile, "zzz-second");
     assert_eq!(explanation.matches[0].kind, MatchKind::ExactPath);
@@ -454,6 +454,211 @@ fn reload_failures_retain_previous_working_state() {
         matched_macro(&outcome.state, HID_F6).as_deref(),
         Some("press-b")
     );
+}
+
+#[test]
+fn empty_default_profile_keeps_first_profile_explanation() {
+    let dir = tempfile::tempdir().unwrap();
+    let profiles = dir.path().join("profiles");
+    let config_path = dir.path().join("daemon.json");
+    let (_config, source) = setup(
+        dir.path(),
+        &[
+            (
+                "default.json",
+                profile("default", &[], HID_F5, "m-default", 4),
+            ),
+            (
+                "editor.json",
+                profile("editor", &["code"], HID_F6, "m-editor", 8),
+            ),
+        ],
+    );
+    let mut cfg = daemon_json(&profiles);
+    cfg["default_profile"] = json!("");
+    write_json(&config_path, &cfg);
+    let km = keymap();
+    let mut runtime = RuntimeState::load(&source, &km, None).unwrap();
+    assert_eq!(runtime.selection.profile, "default");
+    assert_eq!(
+        runtime.selection.fallback,
+        Some(FallbackReason::FirstProfile)
+    );
+    assert!(runtime
+        .selection
+        .rule_label()
+        .contains("default_profile is empty"));
+
+    runtime.apply_focus(Some(Path::new("/usr/bin/code")));
+    assert_eq!(runtime.selection.profile, "editor");
+    runtime.apply_focus(Some(Path::new("/usr/bin/unmatched")));
+    assert_eq!(
+        runtime.selection.fallback,
+        Some(FallbackReason::FirstProfile)
+    );
+
+    let out = Command::new(env!("CARGO_BIN_EXE_macro-daemon"))
+        .current_dir(dir.path())
+        .args([
+            "--config",
+            "daemon.json",
+            "--explain-app",
+            "/usr/bin/unmatched",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("winning rule: first profile (default_profile is empty)"),
+        "{text}"
+    );
+}
+
+#[test]
+fn implicit_config_disappearance_fails_reload_instead_of_resetting_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let profiles = dir.path().join("profiles");
+    write_profile(
+        &profiles,
+        "default.json",
+        &profile("default", &[], HID_F5, "m-default", 4),
+    );
+    let config_path = dir.path().join("daemon.json");
+    let mut cfg = daemon_json(&profiles);
+    cfg["toggle_hotkey"] = json!("KEY_F12");
+    cfg["jitter_ms"] = json!(7);
+    cfg["focus_poll_ms"] = json!(123);
+    write_json(&config_path, &cfg);
+    let source = ConfigSource {
+        config: None,
+        default_config: config_path.clone(),
+        profiles_override: None,
+        devices_override: None,
+    };
+    let km = keymap();
+    let runtime = RuntimeState::load(&source, &km, None).unwrap();
+    assert_eq!(runtime.cfg.toggle_hotkey.as_deref(), Some("KEY_F12"));
+    assert_eq!(runtime.cfg.jitter_ms, 7);
+    assert_eq!(runtime.hotkey, km.hotkey_hid("KEY_F12"));
+
+    std::fs::remove_file(&config_path).unwrap();
+    let err = format!("{:#}", runtime.reload(&source, &km, None).unwrap_err());
+    assert!(err.contains("daemon.json"), "{err}");
+    assert!(err.contains("disappeared"), "{err}");
+    assert_eq!(runtime.cfg.toggle_hotkey.as_deref(), Some("KEY_F12"));
+    assert_eq!(runtime.cfg.jitter_ms, 7);
+    assert_eq!(runtime.cfg.focus_poll_ms, 123);
+
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(dir.path().join("missing.json"), &config_path).unwrap();
+        let err = format!("{:#}", runtime.reload(&source, &km, None).unwrap_err());
+        assert!(err.contains("daemon.json"), "{err}");
+        assert_eq!(runtime.cfg.toggle_hotkey.as_deref(), Some("KEY_F12"));
+        std::fs::remove_file(&config_path).unwrap();
+    }
+
+    cfg["jitter_ms"] = json!(9);
+    write_json(&config_path, &cfg);
+    let outcome = runtime.reload(&source, &km, None).unwrap();
+    assert_eq!(outcome.state.cfg.jitter_ms, 9);
+    assert_eq!(outcome.state.cfg.toggle_hotkey.as_deref(), Some("KEY_F12"));
+}
+
+#[test]
+fn implicit_config_appearing_later_becomes_required() {
+    let dir = tempfile::tempdir().unwrap();
+    let profiles = dir.path().join("profiles");
+    write_profile(
+        &profiles,
+        "default.json",
+        &profile("default", &[], HID_F5, "m-default", 4),
+    );
+    let config_path = dir.path().join("daemon.json");
+    let source = ConfigSource {
+        config: None,
+        default_config: config_path.clone(),
+        profiles_override: Some(profiles.clone()),
+        devices_override: None,
+    };
+    let km = keymap();
+    let runtime = RuntimeState::load(&source, &km, None).unwrap();
+    assert!(runtime.cfg.toggle_hotkey.is_none());
+
+    let mut cfg = daemon_json(&profiles);
+    cfg["toggle_hotkey"] = json!("KEY_F12");
+    cfg["jitter_ms"] = json!(5);
+    write_json(&config_path, &cfg);
+    let outcome = runtime.reload(&source, &km, None).unwrap();
+    assert_eq!(outcome.state.cfg.toggle_hotkey.as_deref(), Some("KEY_F12"));
+    assert_eq!(outcome.state.cfg.jitter_ms, 5);
+    assert_eq!(outcome.state.hotkey, km.hotkey_hid("KEY_F12"));
+
+    std::fs::remove_file(&config_path).unwrap();
+    let err = format!(
+        "{:#}",
+        outcome.state.reload(&source, &km, None).unwrap_err()
+    );
+    assert!(err.contains("disappeared"), "{err}");
+    assert_eq!(outcome.state.cfg.toggle_hotkey.as_deref(), Some("KEY_F12"));
+    assert_eq!(outcome.state.cfg.jitter_ms, 5);
+}
+
+#[test]
+fn reload_validates_grab_against_running_value_after_overwrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let profiles = dir.path().join("profiles");
+    let config_path = dir.path().join("daemon.json");
+    let (_config, source) = setup(
+        dir.path(),
+        &[
+            (
+                "default.json",
+                profile("default", &[], HID_F5, "press-a", 4),
+            ),
+            (
+                "editor.json",
+                profile("editor", &["code"], HID_F6, "press-b", 8),
+            ),
+        ],
+    );
+    let mut cfg = daemon_json(&profiles);
+    cfg["grab"] = json!(true);
+    write_json(&config_path, &cfg);
+    let km = keymap();
+    let focus = Path::new("/usr/bin/code");
+    let runtime = RuntimeState::load(&source, &km, Some(focus)).unwrap();
+    assert!(runtime.cfg.grab);
+
+    let mut passthrough = profile("editor", &["code"], HID_F6, "press-b", 8);
+    passthrough["bindings"][0]["is_passthrough"] = json!(true);
+    write_profile(&profiles, "editor.json", &passthrough);
+    let mut file_cfg = cfg.clone();
+    file_cfg["grab"] = json!(false);
+    write_json(&config_path, &file_cfg);
+
+    let err = format!(
+        "{:#}",
+        runtime.reload(&source, &km, Some(focus)).unwrap_err()
+    );
+    assert!(err.contains("grab"), "{err}");
+    assert!(err.contains("is_passthrough"), "{err}");
+    assert!(
+        runtime.cfg.grab,
+        "running grab stays true on rejected reload"
+    );
+    assert_eq!(runtime.selection.profile, "editor");
+    assert_eq!(matched_macro(&runtime, HID_F6).as_deref(), Some("press-b"));
+
+    let plain = profile("editor", &["code"], HID_F6, "press-b", 8);
+    write_profile(&profiles, "editor.json", &plain);
+    let outcome = runtime.reload(&source, &km, Some(focus)).unwrap();
+    assert!(
+        outcome.state.cfg.grab,
+        "restart-only grab keeps running value"
+    );
+    assert_eq!(outcome.restart_only, vec![RestartOnly::Grab]);
 }
 
 #[test]

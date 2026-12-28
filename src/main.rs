@@ -20,7 +20,7 @@ use macro_daemon::inject::{Injector, MockInjector, SharedInjector, UinputInjecto
 use macro_daemon::keymap::Keymap;
 use macro_daemon::preflight;
 use macro_daemon::readiness;
-use macro_daemon::runtime::{self, ConfigSource, RuntimeState};
+use macro_daemon::runtime::{ConfigSource, RuntimeState};
 use macro_daemon::trigger::{self, InputSample};
 
 const MAX_CONCURRENT_MACROS: usize = 4;
@@ -84,7 +84,8 @@ fn main() -> Result<()> {
         .with_target(false)
         .init();
 
-    let cfg = load_config(&cli)?;
+    let source = config_source(&cli);
+    let (cfg, implicit_config_loaded) = source.load_startup()?;
 
     if cli.list_devices {
         list_devices();
@@ -110,7 +111,7 @@ fn main() -> Result<()> {
         return validate_report(&cfg, &profiles);
     }
 
-    daemon(cfg, profiles, cli.dry_run, config_source(&cli))
+    daemon(cfg, profiles, cli.dry_run, source, implicit_config_loaded)
 }
 
 fn config_source(cli: &Cli) -> ConfigSource {
@@ -121,18 +122,13 @@ fn config_source(cli: &Cli) -> ConfigSource {
     )
 }
 
-fn load_config(cli: &Cli) -> Result<DaemonConfig> {
-    config_source(cli).load()
-}
-
 fn explain_app(cfg: &DaemonConfig, profiles: &ProfileSet, app: &std::path::Path) -> Result<()> {
     let keymap = Keymap::load_embedded()?;
     let check = preflight::check_daemon(cfg, profiles, &keymap)?;
     for warning in &check.warnings {
         eprintln!("warning: {warning}");
     }
-    let default = runtime::effective_default(cfg, profiles);
-    let explanation = profiles.explain_app(Some(app), &default);
+    let explanation = profiles.explain_app(Some(app), &cfg.default_profile);
     println!("app: {}", app.display());
     println!("selected profile: {}", explanation.selection.profile);
     println!("winning rule: {}", explanation.selection.rule_label());
@@ -436,11 +432,13 @@ fn daemon(
     profiles: ProfileSet,
     dry_run: bool,
     config_source: ConfigSource,
+    implicit_config_loaded: bool,
 ) -> Result<()> {
     let keymap = Arc::new(Keymap::load_embedded()?);
     tracing::info!(keys = keymap.len(), "keymap loaded");
 
-    let mut runtime = RuntimeState::from_loaded(cfg, profiles, &keymap, None)?;
+    let mut runtime =
+        RuntimeState::from_loaded(cfg, profiles, &keymap, None, implicit_config_loaded)?;
     for warning in &runtime.warnings {
         tracing::warn!(warning = %warning, "configuration warning");
     }
