@@ -655,10 +655,16 @@ fn start_plays_the_selected_macro_through_mock_injector() {
     ws.select_macro("m-1");
     ws.play_selected();
     let Status::Info(text) = &ws.status else {
-        panic!("expected an engine-level play report, got {:?}", ws.status);
+        panic!("expected a simulated preview report, got {:?}", ws.status);
     };
-    assert!(text.contains("MockInjector"), "{text}");
+    assert!(text.contains("simulated preview of ctrl-c"), "{text}");
+    assert!(text.contains("MockInjector + FakeWait"), "{text}");
     assert!(text.contains("injected"), "{text}");
+    assert!(text.contains("planned ms"), "{text}");
+    assert!(
+        text.contains("engine and receiver timing not observed"),
+        "{text}"
+    );
     assert!(!text.contains("/dev/uinput"), "{text}");
 }
 

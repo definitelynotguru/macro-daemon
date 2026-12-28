@@ -25,7 +25,7 @@ An xwd of that window, tried separately, stayed uniform in the window body for a
 
 ## What neither number includes
 
-Neither number is time to a physical display. Neither includes PNG encode. Neither is device-level input injection. START in the editor plays through `MockInjector`.
+Neither number is time to a physical display. Neither includes PNG encode. Neither is device-level input injection. START in the editor plays through `MockInjector` and `FakeWait` as a simulated preview.
 
 ## Rerun
 

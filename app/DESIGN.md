@@ -36,9 +36,21 @@ Three layers, one direction of flow:
      draft), in-memory capture (key transitions, held keys, times, ignored count), displayed
      elapsed milliseconds, and next poll deadline. `recorder.rs` owns capture and take
      conversion; recording never touches disk or `persist.rs`.
+   - `history: HashMap<(String, String), TimelineHistory>` — per `(file_name, macro_id)` undo
+     and redo stacks of `TimelineState { events, selected_event }` snapshots, capped at 64 undo
+     steps. Manual timeline mutations (insert key or delay, delete, move, trim, clear, interval
+     edit, `update_event`) and a kept recorded take push the prior state and clear the redo
+     branch; no-ops and errors push nothing. Drafts use the open profile's file name and the
+     draft id, so materializing a draft keeps its stack. Undo and redo refuse during a take,
+     commit a valid pending interval edit first, restore selection when it is still in range,
+     and update `dirty` from `file != baseline`. SAVE and OVERWRITE keep history; successful
+     RELOAD, REVERT/`reload`, and discarding a draft, deleted macro, or duplicate target clear
+     the affected stack so stale local states cannot return after a disk load.
    - `dirty: bool`, `status: Status` (idle / error(String) / info(String) with a timestamp
-     so the status bar can fade a message after a few seconds). A pending draft counts as
-     dirty so REVERT stays available to discard it.
+     so the status bar can fade a message after a few seconds). `ProfileDoc::sync_dirty` keeps
+     `dirty` equal to `file != baseline` after mutations, so an undo back to the loaded or saved
+     version is clean even across multiple edits. A pending draft counts as dirty so REVERT
+     stays available to discard it.
    - `dir: PathBuf` — the profiles directory the workspace was opened from.
    `Workspace::load_dir(dir)` wraps `ProfileSet::load_dir`-style loading but keeps per-file
    documents so individual saves are possible. A load error for one file skips that file and
@@ -76,8 +88,8 @@ No second parser anywhere: load is `serde_json::from_str::<ProfileFile>`, save i
 The window title is `Macro Editor`. The view is one function of `Workspace`, not a second model.
 
 - Left rail, titled MACROS. Rows are a radio and the macro name, flattened across profile files and sorted by name. The selected row is orange with a filled dot. Selecting a row sets `open_profile` and `selected_macro` and discards any incomplete draft.
-- Center. The macro name with its trigger button (and a DRAFT badge while drafting), then either the key picker or the event toolbar and one horizontal chip strip: key down, delay (`N ms`), key up. Key chips select their event; clicking a delay or gap chip also opens the inline interval editor. The toolbar appends presses and releases through the picker, inserts a delay after the selected event, moves or deletes the selected event, and trims boundary delays with TRIM when any exist. While recording, the canvas is replaced by the recording panel: pulsing RECORDING header with elapsed time, FOCUSED WINDOW ONLY badge, live key and pause chips, held-key line, stats, and CANCEL and STOP buttons. When a save conflicts, a red-bordered conflict bar sits between the heading and the canvas with the file state, `RELOAD`, and `OVERWRITE`.
-- Bottom bar. Gear prints the profiles directory. CLEAR empties the selected macro's events. START plays that macro through `MockInjector` and reports injected count and planned milliseconds, and refuses an incomplete draft. Record starts and stops focused-window recording; while a take runs the bar shows RECORDING, elapsed time, and a red square Stop button instead of the idle controls. REVERT reloads the directory and discards unsaved edits, conflicts, and any draft. SAVE writes the open profile after `ProfileFile::validate`, refuses while a draft is incomplete, and pauses on a stale or missing disk version without touching disk or discarding dirty state.
+- Center. The macro name with its trigger button (and a DRAFT badge while drafting), then either the key picker or the event toolbar and one horizontal chip strip: key down, delay (`N ms`), key up. Key chips select their event; clicking a delay or gap chip also opens the inline interval editor. The toolbar appends presses and releases through the picker, inserts a delay after the selected event, undoes or redoes the selected macro's timeline edits with UNDO and REDO (dimmed when unavailable), moves or deletes the selected event, and trims boundary delays with TRIM when any exist. `AppSpec::on_key` maps Ctrl/Cmd+Z, Ctrl/Cmd+Shift+Z, and Ctrl/Cmd+Y to the same undo/redo path outside text fields and while no picker or take is active. While recording, the canvas is replaced by the recording panel: pulsing RECORDING header with elapsed time, FOCUSED WINDOW ONLY badge, live key and pause chips, held-key line, stats, and CANCEL and STOP buttons. When a save conflicts, a red-bordered conflict bar sits between the heading and the canvas with the file state, `RELOAD`, and `OVERWRITE`.
+- Bottom bar. Gear prints the profiles directory. CLEAR empties the selected macro's events. START plays that macro through `MockInjector` and `FakeWait` and reports a simulated preview of the injected count and planned total milliseconds, stating that engine and receiver timing were not observed; it refuses an incomplete draft. Record starts and stops focused-window recording; while a take runs the bar shows RECORDING, elapsed time, and a red square Stop button instead of the idle controls. REVERT reloads the directory and discards unsaved edits, conflicts, and any draft. SAVE writes the open profile after `ProfileFile::validate`, refuses while a draft is incomplete, and pauses on a stale or missing disk version without touching disk or discarding dirty state.
 
 ## Recording
 
@@ -99,8 +111,10 @@ the embedded keymap are skipped and counted.
 delay rows between them, zero timestamps, and no leading or trailing dead air. Times use Rune's
 input arrival time when the host provides it and fall back to the frame clock rounded to
 milliseconds. Applying the take replaces the selected macro's events (dirty) or the draft's
-events (materializing once its trigger exists), so interval chips, START planning, TRIM,
-validation, SAVE, and stale-save checks stay on the existing path with no persistence changes.
+events (materializing once its trigger exists), pushes one undo entry when the events changed,
+and leaves history and the redo branch untouched on cancel. Interval chips, START planning,
+TRIM, validation, SAVE, and stale-save checks stay on the existing path with no persistence
+changes.
 A fresh take is already tight, so TRIM is enabled only for boundary delays or a leading
 timestamp offset. Loading or reloading the workspace, reloading the open profile, or selecting
 another profile or macro invalidates an active take, and the conflict bar is hidden while
@@ -124,7 +138,7 @@ a round-trip test loads, saves, reloads, and compares.
 
 ## Motion
 
-Selection fill and selected-chip borders use Rune's `motion::SNAPPY`. Purpose is state indication on controls used tens of times a day, so the motion is the token spring and nothing else. The recording header pulse is the one continuous animation: a 1.2 s opacity `Cycle` on the red dot, still at full opacity under reduced motion. Chips, toolbar buttons, the key picker, the conflict bar, and playback do not animate on mount or exit; the picker is keyboard-initiated and the conflict bar is a blocking status notice, so both appear at once. Rune snaps spatial travel under reduced motion. The first frame does not animate.
+Selection fill, selected-chip borders, and toolbar button enablement including UNDO and REDO use Rune's `motion::SNAPPY`. Purpose is state indication on controls used tens of times a day, so the motion is the token spring and nothing else. Undo and redo swap the chip strip and dirty state at once without animating the timeline. The recording header pulse is the one continuous animation: a 1.2 s opacity `Cycle` on the red dot, still at full opacity under reduced motion. Chips, toolbar buttons, the key picker, the conflict bar, and playback do not animate on mount or exit; the picker is keyboard-initiated and the conflict bar is a blocking status notice, so both appear at once. The START simulated preview readout is data the user reads, so it appears without motion. Rune snaps spatial travel under reduced motion. The first frame does not animate.
 
 ## CLI
 
@@ -135,4 +149,4 @@ Selection fill and selected-chip borders use Rune's `motion::SNAPPY`. Purpose is
 
 ## Refresh semantics
 
-The daemon reloads profiles in-process on SIGHUP. REVERT calls `Workspace::reload`, which re-reads the directory and drops unsaved edits and conflicts. The conflict bar's `RELOAD` calls `Workspace::reload_open_profile`, which reloads only the open file from disk (or removes it from the workspace if it is gone) and leaves other profiles' dirty edits alone. There is no IPC to the daemon.
+The daemon reloads profiles in-process on SIGHUP. REVERT calls `Workspace::reload`, which re-reads the directory and drops unsaved edits, conflicts, and undo history. The conflict bar's `RELOAD` calls `Workspace::reload_open_profile`, which reloads only the open file from disk (or removes it from the workspace if it is gone), clears that profile's undo history, and leaves other profiles' dirty edits and history alone. A failed reload (unreadable or invalid disk JSON) returns false before mutating, so local edits and history stay intact. There is no IPC to the daemon.

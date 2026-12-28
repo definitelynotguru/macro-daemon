@@ -60,7 +60,12 @@ fn simulated_device_open_error() -> Option<String> {
     std::env::var_os(TEST_DEVICE_OPEN_ERROR_ENV).map(|v| v.to_string_lossy().into_owned())
 }
 
-fn describe_device(json: bool) -> bool {
+struct DevicePreflight {
+    attempt: bool,
+    unavailable_reason: Option<&'static str>,
+}
+
+fn describe_device(json: bool) -> DevicePreflight {
     let path = std::path::Path::new("/dev/uinput");
     let simulated_open_error = simulated_device_open_error();
     let absent = std::env::var_os(TEST_DEVICE_ABSENT_ENV).is_some()
@@ -73,7 +78,10 @@ fn describe_device(json: bool) -> bool {
             println!("device preflight: /dev/uinput does not exist on this machine");
             println!("engine level still runs below; device level needs the real node");
         }
-        return false;
+        return DevicePreflight {
+            attempt: false,
+            unavailable_reason: Some("/dev/uinput does not exist on this machine"),
+        };
     }
     if simulated_open_error.is_some() {
         if json {
@@ -81,7 +89,10 @@ fn describe_device(json: bool) -> bool {
         } else {
             println!("device preflight: /dev/uinput present but not writable");
         }
-        return true;
+        return DevicePreflight {
+            attempt: true,
+            unavailable_reason: None,
+        };
     }
     let writable = std::fs::OpenOptions::new().write(true).open(path).is_ok();
     if json {
@@ -91,7 +102,10 @@ fn describe_device(json: bool) -> bool {
     } else {
         println!("device preflight: /dev/uinput present but not writable");
     }
-    writable
+    DevicePreflight {
+        attempt: writable,
+        unavailable_reason: (!writable).then_some("/dev/uinput present but not writable"),
+    }
 }
 
 fn open_device() -> Result<UinputInjector> {
@@ -203,9 +217,9 @@ fn run(cli: &Cli) -> Result<(), Failure> {
     }
 
     let keymap = Keymap::load_embedded().map_err(|err| Failure::new("measurement_failed", err))?;
-    let device_present = describe_device(cli.json);
+    let preflight = describe_device(cli.json);
     if cli.device {
-        if device_present {
+        if preflight.attempt {
             device_level(&keymap, cli.hold_ms, iters, cli.json)?;
         } else if cli.json {
             eprintln!("--device given but /dev/uinput is absent or not writable; device-level run skipped");
@@ -225,6 +239,19 @@ fn run(cli: &Cli) -> Result<(), Failure> {
     let s = stats::Stats::new(&holds);
     let pass = (s.median - target).abs() <= tolerance;
     if cli.json {
+        let device_level = if !cli.device {
+            serde_json::json!({"status": "not_requested"})
+        } else if preflight.attempt {
+            serde_json::json!({
+                "status": "injected_without_readback",
+                "note": "device probe injected through /dev/uinput; automated readback is not wired",
+            })
+        } else {
+            serde_json::json!({
+                "status": "unavailable",
+                "reason": preflight.unavailable_reason.unwrap_or("device unavailable"),
+            })
+        };
         println!(
             "{}",
             serde_json::json!({
@@ -234,6 +261,8 @@ fn run(cli: &Cli) -> Result<(), Failure> {
                 "iters": holds.len(),
                 "injector": "engine-level: MockInjector behind TimestampingInjector",
                 "level": "engine",
+                "pass_basis": "engine-level median hold; no device readback is scored",
+                "device_level": device_level,
                 "stats": {
                     "min_ms": round3(s.min),
                     "median_ms": round3(s.median),
