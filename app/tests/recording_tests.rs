@@ -490,6 +490,48 @@ fn repeats_and_unsupported_keys_do_not_enter_the_take() {
 }
 
 #[test]
+fn recorded_take_respects_stale_save_conflict_and_overwrite() {
+    let (_tmp, dir) = fixture(SEQ_EVENTS);
+    let mut rt = runtime_for(&dir);
+    click(&mut rt, "record");
+    send_key(&mut rt, PhysicalKeyCode::KeyE, true, 0.0);
+    send_key(&mut rt, PhysicalKeyCode::KeyE, false, 0.25);
+    click(&mut rt, "stop-recording");
+    assert!(rt.state.dirty());
+
+    let external = hold_profile(SEQ_EVENTS).replace("400", "300");
+    std::fs::write(dir.join("hold.json"), &external).unwrap();
+    click(&mut rt, "save");
+    assert!(rt.state.save_conflict().is_some(), "{}", status_text(&rt));
+    assert_eq!(
+        std::fs::read_to_string(dir.join("hold.json")).unwrap(),
+        external
+    );
+    assert_eq!(
+        rt.state.selected().unwrap().events,
+        vec![
+            MacroEvent::key(8, true),
+            MacroEvent::delay(250),
+            MacroEvent::key(8, false),
+        ]
+    );
+
+    click(&mut rt, "conflict-overwrite");
+    assert!(rt.state.save_conflict().is_none());
+    let saved: ProfileFile =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("hold.json")).unwrap()).unwrap();
+    saved.validate().unwrap();
+    assert_eq!(
+        saved.macro_by_id("m-hold").unwrap().events,
+        vec![
+            MacroEvent::key(8, true),
+            MacroEvent::delay(250),
+            MacroEvent::key(8, false),
+        ]
+    );
+}
+
+#[test]
 fn physical_keys_outside_recording_are_not_captured() {
     let (_tmp, dir) = fixture(SEQ_EVENTS);
     let original = load_workspace(&dir).selected().unwrap().events.clone();
