@@ -1,4 +1,5 @@
 //! Typed chord and tap-hold trigger semantics, boundaries, repeats, and runtime integration.
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 
 use anyhow::Result;
@@ -924,4 +925,147 @@ fn key_targets_inject_through_the_shared_device_and_release_cleanly() {
             MockEvent::Sync
         ]
     );
+}
+
+fn mouse_sample(button: u16, pressed: bool) -> InputSample {
+    InputSample {
+        page: 0,
+        hid_code: button,
+        trigger_type: 13,
+        pressed,
+        direction: 1,
+    }
+}
+
+#[test]
+fn mouse_button_chords_and_tap_hold_match_type_13_samples() {
+    let mut tap = tap_hold_binding(
+        "b-mouse-tap",
+        7,
+        100,
+        key_obj(HID_ESC),
+        key_obj(HID_LEFTCTRL),
+    );
+    tap["trigger_data"]["page"] = json!(0);
+    tap["trigger_data"]["type"] = json!(0);
+    let chord = json!({
+        "kind": "chord",
+        "keys": [
+            {"hidCode": HID_A, "page": 1, "type": 2},
+            {"hidCode": 6, "page": 0, "type": 0}
+        ],
+        "timeout_ms": 50
+    });
+    let profile = profile_json(
+        json!([
+            macro_json("m-chord", key_events(8)),
+            macro_json("m-tap", key_events(9))
+        ]),
+        json!([binding_json("b-chord", "m-chord", chord), tap]),
+    );
+    let mut resolver = resolver_for(&profile, 0);
+    assert_eq!(press(&mut resolver, HID_A, 0), vec![]);
+    assert_eq!(resolver.handle(&mouse_sample(6, true), 10), vec![fire(0)]);
+    assert_eq!(
+        resolver.handle(&mouse_sample(6, false), 20),
+        vec![release_binding(0)]
+    );
+    assert_eq!(release(&mut resolver, HID_A, 25), vec![]);
+
+    assert_eq!(resolver.handle(&mouse_sample(7, true), 100), vec![]);
+    assert_eq!(
+        resolver.handle(&mouse_sample(7, false), 150),
+        vec![TriggerAction::TapKey {
+            binding_index: 1,
+            key: key_target(HID_ESC),
+        }]
+    );
+    assert_eq!(resolver.handle(&mouse_sample(7, true), 200), vec![]);
+    assert_eq!(
+        resolver.advance(300),
+        vec![TriggerAction::HoldKeyDown {
+            binding_index: 1,
+            key: key_target(HID_LEFTCTRL),
+        }]
+    );
+    assert_eq!(
+        resolver.handle(&mouse_sample(7, false), 320),
+        vec![TriggerAction::HoldKeyUp {
+            binding_index: 1,
+            key: key_target(HID_LEFTCTRL),
+        }]
+    );
+}
+
+#[test]
+fn mouse_button_targets_inject_press_release_and_sync() {
+    let keymap = Keymap::load_embedded().unwrap();
+    let target = TriggerKey {
+        hid_code: 1,
+        page: 0,
+        trigger_type: 0,
+        direction: 1,
+    };
+    let button = macro_daemon::keymap::mouse_button_code(1).unwrap();
+    let (recorder, events) = RecordingInjector::new();
+    let injector = Arc::new(SharedInjector::new(Box::new(recorder)));
+    assert!(trigger::emit_key_target(&injector, &keymap, &target, true));
+    assert!(trigger::emit_key_target(&injector, &keymap, &target, false));
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            MockEvent::Button {
+                code: button,
+                pressed: true
+            },
+            MockEvent::Sync,
+            MockEvent::Button {
+                code: button,
+                pressed: false
+            },
+            MockEvent::Sync
+        ]
+    );
+}
+
+#[test]
+fn trace_shows_tap_hold_target_macro_playback_as_play_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let profiles = tmp.path().join("profiles");
+    std::fs::create_dir_all(&profiles).unwrap();
+    let profile = profile_json(
+        json!([macro_json("m-hold", key_events(HID_ESC))]),
+        json!([{
+            "type": "customAction",
+            "id": "b-caps",
+            "trigger_data": {
+                "kind": "tap_hold",
+                "hidCode": HID_CAPSLOCK,
+                "page": 1,
+                "type": 2,
+                "tapping_term_ms": 400,
+                "tap": {"macro_id": "m-hold"},
+                "hold": {"macro_id": "m-hold"}
+            },
+            "playback_options_data": {"type": 1, "num_repeat": 3, "repeat_delay": 15}
+        }]),
+    );
+    std::fs::write(profiles.join("default.json"), profile.to_string()).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_macro-daemon"))
+        .arg("--profiles")
+        .arg(&profiles)
+        .arg("--trace")
+        .arg("default:m-hold")
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "trace failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert!(text.contains("playback: playOnce"), "{text}");
+    assert!(text.contains("runs=1"), "{text}");
+    assert!(!text.contains("runs=3"), "{text}");
 }

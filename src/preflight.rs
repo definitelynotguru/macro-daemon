@@ -634,8 +634,19 @@ pub fn parse_profile_shape(text: &str, fallback_name: Option<&str>) -> Result<Pr
     Ok(file)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyUse {
+    Trigger,
+    Target,
+}
+
 /// Semantic findings for a typed profile: schema version, macro ids, macro references.
-fn check_semantic_trigger_key(key: &TriggerKey, base: &str, findings: &mut Vec<Finding>) {
+fn check_semantic_trigger_key(
+    key: &TriggerKey,
+    base: &str,
+    key_use: KeyUse,
+    findings: &mut Vec<Finding>,
+) {
     if !matches!(key.trigger_type, 0 | 2 | 13) {
         findings.push(Finding {
             path: format!("{base}.type"),
@@ -659,7 +670,15 @@ fn check_semantic_trigger_key(key: &TriggerKey, base: &str, findings: &mut Vec<F
     }
     match key.trigger_type {
         2 => {
-            if key.page == 0 {
+            if key_use == KeyUse::Trigger && key.page != 1 {
+                findings.push(Finding {
+                    path: format!("{base}.page"),
+                    message: "keyboard trigger key requires page 1".into(),
+                    suggestion:
+                        "set page to 1; page 12 consumer keys are only valid as injection targets"
+                            .into(),
+                });
+            } else if key_use == KeyUse::Target && key.page == 0 {
                 findings.push(Finding {
                     path: format!("{base}.page"),
                     message: "keyboard key requires a HID usage page".into(),
@@ -780,7 +799,12 @@ pub fn profile_findings(file: &ProfileFile) -> Vec<Finding> {
                 }
                 let mut seen_keys: BTreeMap<(u8, u16), usize> = BTreeMap::new();
                 for (j, key) in chord.keys.iter().enumerate() {
-                    check_semantic_trigger_key(key, &format!("{base}.keys[{j}]"), &mut findings);
+                    check_semantic_trigger_key(
+                        key,
+                        &format!("{base}.keys[{j}]"),
+                        KeyUse::Trigger,
+                        &mut findings,
+                    );
                     let id = (key.page, key.hid_code);
                     if let Some(first) = seen_keys.get(&id) {
                         findings.push(Finding {
@@ -818,7 +842,7 @@ pub fn profile_findings(file: &ProfileFile) -> Vec<Finding> {
                     });
                 }
                 let key = tap_hold.key();
-                check_semantic_trigger_key(&key, &base, &mut findings);
+                check_semantic_trigger_key(&key, &base, KeyUse::Trigger, &mut findings);
                 let id = (key.page, key.hid_code);
                 if let Some(first) = tap_keys.get(&id) {
                     findings.push(Finding {
@@ -847,6 +871,7 @@ pub fn profile_findings(file: &ProfileFile) -> Vec<Finding> {
                         TriggerTarget::Key(key) => check_semantic_trigger_key(
                             key,
                             &format!("{base}.{name}"),
+                            KeyUse::Target,
                             &mut findings,
                         ),
                         TriggerTarget::Macro(target) => {

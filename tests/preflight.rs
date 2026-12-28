@@ -870,7 +870,8 @@ fn mcp_validate_and_bind_hold_use_shared_preflight() {
     );
     assert_eq!(result["isError"], true, "{result}");
     let text = tool_text(&result);
-    assert!(text.contains("conflicts with tap_hold trigger"), "{text}");
+    assert!(text.contains("binding `b-caps`"), "{text}");
+    assert!(text.contains("replace:true"), "{text}");
     assert_eq!(
         std::fs::read(&tap_hold_file).unwrap(),
         tap_hold_before,
@@ -1052,4 +1053,53 @@ fn bind_hold_previews_and_repairs_dangling_target_without_weakening_neighbours()
         bytes,
         "a rejected write leaves every profile byte-identical"
     );
+}
+
+#[test]
+fn keyboard_trigger_keys_require_page_one_but_targets_allow_page_twelve() {
+    let mut chord = base_profile();
+    chord["bindings"][0]["trigger_data"] = json!({
+        "kind": "chord",
+        "keys": [
+            {"hidCode": 4, "page": 12, "type": 2},
+            {"hidCode": 25, "page": 1, "type": 2}
+        ],
+        "timeout_ms": 50
+    });
+    let err = preflight::parse_profile(&chord.to_string())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("bindings[0].trigger_data.keys[0].page"),
+        "{err}"
+    );
+    assert!(
+        err.contains("keyboard trigger key requires page 1"),
+        "{err}"
+    );
+
+    let mut tap_hold = base_profile();
+    tap_hold["bindings"][0] = tap_hold_binding(
+        "b-caps",
+        json!({"hidCode": 41, "page": 1, "type": 2}),
+        json!({"hidCode": 224, "page": 1, "type": 2}),
+    );
+    tap_hold["bindings"][0]["trigger_data"]["page"] = json!(12);
+    let err = preflight::parse_profile(&tap_hold.to_string())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("bindings[0].trigger_data.page"), "{err}");
+    assert!(
+        err.contains("keyboard trigger key requires page 1"),
+        "{err}"
+    );
+
+    let mut target = base_profile();
+    target["bindings"][0] = tap_hold_binding(
+        "b-caps",
+        json!({"hidCode": 48, "page": 12, "type": 2}),
+        json!({"hidCode": 224, "page": 1, "type": 2}),
+    );
+    preflight::parse_profile(&target.to_string())
+        .expect("consumer-page keyboard injection targets remain valid");
 }

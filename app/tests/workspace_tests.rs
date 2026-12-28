@@ -2141,3 +2141,60 @@ fn save_breaks_a_stale_profile_lock() {
     assert_eq!(saved.macro_by_id("m-1").unwrap().events[2].extra_data, 250);
     assert!(!lock_path.exists());
 }
+
+#[test]
+fn tap_hold_target_macro_displays_trigger_and_blocks_trigger_replacement() {
+    let mut file = sample_file();
+    file.macros.push(Macro {
+        id: "m-target".to_string(),
+        name: "target".to_string(),
+        events: vec![MacroEvent::key(41, true), MacroEvent::key(41, false)],
+        recording_options: None,
+        cloud_last_updated_at: String::new(),
+        is_deleted: 0,
+        is_new: 0,
+    });
+    file.bindings[0] = Binding {
+        binding_type: binding_types::CUSTOM_ACTION.to_string(),
+        id: Some("b-caps".to_string()),
+        config_id: None,
+        macro_id: None,
+        trigger_data: serde_json::from_str(
+            r#"{"kind":"tap_hold","hidCode":57,"page":1,"type":2,"tapping_term_ms":400,"tap":{"macro_id":"m-target"},"hold":{"hidCode":224,"page":1,"type":2}}"#,
+        )
+        .unwrap(),
+        playback_options_data: PlaybackOptions::default(),
+        os_macro_type: String::new(),
+        transparent_macro_data: None,
+        is_passthrough: false,
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("profiles");
+    write_profile(&dir, "sample.json", &file);
+    let mut ws = Workspace::new();
+    ws.load_dir(&dir);
+    ws.select_profile("sample.json");
+    ws.select_macro("m-target");
+
+    assert!(ws.selected_binding().is_some());
+    assert_eq!(
+        human_trigger(&ws.selected_trigger().unwrap(), &ws.keymap),
+        "Caps Lock (tap-hold 400ms)"
+    );
+    assert!(!ws.begin_picker(PickerKind::Trigger));
+    assert!(status_text(&ws).contains("not editable"));
+    assert!(!ws.choose_trigger(92));
+    assert!(status_text(&ws).contains("not editable"));
+    assert!(matches!(
+        ws.selected_trigger().unwrap(),
+        TriggerData::TapHold(_)
+    ));
+    assert!(!ws.dirty());
+
+    ws.set_direction("m-target", -1);
+    assert!(ws.dirty());
+    assert_eq!(
+        ws.selected_binding().unwrap().playback_options_data.direction,
+        -1
+    );
+}

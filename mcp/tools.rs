@@ -813,10 +813,16 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 }
 
 fn same_trigger(binding: &Binding, trigger: &ResolvedKey) -> bool {
-    let TriggerData::Key(key) = &binding.trigger_data else {
-        return false;
-    };
-    key.hid_code == trigger.hid_usage && key.page == trigger.page && key.direction == 1
+    match &binding.trigger_data {
+        TriggerData::Key(key) => {
+            key.hid_code == trigger.hid_usage && key.page == trigger.page && key.direction == 1
+        }
+        TriggerData::TapHold(tap_hold) => {
+            let key = tap_hold.key();
+            key.hid_code == trigger.hid_usage && key.page == trigger.page && key.direction == 1
+        }
+        TriggerData::Chord(_) => false,
+    }
 }
 
 fn profile_path(dir: &Path, name: &str) -> Result<PathBuf> {

@@ -320,7 +320,7 @@ impl Workspace {
         let doc = self.open()?;
         let id = self.selected_macro.as_ref()?;
         doc.file.bindings.iter().find(|b| {
-            b.macro_id.as_deref() == Some(id.as_str())
+            b.references_macro(id.as_str())
                 && b.binding_type == macro_daemon::config::binding_types::CUSTOM_ACTION
         })
     }
@@ -482,9 +482,17 @@ impl Workspace {
                     self.status = Status::Error("no macro selected".to_string());
                     return false;
                 }
-                if self.draft.is_none() && self.selected_binding().is_none() {
-                    self.status = Status::Error("selected macro has no binding".to_string());
-                    return false;
+                if self.draft.is_none() {
+                    let Some(binding) = self.selected_binding() else {
+                        self.status = Status::Error("selected macro has no binding".to_string());
+                        return false;
+                    };
+                    if binding.trigger_data.as_key().is_none() {
+                        self.status = Status::Error(
+                            "chord and tap-hold triggers are not editable in the studio".to_string(),
+                        );
+                        return false;
+                    }
                 }
             }
             PickerKind::AddPress | PickerKind::AddRelease => {
@@ -552,8 +560,14 @@ impl Workspace {
             self.status = Status::Error("no macro selected".to_string());
             return false;
         };
-        if self.selected_binding().is_none() {
+        let Some(binding) = self.selected_binding() else {
             self.status = Status::Error("selected macro has no binding".to_string());
+            return false;
+        };
+        if binding.trigger_data.as_key().is_none() {
+            self.status = Status::Error(
+                "chord and tap-hold triggers are not editable in the studio".to_string(),
+            );
             return false;
         }
         self.set_trigger(&id, |trigger_data| {
@@ -937,6 +951,19 @@ impl Workspace {
         id: &str,
         apply: impl FnOnce(&mut macro_daemon::config::TriggerData),
     ) {
+        let non_key_binding = self.open().is_some_and(|doc| {
+            doc.file.bindings.iter().any(|b| {
+                b.binding_type == macro_daemon::config::binding_types::CUSTOM_ACTION
+                    && b.references_macro(id)
+                    && b.trigger_data.as_key().is_none()
+            })
+        });
+        if non_key_binding {
+            self.status = Status::Error(
+                "chord and tap-hold triggers are not editable in the studio".to_string(),
+            );
+            return;
+        }
         self.mutate_binding(id, |b| apply(&mut b.trigger_data));
     }
 
@@ -953,7 +980,7 @@ impl Workspace {
             return;
         };
         let Some(binding) = doc.file.bindings.iter_mut().find(|b| {
-            b.macro_id.as_deref() == Some(id)
+            b.references_macro(id)
                 && b.binding_type == macro_daemon::config::binding_types::CUSTOM_ACTION
         }) else {
             return;

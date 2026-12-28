@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
 use std::thread;
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use evdev::{Device, EventType as EvType};
@@ -32,6 +33,12 @@ pub struct InputSample {
     pub trigger_type: u8,
     pub pressed: bool,
     pub direction: i8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimedSample {
+    pub sample: InputSample,
+    pub at: Instant,
 }
 
 impl InputSample {
@@ -134,7 +141,7 @@ pub fn normalize(ev: &evdev::InputEvent, km: &Keymap) -> Option<InputSample> {
 }
 
 /// Open a device, optionally grab it, and stream samples to `tx` until the device disappears.
-pub fn spawn_reader(path: PathBuf, grab: bool, km: Keymap, tx: Sender<InputSample>) -> Result<()> {
+pub fn spawn_reader(path: PathBuf, grab: bool, km: Keymap, tx: Sender<TimedSample>) -> Result<()> {
     let mut dev =
         Device::open(&path).with_context(|| format!("opening input device {}", path.display()))?;
     let name = dev.name().unwrap_or("<unnamed>").to_string();
@@ -154,7 +161,11 @@ pub fn spawn_reader(path: PathBuf, grab: bool, km: Keymap, tx: Sender<InputSampl
                     Ok(events) => {
                         for ev in events {
                             if let Some(sample) = normalize(&ev, &km) {
-                                if tx.send(sample).is_err() {
+                                let timed = TimedSample {
+                                    sample,
+                                    at: Instant::now(),
+                                };
+                                if tx.send(timed).is_err() {
                                     return; // daemon shutting down
                                 }
                             }

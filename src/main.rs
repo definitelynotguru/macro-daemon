@@ -23,7 +23,7 @@ use macro_daemon::preflight;
 use macro_daemon::readiness;
 use macro_daemon::resolver::{TriggerAction, TriggerPlan, TriggerResolver};
 use macro_daemon::runtime::{ConfigSource, RuntimeState};
-use macro_daemon::trigger::{self, InputSample};
+use macro_daemon::trigger::{self};
 
 const MAX_CONCURRENT_MACROS: usize = 4;
 
@@ -350,7 +350,7 @@ fn trace_macro(_cfg: &DaemonConfig, profiles: &ProfileSet, spec: &str) -> Result
     let binding = prof
         .bindings
         .iter()
-        .find(|b| b.references_macro(macro_id))
+        .find(|b| b.macro_id.as_deref() == Some(macro_id))
         .cloned()
         .unwrap_or_else(|| Binding {
             binding_type: binding_types::CUSTOM_ACTION.into(),
@@ -515,6 +515,37 @@ fn signed_tiny(v: u32) -> i32 {
 // Daemon
 // ---------------------------------------------------------------------------
 
+enum TriggerStep {
+    Actions(Vec<TriggerAction>),
+    Sample(trigger::TimedSample),
+    Wait(Duration),
+    Disconnected,
+}
+
+fn next_trigger_step(
+    rx: &std::sync::mpsc::Receiver<trigger::TimedSample>,
+    triggers: &mut TriggerResolver,
+    wall_ms: u64,
+    logical_ms: &mut u64,
+) -> TriggerStep {
+    match rx.try_recv() {
+        Ok(sample) => return TriggerStep::Sample(sample),
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => return TriggerStep::Disconnected,
+        Err(std::sync::mpsc::TryRecvError::Empty) => {}
+    }
+    if let Some(deadline) = triggers.next_deadline_ms() {
+        let now = wall_ms.max(*logical_ms);
+        if deadline <= now {
+            *logical_ms = now;
+            return TriggerStep::Actions(triggers.advance(now));
+        }
+        let wait =
+            Duration::from_millis(deadline.saturating_sub(wall_ms)).min(Duration::from_millis(50));
+        return TriggerStep::Wait(wait);
+    }
+    TriggerStep::Wait(Duration::from_millis(50))
+}
+
 fn daemon(
     cfg: DaemonConfig,
     profiles: ProfileSet,
@@ -601,7 +632,7 @@ fn daemon(
     apprule::spawn_watcher(focus_poll_ms.clone(), focus_wake_rx, focus_tx, stop.clone());
 
     // Trigger readers.
-    let (tx, rx) = std::sync::mpsc::channel::<InputSample>();
+    let (tx, rx) = std::sync::mpsc::channel::<trigger::TimedSample>();
     for dev in &devices {
         trigger::spawn_reader(dev.clone(), runtime.cfg.grab, (*keymap).clone(), tx.clone())?;
     }
@@ -609,6 +640,7 @@ fn daemon(
 
     tracing::info!("running (SIGHUP reloads profiles, Ctrl-C stops)");
     let now_ms = || started.elapsed().as_millis() as u64;
+    let mut logical_ms = 0u64;
 
     loop {
         if stop.load(Ordering::Relaxed) {
@@ -685,34 +717,32 @@ fn daemon(
             }
         }
 
-        if let Some(deadline) = triggers.next_deadline_ms() {
-            if deadline <= now_ms() {
-                let actions = triggers.advance(now_ms());
+        let timed = match next_trigger_step(&rx, &mut triggers, now_ms(), &mut logical_ms) {
+            TriggerStep::Actions(actions) => {
                 apply_actions(
                     &actions, &triggers, &runtime, &keymap, &injector, &inflight, &held, &toggles,
                     &runs, &next_run, &holds,
                 );
                 continue;
             }
-        }
-
-        let wait = match triggers.next_deadline_ms() {
-            Some(deadline) => Duration::from_millis(deadline.saturating_sub(now_ms()))
-                .min(Duration::from_millis(50)),
-            None => Duration::from_millis(50),
+            TriggerStep::Wait(wait) => match rx.recv_timeout(wait) {
+                Ok(timed) => timed,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    let now = now_ms().max(logical_ms);
+                    logical_ms = now;
+                    let actions = triggers.advance(now);
+                    apply_actions(
+                        &actions, &triggers, &runtime, &keymap, &injector, &inflight, &held,
+                        &toggles, &runs, &next_run, &holds,
+                    );
+                    continue;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            },
+            TriggerStep::Sample(timed) => timed,
+            TriggerStep::Disconnected => break,
         };
-        let sample = match rx.recv_timeout(wait) {
-            Ok(s) => s,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                let actions = triggers.advance(now_ms());
-                apply_actions(
-                    &actions, &triggers, &runtime, &keymap, &injector, &inflight, &held, &toggles,
-                    &runs, &next_run, &holds,
-                );
-                continue;
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-        };
+        let sample = timed.sample;
 
         if let Some((page, hid)) = runtime.hotkey {
             if sample.is_hotkey(page, hid) {
@@ -735,7 +765,10 @@ fn daemon(
             continue;
         }
 
-        let actions = triggers.handle(&sample, now_ms());
+        let sample_ms =
+            (timed.at.saturating_duration_since(started).as_millis() as u64).max(logical_ms);
+        logical_ms = sample_ms;
+        let actions = triggers.handle(&sample, sample_ms);
         apply_actions(
             &actions, &triggers, &runtime, &keymap, &injector, &inflight, &held, &toggles, &runs,
             &next_run, &holds,
@@ -2300,6 +2333,175 @@ mod tests {
                 .count(),
             1
         );
+        assert!(holds.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn queued_release_before_deadline_taps_instead_of_holding() {
+        let tap_hold = macro_daemon::config::TapHoldTrigger::new(
+            macro_daemon::config::TriggerKey::key(57),
+            400,
+            TriggerTarget::Key(macro_daemon::config::TriggerKey::key(41)),
+            TriggerTarget::Key(macro_daemon::config::TriggerKey::key(224)),
+        );
+        let binding = Binding {
+            binding_type: binding_types::CUSTOM_ACTION.to_string(),
+            id: Some("b-caps".to_string()),
+            config_id: None,
+            macro_id: None,
+            trigger_data: TriggerData::TapHold(tap_hold),
+            playback_options_data: PlaybackOptions::default(),
+            os_macro_type: String::new(),
+            transparent_macro_data: None,
+            is_passthrough: false,
+        };
+        let mut resolver = TriggerResolver::new(TriggerPlan::from_bindings(&[binding], 0));
+        let press = trigger::InputSample {
+            page: 1,
+            hid_code: 57,
+            trigger_type: 2,
+            pressed: true,
+            direction: 1,
+        };
+        let release = trigger::InputSample {
+            pressed: false,
+            ..press
+        };
+        assert!(resolver.handle(&press, 0).is_empty());
+
+        let started = Instant::now();
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(trigger::TimedSample {
+            sample: release,
+            at: started + Duration::from_millis(399),
+        })
+        .unwrap();
+        let mut logical_ms = 0u64;
+        let timed = match next_trigger_step(&rx, &mut resolver, 403, &mut logical_ms) {
+            TriggerStep::Sample(timed) => timed,
+            _ => panic!("queued release must be processed before the 400 ms deadline"),
+        };
+        let sample_ms =
+            (timed.at.saturating_duration_since(started).as_millis() as u64).max(logical_ms);
+        assert!(sample_ms < 400);
+        let actions = resolver.handle(&timed.sample, sample_ms);
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                TriggerAction::TapKey { key, .. } if key.hid_code == 41
+            )),
+            "expected a tap, got {actions:?}"
+        );
+    }
+
+    #[test]
+    fn execute_trigger_actions_dispatches_tap_and_hold_macro_targets() {
+        let fixture = FireFixture::new();
+        let profile = macro_daemon::preflight::parse_profile(
+            &serde_json::json!({
+                "version": 1,
+                "profile": {"name": "targets", "apps": []},
+                "macros": [
+                    {
+                        "id": "m-tap", "name": "tap",
+                        "events": [
+                            {"type": 2, "page": 1, "code": 41, "extraData": 1, "timestamp": 0},
+                            {"type": 2, "page": 1, "code": 41, "extraData": 0, "timestamp": 0}
+                        ]
+                    },
+                    {
+                        "id": "m-hold", "name": "hold",
+                        "events": [
+                            {"type": 2, "page": 1, "code": 224, "extraData": 1, "timestamp": 0}
+                        ]
+                    }
+                ],
+                "bindings": [{
+                    "type": "customAction",
+                    "id": "b-caps",
+                    "trigger_data": {
+                        "kind": "tap_hold", "hidCode": 57, "page": 1, "type": 2,
+                        "tapping_term_ms": 400,
+                        "tap": {"macro_id": "m-tap"},
+                        "hold": {"macro_id": "m-hold"}
+                    },
+                    "playback_options_data": {"type": 0, "num_repeat": 1, "repeat_delay": 15}
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let plan = TriggerPlan::from_profile(Some(&profile), 0);
+        let holds: HoldRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let esc = fixture.keymap.lookup(1, 41).unwrap().evdev;
+        let ctrl = fixture.keymap.lookup(1, 224).unwrap().evdev;
+
+        execute_trigger_actions(
+            &[TriggerAction::TapMacro {
+                binding_index: 0,
+                macro_id: "m-tap".to_string(),
+            }],
+            &plan,
+            Some(&profile),
+            &fixture.cfg,
+            &fixture.keymap,
+            &fixture.injector,
+            &fixture.inflight,
+            &fixture.held,
+            &fixture.toggles,
+            &fixture.runs,
+            &fixture.next_run,
+            &holds,
+        );
+        fixture.wait_for_idle(Duration::from_secs(2));
+        let keys: Vec<(i32, bool)> = fixture
+            .recorder
+            .events()
+            .into_iter()
+            .filter_map(|(_, event)| match event {
+                MockEvent::Key { code, pressed } => Some((code, pressed)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(keys, vec![(esc, true), (esc, false)]);
+
+        execute_trigger_actions(
+            &[TriggerAction::HoldMacroStart {
+                binding_index: 0,
+                macro_id: "m-hold".to_string(),
+            }],
+            &plan,
+            Some(&profile),
+            &fixture.cfg,
+            &fixture.keymap,
+            &fixture.injector,
+            &fixture.inflight,
+            &fixture.held,
+            &fixture.toggles,
+            &fixture.runs,
+            &fixture.next_run,
+            &holds,
+        );
+        fixture.recorder.wait_for_down(ctrl, Duration::from_secs(2));
+        fixture.wait_for_idle(Duration::from_secs(2));
+        assert_eq!(fixture.recorder.down_keys(), vec![ctrl]);
+        assert!(!holds.lock().unwrap().is_empty());
+
+        execute_trigger_actions(
+            &[TriggerAction::HoldMacroStop { binding_index: 0 }],
+            &plan,
+            Some(&profile),
+            &fixture.cfg,
+            &fixture.keymap,
+            &fixture.injector,
+            &fixture.inflight,
+            &fixture.held,
+            &fixture.toggles,
+            &fixture.runs,
+            &fixture.next_run,
+            &holds,
+        );
+        assert!(fixture.recorder.down_keys().is_empty());
         assert!(holds.lock().unwrap().is_empty());
     }
 }
