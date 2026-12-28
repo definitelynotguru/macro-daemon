@@ -1,6 +1,6 @@
 # macro-daemon
 
-![Macro Editor. double-tap-f5 is selected, the delay chip reads 120 ms, and the bar shows CLEAR, START, record, REVERT, and SAVE.](app/screenshots/main-window.png)
+![Macro Editor. double-tap-f5 is selected, the delay chip reads 120 ms, the toolbar shows UNDO and REDO dimmed beside the edit tools, and the bar shows CLEAR, START, record, REVERT, and SAVE.](app/screenshots/main-window.png)
 
 A vendor-neutral macro daemon for Linux. It replays macro semantics recovered from a commercial peripheral suite. Those are the event schema, the pacing model, the repeat rules, and the HID key-code space. Triggers come from `evdev`. Injection goes through `uinput`. The original engine is onboard-only. Every play ends in a firmware deploy, and the shipped product has no input-injection API at all. See `MACRO_SPEC.md` §B.5. This is not a port of their runtime. It is a reimplementation of their data model and timing, with the device replaced by a virtual one. The notes are in [DESIGN.md](DESIGN.md). The editor is a Rune app in the SteelSeries Macro Editor style. The engine can hold a key for 400 ms. `macro-mcp` authors that hold over stdio.
 
@@ -26,6 +26,7 @@ The center holds the trigger button, the event toolbar, and one strip of chips. 
 2. Add events. **+ PRESS** and **+ RELEASE** append a key press or release after you pick its key. **+ DELAY** inserts a 100 ms delay after the selected event, or at the end when no event is selected.
 3. Edit timing. Click a delay or gap chip, type the milliseconds, and press Enter. The edit shifts later timestamps consistently.
 4. Select, reorder, and delete. Click a chip to select it, then use **MOVE LEFT**, **MOVE RIGHT**, or **DELETE**. Moving an event in a timestamped macro carries its preceding gap; deleting keeps the other events' times.
+5. Undo and redo. **UNDO** and **REDO** in the event toolbar step backward and forward through manual timeline edits for the selected macro: inserting, deleting, moving, **TRIM**, **CLEAR**, interval edits, and a kept recorded take. History is scoped per macro and per profile while the editor stays open, so switching macros keeps each macro's own stack. A new edit after an undo drops the redo branch, and **UNDO** or **REDO** dims when nothing is available. Ctrl+Z (Cmd+Z on macOS), Ctrl+Shift+Z (Cmd+Shift+Z), and Ctrl+Y or Cmd+Y redo outside text fields. Dirty state follows the saved version: undoing back to it dims **REVERT**, while undoing below it or redoing past it keeps **REVERT** active. **SAVE** and **OVERWRITE** keep history; **RELOAD**, **REVERT**, and a conflict **RELOAD** clear the loaded profile's history.
 
 To build the Numpad 4 to E 400 ms hold without editing JSON, start with **+ NEW**: set the trigger to **Keypad 4**, **+ PRESS** E, **+ DELAY**, click the delay chip and enter `400`, **+ RELEASE** E, **START**, then **SAVE**. Reopen the profile and **START** reports `2 injected, 400 planned ms`. A zero-gap press and release works the same way: select the press and use **+ DELAY** to open a gap between press and release, even after a timestamp-only hold collapses to zero.
 
@@ -39,13 +40,13 @@ Each captured press and release becomes a key event, and the measured pause betw
 
 ![Recording panel. RECORDING with elapsed time, the focused-window-only badge, a Leftshift press chip, a 400 ms pause, a Leftshift release chip, and Cancel and Stop buttons.](app/screenshots/recording.png)
 
-A kept take replaces the selected macro's events and marks the profile dirty, or fills the open draft. It then reuses the normal editor: click a delay chip to change a measured interval, click **START** to play it, and click **SAVE** to validate and write it. **TRIM** removes leading and trailing delay rows and any leading timestamp offset, so the macro starts at its first event. It is dim when there is nothing to trim.
+A kept take replaces the selected macro's events and marks the profile dirty, or fills the open draft. It is one undoable timeline edit: **UNDO** restores the events from before the take and **REDO** reapplies it. **CANCEL**, or a take that captures nothing, leaves the history alone; while a take runs, **UNDO** and **REDO** are out of view and unavailable. After a kept take, the editor reuses the normal path: click a delay chip to change a measured interval, click **START** to play it, and click **SAVE** to validate and write it. **TRIM** removes leading and trailing delay rows and any leading timestamp offset, so the macro starts at its first event. It is dim when there is nothing to trim.
 
 ![Bottom bar. Circle button, CLEAR, START, record, REVERT, SAVE.](app/screenshots/bottom-bar.png)
 
-The circle button prints the profiles directory. **CLEAR** empties the selected macro's events. **START** plays that macro through `MockInjector` and reports the plan. The red record button starts focused-window recording; while a take runs, the bar shows **RECORDING**, the elapsed time, and a red square stop button instead of CLEAR, START, REVERT, and SAVE. **REVERT** is dim here because the workspace is clean. **SAVE** is orange.
+The circle button prints the profiles directory. **CLEAR** empties the selected macro's events, and is undoable like any other timeline edit. **START** plays that macro through `MockInjector` and reports the plan. The red record button starts focused-window recording; while a take runs, the bar shows **RECORDING**, the elapsed time, and a red square stop button instead of CLEAR, START, REVERT, and SAVE. **REVERT** is dim here because the workspace is clean. **SAVE** is orange.
 
-**SAVE** validates before writing. A file the daemon would reject is never written. Before writing, SAVE compares the open profile against the version it loaded, using the same `.{name}.json.lock` and atomic replace protocol as `macro-mcp`. If another writer changed or removed the file, SAVE pauses, leaves the disk version untouched, and keeps your edits in a conflict bar: **RELOAD** loads the disk version for that profile, and **OVERWRITE** explicitly writes yours over it. A clean file whose disk version changed is blocked too, so SAVE never clobbers an external update. **REVERT** re-reads the directory and discards unsaved edits and conflicts, the same semantics as sending the daemon `SIGHUP`.
+**SAVE** validates before writing. A file the daemon would reject is never written. Before writing, SAVE compares the open profile against the version it loaded, using the same `.{name}.json.lock` and atomic replace protocol as `macro-mcp`. If another writer changed or removed the file, SAVE pauses, leaves the disk version untouched, and keeps your edits in a conflict bar: **RELOAD** loads the disk version for that profile and clears that profile's undo history, and **OVERWRITE** explicitly writes yours over it and keeps history so undo can still step below the saved version. A conflict leaves undo and redo usable on the local edits while the bar is shown; undoing back to the loaded baseline clears dirty state but the bar stays until RELOAD or OVERWRITE. A clean file whose disk version changed is blocked too, so SAVE never clobbers an external update. **REVERT** re-reads the directory and discards unsaved edits, conflicts, undo history, and any draft, the same semantics as sending the daemon `SIGHUP`.
 
 ```bash
 cargo build --workspace          # builds macro-daemon, macro-mcp, and macro-studio
@@ -106,13 +107,13 @@ The opt-in browser receiver example ([docs/browser-hold-example.md](docs/browser
 - **Hot-reload.** `SIGHUP` re-reads `daemon.json` and the profiles directory atomically, then re-evaluates the focused app without waiting for a focus change. Live fields are `profiles_dir`, `default_profile`, `jitter_ms`, `toggle_hotkey`, `focus_poll_ms`, and `debounce_ms`; changing `focus_poll_ms` wakes the focus watcher immediately. `devices` and `grab` are restart-only; the reload log names them when they differ. Any read, parse, semantic, or duplicate-name error logs and keeps the previous working config, profiles, hotkey, and selection. The daemon does not exit on a bad edit. CLI `--profiles` and `-d` overrides persist across reload. If startup read the implicit `./daemon.json`, removing it or leaving it dangling makes reload fail and retain the running settings.
 - **Prompt stop.** Disabling the daemon, a `SIGHUP` reload, a profile switch, and shutdown cancel every active run, including `playOnce` and `repeatNTimes`, during waits. Held keys release in reverse order, stopped runs emit no new presses, and releasing a held trigger stops a while-pressed loop, while toggle loops finish the current pass before the gate closes. An unmatched press at normal completion remains an intentional hold. In the library, `Runner::with_cancel(CancelToken)` is the stop signal, separate from the loop gate, and `RunStats::cancelled` reports a stop.
 - **Self-exclusion.** The daemon's own virtual device is excluded from trigger discovery, so a macro that emits its own trigger key cannot retrigger itself.
-- **Tested without hardware.** 154 tests in the daemon package, including `macro-mcp`, run with no root and no input devices, so CI runs the suite anywhere. `cargo test --workspace` runs all 286.
+- **Tested without hardware.** 163 tests in the daemon package, including `macro-mcp`, run with no root and no input devices, so CI runs the suite anywhere. `cargo test --workspace` runs all 311.
 
 ## Build and install
 
 ```bash
 cargo build --release          # target/release/macro-daemon, macro-mcp, and macro-studio
-cargo test                     # 154 daemon-package tests, including macro-mcp, no root, no devices
+cargo test                     # 163 daemon-package tests, including macro-mcp, no root, no devices
 ```
 
 Rust 1.99 or newer for the workspace (`macro-e2e` sets `rust-version = "1.99"`). Building on Linux needs `libudev-dev`, `libxkbcommon-dev`, and `pkg-config`. Daemon dependencies are `evdev`, `uinput`, `serde`, `serde_json`, `clap`, `anyhow`, `tracing`, `tracing-subscriber`, and `signal-hook`. The `macro-studio` app adds Rune. A windowed run on Linux needs `libxkbcommon-x11-0`. A headless `--snap` run needs a Vulkan driver. On a machine with no GPU, install `mesa-vulkan-drivers` and point `VK_ICD_FILENAMES` at lavapipe. No network calls at run time. The Rune git pin is fetched at build time.
@@ -268,7 +269,7 @@ Both are modelled by one `#[repr(u8)]` enum whose discriminants are the wire val
 
 ## Testing
 
-`cargo test` runs 154 tests in the daemon package, including `macro-mcp`, with no root and no devices. The regression suite pins bugs found by running the daemon, not by reading the spec.
+`cargo test` runs 163 tests in the daemon package, including `macro-mcp`, with no root and no devices. The regression suite pins bugs found by running the daemon, not by reading the spec.
 
 - `readme_worked_example_binds_real_keys`. The README worked example parses and resolves through the keymap, so the F9 trigger is `KEY_F9` and not `KEY_SLASH`.
 - `hotkey_is_matched_in_hid_space_not_evdev_space`. The toggle hotkey resolves in HID usage space, like every other key reference.
@@ -279,7 +280,7 @@ Both are modelled by one `#[repr(u8)]` enum whose discriminants are the wire val
 - `reload_reevaluates_exact_priority_while_focus_stays_fixed`. An exact path rule beats an alphabetically earlier basename rule, and reload reselects the fixed focused app so simulated input hits the new profile on the very next trigger.
 - `cancel_mid_wait_interrupts_every_playback_mode_and_only_cleans_up`. A stop during a wait releases held keys and emits no later press in every playback mode. Daemon disable, reload, profile switch, shutdown, and trigger release use the same stop path.
 
-The harness package carries 19 more tests and the studio 113, including Rune-driven recording, focus-loss, and trim tests. `cargo test --workspace` runs all 286. The hold-timing command and this machine's table are in [Hold timing](#hold-timing).
+The harness package carries 19 more tests and the studio 129, including Rune-driven recording, focus-loss, trim, and undo/redo tests. `cargo test --workspace` runs all 311. The hold-timing command and this machine's table are in [Hold timing](#hold-timing).
 
 ### Continuous integration
 

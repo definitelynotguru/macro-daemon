@@ -53,6 +53,25 @@ pub fn view(ws: &Workspace, _: &mut Cx<Workspace>) -> El {
         .child(stage(ws))
 }
 
+pub fn handle_shortcut(ws: &mut Workspace, ev: &KeyEvent, _: &mut Tx) -> bool {
+    if ws.picker.is_some() || ws.recording.is_some() {
+        return false;
+    }
+    if ev.is_command('z') {
+        if ev.mods.shift {
+            ws.redo_selected();
+        } else {
+            ws.undo_selected();
+        }
+        true
+    } else if ev.is_command('y') {
+        ws.redo_selected();
+        true
+    } else {
+        false
+    }
+}
+
 pub fn select_opening(ws: &mut Workspace) {
     let error = load_error(ws);
     let entries = ws.entries();
@@ -321,6 +340,12 @@ fn event_tools(ws: &Workspace) -> El {
             }
         }))
         .child(el().grow(1.0))
+        .child(tool("undo", "UNDO", ws.can_undo(), |ws, _| {
+            ws.undo_selected();
+        }))
+        .child(tool("redo", "REDO", ws.can_redo(), |ws, _| {
+            ws.redo_selected();
+        }))
         .child(tool(
             "move-left",
             "MOVE LEFT",
