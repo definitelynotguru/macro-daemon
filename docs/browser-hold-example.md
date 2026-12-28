@@ -109,45 +109,46 @@ and the cold attempt separately.
 
 Date: 2026-12-29. Machine: Linux x86_64, 4 vCPUs, load average 0.86 at start.
 Browser: Google Chrome 159.0.8154.112, user agent `HeadlessChrome/159.0.0.0`.
-Release example, default protocol: 1 cold attempt + 30 warm holds, requested
-400 ms, tolerance ±10 ms.
+Release example at the merged branch head, default protocol: 1 cold attempt +
+30 warm holds, requested 400 ms, tolerance ±10 ms.
 
 | group | n | within ±10 ms | browser hold ms (min / median / p95 / max) | error ms (min / median / p95 / max) | engine hold ms (min / median / p95 / max) | bridge delta ms (min / median / p95 / max) |
 | --- | ---: | ---: | --- | --- | --- | --- |
-| cold | 1 | 1/1 | 399.3 / 399.3 / 399.3 / 399.3 | −0.7 / −0.7 / −0.7 / −0.7 | 400.925 / 400.925 / 400.925 / 400.925 | −1.625 / −1.625 / −1.625 / −1.625 |
-| warm | 30 | 30/30 | 400.2 / 400.75 / 401.2 / 401.2 | +0.2 / +0.75 / +1.2 / +1.2 | 400.119 / 400.563 / 401.014 / 401.084 | −0.005 / +0.186 / +0.299 / +0.347 |
+| cold | 1 | 1/1 | 400.8 / 400.8 / 400.8 / 400.8 | +0.8 / +0.8 / +0.8 / +0.8 | 400.488 / 400.488 / 400.488 / 400.488 | +0.312 / +0.312 / +0.312 / +0.312 |
+| warm | 30 | 30/30 | 400.1 / 400.9 / 401.3 / 401.3 | +0.1 / +0.9 / +1.3 / +1.3 | 400.077 / 400.741 / 401.062 / 401.068 | −0.04 / +0.199 / +0.325 / +0.331 |
 
-DevTools command round trips in that run: press command median 3.014 ms
-(min 1.897, max 3.929), release command median 1.255 ms (min 1.029, max 1.526).
-Cold press/release commands were 4.820/1.545 ms. All 62 recorded DOM events
+DevTools command round trips in that run: press command median 2.861 ms
+(min 1.515, max 3.646), release command median 1.191 ms (min 0.668, max 1.409).
+Cold press/release commands were 1.321/1.344 ms. All 62 recorded DOM events
 were alternating `keydown`/`keyup` events with `key: "e"`, `code: "KeyE"`,
 `isTrusted: true`, and `repeat: false`; all 31 holds (cold and warm) were within
-±10 ms of 400 ms. `pass` was true: warm median error +0.75 ms.
+±10 ms of 400 ms. `pass` was true: warm median error +0.9 ms.
 
-A second release run of the same command gave cold 400.5 ms (error +0.5 ms) and
-warm browser holds 400.3 / 400.7 / 401.2 / 401.2 ms (min / median / p95 / max),
-30/30 within ±10 ms, engine median 400.589 ms. Warm median browser hold across
-the two runs was 400.75 and 400.7 ms.
+A second release run of the same command gave cold 399.8 ms (error −0.2 ms) and
+warm browser holds 400.2 / 400.8 / 401.3 / 401.3 ms (min / median / p95 / max),
+30/30 within ±10 ms, engine median 400.607 ms. A third human-mode run gave cold
+401.1 ms (error +1.1 ms), warm browser holds 400.3 / 400.95 / 401.2 / 401.2 ms,
+30/30 within ±10 ms, engine median 400.709 ms. Warm median browser hold across
+the three runs was 400.9, 400.8, and 400.95 ms.
 
 The page's own summary covers all 31 holds it observed (cold and warm together;
-in the canonical run: 31 holds, min 399.3 ms, max 401.2 ms, 31/31 within ±10 ms
+in the canonical run: 31 holds, min 400.1 ms, max 401.3 ms, 31/31 within ±10 ms
 of target). Cold versus warm separation is done by the harness.
 
 ### Reading the numbers
 
-The warm browser hold sits slightly above the requested 400 ms (median +0.75 ms,
-range +0.2 to +1.2 ms) and closely tracks the engine hold (median 400.563 ms,
-range 400.119 to 401.084 ms). The engine's deadline scheduler truncates elapsed
+The warm browser hold sits slightly above the requested 400 ms (median +0.9 ms,
+range +0.1 to +1.3 ms) and closely tracks the engine hold (median 400.741 ms,
+range 400.077 to 401.068 ms). The engine's deadline scheduler truncates elapsed
 time to whole milliseconds and wakes from `RealWait` slightly late, which
 accounts for the sub-millisecond to ~1 ms overshoot at the injector boundary.
 The bridge delta is small and mostly positive in the warm group (median
-+0.186 ms, range −0.005 to +0.347 ms), consistent with release delivery being
++0.199 ms, range −0.04 to +0.331 ms), consistent with release delivery being
 slightly later relative to press delivery in DOM timestamp terms. The single
-cold attempt was 399.3 ms; its press command took 4.820 ms and the engine hold
-was 400.925 ms, so the negative bridge delta (−1.625 ms) matches slower press
-dispatch shortening the browser-observed interval. That is one sample and did
-not repeat in the second run (cold 400.5 ms), so it is not evidence of a
-systematic cold-start penalty.
+cold attempt was 400.8 ms (error +0.8 ms, bridge delta +0.312 ms); its press
+and release commands were nearly equal. Cold attempts across the three runs
+ranged from 399.8 to 401.1 ms, so this data does not show a systematic
+cold-start penalty; one sample is not a distribution.
 
 ## Bridge limitations
 
