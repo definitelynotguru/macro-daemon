@@ -697,8 +697,7 @@ struct StoredHold {
     shape: HoldShape,
 }
 
-fn stored_hold_shape(macro_row: &Macro, binding: &Binding, keymap: &Keymap) -> Result<StoredHold> {
-    check_binding_supported(binding, &macro_row.id)?;
+fn stored_hold_shape(macro_row: &Macro, keymap: &Keymap) -> Result<StoredHold> {
     let events = &macro_row.events;
     if events.is_empty() {
         bail!(
@@ -871,24 +870,6 @@ fn resolve_stored_key(keymap: &Keymap, page: u8, code: u16, macro_id: &str) -> R
     })
 }
 
-fn check_binding_supported(binding: &Binding, macro_id: &str) -> Result<()> {
-    if binding.binding_type != binding_types::CUSTOM_ACTION {
-        bail!(
-            "unsupported macro shape: binding `{}` for macro `{macro_id}` has type `{}`; saved_hold_proof supports only customAction bindings",
-            binding_label(binding),
-            binding.binding_type
-        );
-    }
-    if binding.playback_options_data.playback_type != PlaybackType::PlayOnce {
-        bail!(
-            "unsupported macro shape: binding `{}` for macro `{macro_id}` uses playback `{}`; saved_hold_proof supports only playOnce",
-            binding_label(binding),
-            binding.playback_options_data.playback_type
-        );
-    }
-    Ok(())
-}
-
 fn binding_label(binding: &Binding) -> &str {
     binding.id.as_deref().unwrap_or("<unnamed binding>")
 }
@@ -943,12 +924,31 @@ pub fn saved_hold_proof(
             "unsupported macro shape: macro `{macro_id}` in profile `{profile}` is not referenced by a binding"
         );
     }
-    for binding in &bindings {
-        check_binding_supported(binding, macro_id)?;
-    }
+    let binding = match bindings.iter().copied().find(|binding| {
+        binding.binding_type == binding_types::CUSTOM_ACTION
+            && binding.playback_options_data.playback_type == PlaybackType::PlayOnce
+    }) {
+        Some(binding) => binding,
+        None => {
+            let found: Vec<String> = bindings
+                .iter()
+                .map(|binding| {
+                    format!(
+                        "binding `{}` is type `{}` with playback `{}`",
+                        binding_label(binding),
+                        binding.binding_type,
+                        binding.playback_options_data.playback_type
+                    )
+                })
+                .collect();
+            bail!(
+                "unsupported macro shape: macro `{macro_id}` in profile `{profile}` has no playOnce customAction binding; found {}",
+                found.join("; ")
+            );
+        }
+    };
     let keymap = Keymap::load_embedded().context("loading embedded keymap")?;
-    let binding = bindings[0];
-    let hold = stored_hold_shape(macro_row, binding, &keymap)?;
+    let hold = stored_hold_shape(macro_row, &keymap)?;
     let total_ms = hold.scheduled_ms.saturating_mul(iters as u64);
     if total_ms > MAX_PROOF_TOTAL_MS {
         bail!(

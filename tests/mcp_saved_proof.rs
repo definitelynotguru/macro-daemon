@@ -524,7 +524,7 @@ fn saved_proof_measures_consumer_key_and_rejects_unmapped_usage() {
 }
 
 #[test]
-fn saved_proof_checks_every_binding_and_selects_the_first_play_once_binding() {
+fn saved_proof_selects_a_play_once_binding_for_shared_macro() {
     let dir = tempfile::tempdir().unwrap();
     let hold_events = || {
         json!([
@@ -538,13 +538,15 @@ fn saved_proof_checks_every_binding_and_selects_the_first_play_once_binding() {
         "profile": {"name": "multi", "apps": []},
         "macros": [
             {"id": "m-mixed", "name": "mixed bindings", "events": hold_events()},
-            {"id": "m-double", "name": "double bindings", "events": hold_events()}
+            {"id": "m-double", "name": "double bindings", "events": hold_events()},
+            {"id": "m-repeat", "name": "repeat only", "events": hold_events()}
         ],
         "bindings": [
             binding("b-once", "m-mixed", 62, 0),
             binding("b-repeat", "m-mixed", 63, 1),
             binding("b-first", "m-double", 64, 0),
-            binding("b-second", "m-double", 65, 0)
+            binding("b-second", "m-double", 65, 0),
+            binding("b-other-repeat", "m-repeat", 66, 1)
         ]
     });
     std::fs::write(
@@ -554,7 +556,7 @@ fn saved_proof_checks_every_binding_and_selects_the_first_play_once_binding() {
     .unwrap();
     let mut rpc = Rpc::spawn();
     let dir_text = dir.path().display().to_string();
-    let rejected = rpc.call(
+    let shared = rpc.tool_json(
         "saved_hold_proof",
         json!({
             "profiles_dir": dir_text,
@@ -563,15 +565,12 @@ fn saved_proof_checks_every_binding_and_selects_the_first_play_once_binding() {
             "iters": 1
         }),
     );
-    assert_eq!(rejected["isError"], true, "{rejected}");
-    assert!(
-        rejected["text"]
-            .as_str()
-            .unwrap()
-            .contains("playback `repeatNTimes`"),
-        "{rejected}"
-    );
-    let proof = rpc.tool_json(
+    assert_eq!(shared["binding_id"], "b-once");
+    assert_eq!(shared["hold_key"]["evdev_name"], "KEY_B");
+    assert_eq!(shared["hold_ms_target"], 20);
+    assert_eq!(shared["within_10ms"], true, "{shared}");
+
+    let double = rpc.tool_json(
         "saved_hold_proof",
         json!({
             "profiles_dir": dir_text,
@@ -580,10 +579,24 @@ fn saved_proof_checks_every_binding_and_selects_the_first_play_once_binding() {
             "iters": 1
         }),
     );
-    assert_eq!(proof["binding_id"], "b-first");
-    assert_eq!(proof["hold_key"]["evdev_name"], "KEY_B");
-    assert_eq!(proof["hold_ms_target"], 20);
-    assert_eq!(proof["within_10ms"], true, "{proof}");
+    assert_eq!(double["binding_id"], "b-first");
+    assert_eq!(double["hold_key"]["evdev_name"], "KEY_B");
+    assert_eq!(double["hold_ms_target"], 20);
+    assert_eq!(double["within_10ms"], true, "{double}");
+
+    let rejected = rpc.call(
+        "saved_hold_proof",
+        json!({
+            "profiles_dir": dir_text,
+            "profile": "multi",
+            "macro_id": "m-repeat",
+            "iters": 1
+        }),
+    );
+    assert_eq!(rejected["isError"], true, "{rejected}");
+    let text = rejected["text"].as_str().unwrap();
+    assert!(text.contains("no playOnce customAction binding"), "{text}");
+    assert!(text.contains("repeatNTimes"), "{text}");
 }
 
 #[test]

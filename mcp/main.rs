@@ -239,7 +239,7 @@ const SAVED_HOLD_PROOF_ARGS: &[ArgSpec] = &[
         kind: ArgKind::String,
         required: true,
         description:
-            "Saved macro id to prove. Every binding referencing it must be playOnce customAction.",
+            "Saved macro id to prove. The macro must have a playOnce customAction binding.",
     },
     ArgSpec {
         name: "iters",
@@ -273,7 +273,7 @@ const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "saved_hold_proof",
-        description: "Load a saved profile and measure a keyboard-key hold using the macro's real stored events and stored key, not a synthetic key. Requires every referencing binding to be playOnce customAction and the stored events to be exactly [key down, delay, key up] or timestamped [key down, key up]. Rejects other shapes, mixed timing, and runs over 60000 ms total scheduled time. Engine-level only. This does not inject through /dev/uinput.",
+        description: "Load a saved profile and measure a keyboard-key hold using the macro's real stored events and stored key, not a synthetic key. Requires a playOnce customAction binding referencing the macro and stored events of exactly [key down, delay, key up] or timestamped [key down, key up]. Rejects other shapes, mixed timing, and runs over 60000 ms total scheduled time. Engine-level only. This does not inject through /dev/uinput.",
         args: SAVED_HOLD_PROOF_ARGS,
     },
 ];
