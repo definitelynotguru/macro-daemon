@@ -16,7 +16,7 @@ use macro_daemon::config::{
     TriggerData,
 };
 use macro_daemon::engine::{plan_offsets, Runner};
-use macro_daemon::inject::{Injector, LockedInjector, MockInjector, UinputInjector};
+use macro_daemon::inject::{Injector, MockInjector, SharedInjector, UinputInjector};
 use macro_daemon::keymap::Keymap;
 use macro_daemon::trigger::{self, InputSample};
 
@@ -135,6 +135,7 @@ fn list_devices() {
 
 fn validate_report(cfg: &DaemonConfig, profiles: &ProfileSet) {
     println!("profiles dir: {}", cfg.profiles_dir.display());
+    let keymap = Keymap::load_embedded().ok();
     for (name, prof) in &profiles.profiles {
         let apps = if prof.profile.apps.is_empty() {
             String::from("-")
@@ -163,6 +164,19 @@ fn validate_report(cfg: &DaemonConfig, profiles: &ProfileSet) {
                 opts.num_repeat,
                 opts.repeat_delay
             );
+        }
+        if let Some(keymap) = &keymap {
+            for macro_def in &prof.macros {
+                if macro_def.is_deleted != 0 {
+                    continue;
+                }
+                for press in macro_daemon::engine::unmatched_presses(&macro_def.events, keymap) {
+                    println!(
+                        "      warning: macro `{}` ({}) leaves {} pressed at end; intentional holds are kept and released on error, cancel, disable, reload, or shutdown",
+                        macro_def.id, macro_def.name, press
+                    );
+                }
+            }
         }
     }
     println!(
@@ -306,8 +320,6 @@ fn signed_tiny(v: u32) -> i32 {
 // Daemon
 // ---------------------------------------------------------------------------
 
-type SharedInjector = Arc<Mutex<Box<dyn Injector>>>;
-
 fn daemon(cfg: DaemonConfig, mut profiles: ProfileSet, dry_run: bool) -> Result<()> {
     let keymap = Arc::new(Keymap::load_embedded()?);
     tracing::info!(keys = keymap.len(), "keymap loaded");
@@ -320,15 +332,13 @@ fn daemon(cfg: DaemonConfig, mut profiles: ProfileSet, dry_run: bool) -> Result<
         );
     }
 
-    let injector: SharedInjector = if dry_run {
+    let injector: Arc<SharedInjector> = if dry_run {
         tracing::warn!("dry-run: no events will be injected");
-        Arc::new(Mutex::new(
-            Box::new(MockInjector::new()) as Box<dyn Injector>
-        ))
+        Arc::new(SharedInjector::new(Box::new(MockInjector::new())))
     } else {
         let dev = UinputInjector::create(VIRTUAL_DEVICE_NAME)?;
         tracing::info!(device = dev.describe(), "uinput device created");
-        Arc::new(Mutex::new(Box::new(dev) as Box<dyn Injector>))
+        Arc::new(SharedInjector::new(Box::new(dev)))
     };
 
     let mut devices = cfg.devices.clone();
@@ -416,6 +426,7 @@ fn daemon(cfg: DaemonConfig, mut profiles: ProfileSet, dry_run: bool) -> Result<
                     for (_, flag) in held.lock().unwrap().drain() {
                         flag.store(false, Ordering::SeqCst);
                     }
+                    injector.release_all();
                     tracing::info!(profile = %profiles.active, "profiles reloaded (SIGHUP)");
                 }
                 Err(e) => tracing::error!(error = %e, "reload failed; keeping previous profiles"),
@@ -441,6 +452,7 @@ fn daemon(cfg: DaemonConfig, mut profiles: ProfileSet, dry_run: bool) -> Result<
                 for (_, flag) in held.lock().unwrap().drain() {
                     flag.store(false, Ordering::SeqCst);
                 }
+                injector.release_all();
             }
         }
 
@@ -453,7 +465,14 @@ fn daemon(cfg: DaemonConfig, mut profiles: ProfileSet, dry_run: bool) -> Result<
         if let Some((page, hid)) = hotkey {
             if sample.is_hotkey(page, hid) {
                 let was = enabled.fetch_xor(true, Ordering::SeqCst);
-                tracing::warn!(enabled = !was, "daemon toggled by hotkey");
+                let now_enabled = !was;
+                tracing::warn!(enabled = now_enabled, "daemon toggled by hotkey");
+                if !now_enabled {
+                    for (_, flag) in held.lock().unwrap().drain() {
+                        flag.store(false, Ordering::SeqCst);
+                    }
+                    injector.release_all();
+                }
                 continue;
             }
         }
@@ -578,6 +597,7 @@ fn daemon(cfg: DaemonConfig, mut profiles: ProfileSet, dry_run: bool) -> Result<
     }
 
     tracing::info!("shutting down");
+    injector.release_all();
     Ok(())
 }
 
@@ -585,7 +605,7 @@ fn daemon(cfg: DaemonConfig, mut profiles: ProfileSet, dry_run: bool) -> Result<
 fn fire(
     cfg: &DaemonConfig,
     keymap: &Arc<Keymap>,
-    injector: &SharedInjector,
+    injector: &Arc<SharedInjector>,
     inflight: &Arc<AtomicUsize>,
     held: &Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     toggles: &Arc<Mutex<HashMap<String, bool>>>,
@@ -647,9 +667,9 @@ fn fire(
     let spawn = thread::Builder::new()
         .name(format!("macro:{}", label))
         .spawn(move || {
-            // Lock per emission, not per run: a looping macro sleeps between events and must
-            // not hold the device for its whole lifetime.
-            let mut injection = LockedInjector::new(&injector);
+            // Claim ownership per emission, not per run: a looping macro sleeps between
+            // events and must not hold the device for its whole lifetime.
+            let mut injection = injector.run();
             let mut wait = macro_daemon::clock::RealWait;
             let mut runner = Runner::new(&mut injection, &keymap, &mut wait).with_jitter(jitter);
 

@@ -8,10 +8,12 @@
 //! Sync policy: after each logical step (one key transition, one button transition, one wheel
 //! notch) we emit `EV_SYN/SYN_REPORT` so the receiving application sees discrete steps rather
 //! than coalesced state.
+use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use evdev::EventType as EvType;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,5 +221,254 @@ impl Injector for LockedInjector<'_> {
 
     fn describe(&self) -> &str {
         "shared"
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum HeldInput {
+    Key(i32),
+    Button(i32),
+}
+
+#[derive(Debug)]
+struct RunState {
+    claims: Vec<HeldInput>,
+    active: bool,
+    closed: bool,
+}
+
+struct SharedState {
+    device: Box<dyn Injector>,
+    runs: HashMap<u64, RunState>,
+    owners: HashMap<HeldInput, Vec<u64>>,
+    down: Vec<HeldInput>,
+}
+
+/// Run-scoped ownership over one shared device.
+///
+/// Each run claims a key or button on press and drops its claim on release. A physical release
+/// is emitted only when the last claimant lets go. A run that finishes normally with an unmatched
+/// press keeps its claim as an intentional hold until another run releases it or
+/// [`SharedInjector::release_all`] runs. `release_all` emits key-ups for every physically held
+/// input and closes active runs; disable, reload, and shutdown call it as their barrier.
+pub struct SharedInjector {
+    state: Mutex<SharedState>,
+    next_run: AtomicU64,
+}
+
+impl SharedInjector {
+    pub fn new(device: Box<dyn Injector>) -> Self {
+        Self {
+            state: Mutex::new(SharedState {
+                device,
+                runs: HashMap::new(),
+                owners: HashMap::new(),
+                down: Vec::new(),
+            }),
+            next_run: AtomicU64::new(1),
+        }
+    }
+
+    pub fn run(&self) -> RunInjector<'_> {
+        let run_id = self.next_run.fetch_add(1, Ordering::Relaxed);
+        self.lock().runs.insert(
+            run_id,
+            RunState {
+                claims: Vec::new(),
+                active: true,
+                closed: false,
+            },
+        );
+        RunInjector {
+            shared: self,
+            run_id,
+        }
+    }
+
+    pub fn release_all(&self) {
+        let mut state = self.lock();
+        for run in state.runs.values_mut() {
+            run.closed = true;
+            run.claims.clear();
+        }
+        state.owners.clear();
+        let pending = std::mem::take(&mut state.down);
+        let mut failed = Vec::new();
+        for input in pending.into_iter().rev() {
+            let result = match input {
+                HeldInput::Key(code) => state.device.key(code, false),
+                HeldInput::Button(code) => state.device.button(code, false),
+            };
+            match result {
+                Ok(()) => {
+                    if let Err(error) = state.device.sync() {
+                        tracing::warn!(?input, %error, "failed to sync held input release");
+                    }
+                }
+                Err(error) => {
+                    tracing::warn!(?input, %error, "failed to release held input");
+                    failed.push(input);
+                }
+            }
+        }
+        state.down = failed;
+        state.runs.retain(|_, run| run.active);
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, SharedState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn press(&self, run_id: u64, input: HeldInput) -> Result<()> {
+        let mut state = self.lock();
+        let closed = state
+            .runs
+            .get(&run_id)
+            .map(|run| run.closed)
+            .unwrap_or(true);
+        if closed {
+            bail!("macro run is no longer active (cancelled or daemon stopped)");
+        }
+        match input {
+            HeldInput::Key(code) => state.device.key(code, true)?,
+            HeldInput::Button(code) => state.device.button(code, true)?,
+        }
+        if !state.down.contains(&input) {
+            state.down.push(input);
+        }
+        if let Some(run) = state.runs.get_mut(&run_id) {
+            if !run.claims.contains(&input) {
+                run.claims.push(input);
+            }
+        }
+        let owners = state.owners.entry(input).or_default();
+        if !owners.contains(&run_id) {
+            owners.push(run_id);
+        }
+        Ok(())
+    }
+
+    fn release(&self, run_id: u64, input: HeldInput) -> Result<()> {
+        let mut state = self.lock();
+        let Some(run) = state.runs.get(&run_id) else {
+            return Ok(());
+        };
+        if run.closed {
+            return Ok(());
+        }
+        let claimed = run.claims.contains(&input);
+        if claimed {
+            if let Some(run) = state.runs.get_mut(&run_id) {
+                run.claims.retain(|held| *held != input);
+            }
+            let mut remaining = false;
+            if let Some(owners) = state.owners.get_mut(&input) {
+                owners.retain(|owner| *owner != run_id);
+                remaining = !owners.is_empty();
+                if !remaining {
+                    state.owners.remove(&input);
+                }
+            }
+            if remaining {
+                return Ok(());
+            }
+            return emit_up(&mut state, input);
+        }
+        let active_owner = state.owners.get(&input).is_some_and(|owners| {
+            owners
+                .iter()
+                .any(|owner| state.runs.get(owner).is_some_and(|run| run.active))
+        });
+        if active_owner {
+            return Ok(());
+        }
+        state.owners.remove(&input);
+        for run in state.runs.values_mut() {
+            if !run.active {
+                run.claims.retain(|held| *held != input);
+            }
+        }
+        emit_up(&mut state, input)
+    }
+}
+
+fn emit_up(state: &mut SharedState, input: HeldInput) -> Result<()> {
+    match input {
+        HeldInput::Key(code) => state.device.key(code, false)?,
+        HeldInput::Button(code) => state.device.button(code, false)?,
+    }
+    state.down.retain(|held| *held != input);
+    Ok(())
+}
+
+/// Device handle for one macro run. See [`SharedInjector`].
+pub struct RunInjector<'a> {
+    shared: &'a SharedInjector,
+    run_id: u64,
+}
+
+impl Injector for RunInjector<'_> {
+    fn key(&mut self, evdev_code: i32, pressed: bool) -> Result<()> {
+        let input = HeldInput::Key(evdev_code);
+        if pressed {
+            self.shared.press(self.run_id, input)
+        } else {
+            self.shared.release(self.run_id, input)
+        }
+    }
+
+    fn button(&mut self, evdev_code: i32, pressed: bool) -> Result<()> {
+        let input = HeldInput::Button(evdev_code);
+        if pressed {
+            self.shared.press(self.run_id, input)
+        } else {
+            self.shared.release(self.run_id, input)
+        }
+    }
+
+    fn wheel(&mut self, axis: WheelAxis, delta: i32) -> Result<()> {
+        let mut state = self.shared.lock();
+        let closed = state
+            .runs
+            .get(&self.run_id)
+            .map(|run| run.closed)
+            .unwrap_or(true);
+        if closed {
+            bail!("macro run is no longer active (cancelled or daemon stopped)");
+        }
+        state.device.wheel(axis, delta)
+    }
+
+    fn sync(&mut self) -> Result<()> {
+        let mut state = self.shared.lock();
+        let closed = state
+            .runs
+            .get(&self.run_id)
+            .map(|run| run.closed)
+            .unwrap_or(true);
+        if closed {
+            return Ok(());
+        }
+        state.device.sync()
+    }
+
+    fn describe(&self) -> &str {
+        "shared"
+    }
+}
+
+impl Drop for RunInjector<'_> {
+    fn drop(&mut self) {
+        let mut state = self.shared.lock();
+        let remove = match state.runs.get_mut(&self.run_id) {
+            Some(run) => {
+                run.active = false;
+                run.claims.is_empty()
+            }
+            None => false,
+        };
+        if remove {
+            state.runs.remove(&self.run_id);
+        }
     }
 }
