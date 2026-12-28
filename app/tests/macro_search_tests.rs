@@ -5,7 +5,7 @@ use macro_daemon::config::{
     TriggerData,
 };
 use macro_studio::editor::{handle_shortcut, select_opening, view};
-use macro_studio::workspace::{filter_entries, Status, Workspace};
+use macro_studio::workspace::{filter_entries, MacroEntry, Status, Workspace};
 use rune::{Env, Key, KeyEvent, Mods, PhysicalInput, PhysicalKeyCode, Runtime};
 
 fn press(code: u16) -> MacroEvent {
@@ -380,6 +380,49 @@ fn filter_entries_matches_name_profile_and_file_case_insensitively() {
         ]
     );
     assert_eq!(
+        ids("alpha.json"),
+        vec![
+            ("alpha.json".to_string(), "m-hold".to_string()),
+            ("alpha.json".to_string(), "m-paste".to_string()),
+        ]
+    );
+    assert_eq!(
+        ids("ALPHA.JSON"),
+        vec![
+            ("alpha.json".to_string(), "m-hold".to_string()),
+            ("alpha.json".to_string(), "m-paste".to_string()),
+        ]
+    );
+    let dotted = vec![
+        MacroEntry {
+            file_name: "a.json.json".to_string(),
+            profile_name: "Dot".to_string(),
+            id: "m-dot".to_string(),
+            name: "dot-macro".to_string(),
+        },
+        MacroEntry {
+            file_name: "plain.json".to_string(),
+            profile_name: "Plain".to_string(),
+            id: "m-plain".to_string(),
+            name: "plain-macro".to_string(),
+        },
+    ];
+    let dotted_files = |query: &str| -> Vec<String> {
+        filter_entries(&dotted, query)
+            .into_iter()
+            .map(|entry| entry.file_name)
+            .collect()
+    };
+    assert_eq!(dotted_files("a.json"), vec!["a.json.json".to_string()]);
+    assert_eq!(
+        dotted_files("a.json.json"),
+        vec!["a.json.json".to_string()]
+    );
+    assert_eq!(
+        dotted_files("plain.json"),
+        vec!["plain.json".to_string()]
+    );
+    assert_eq!(
         ids("hold e"),
         vec![("alpha.json".to_string(), "m-hold".to_string())]
     );
@@ -446,10 +489,10 @@ fn rune_search_filters_by_name_and_profile_with_focus_and_empty_state() {
     assert_eq!(textbox(&rt, "macro-search").unwrap().0, "");
     assert!(search_focused(&rt), "clear returns focus to the search field");
     assert!(
-        rt.elements()
+        !rt.elements()
             .iter()
-            .any(|e| e.key.as_deref() == Some("macro-search-hint")),
-        "empty search shows the slash hint"
+            .any(|e| e.key.as_deref() == Some("macro-search-hint") && !e.exiting),
+        "focused empty search hides the slash hint"
     );
 
     type_text(&mut rt, "hold e");
@@ -506,8 +549,100 @@ fn rune_search_filters_by_name_and_profile_with_focus_and_empty_state() {
     press_key(&mut rt, Key::Escape);
     press_key(&mut rt, Key::Escape);
     assert!(!search_focused(&rt));
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("macro-search-hint") && !e.exiting),
+        "unfocused empty search shows the slash hint"
+    );
     press_key(&mut rt, Key::Text("/".to_string()));
     assert!(search_focused(&rt), "slash focuses search when not typing");
+}
+
+#[test]
+fn rune_escape_clears_unfocused_search_and_focus_hides_slash_hint() {
+    let (_tmp, dir) = search_fixture();
+    let mut rt = runtime_for(&dir);
+    assert!(!search_focused(&rt));
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("macro-search-hint") && !e.exiting),
+        "empty unfocused search shows the slash hint"
+    );
+
+    press_key(&mut rt, Key::Tab);
+    assert!(search_focused(&rt));
+    assert!(
+        !rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("macro-search-hint") && !e.exiting),
+        "Tab focus hides the slash hint"
+    );
+    press_key(&mut rt, Key::Escape);
+    assert!(!search_focused(&rt));
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("macro-search-hint") && !e.exiting),
+        "blurring an empty field shows the slash hint again"
+    );
+
+    press_command(&mut rt, Key::Command('f'), primary_mods());
+    assert!(search_focused(&rt));
+    assert!(
+        !rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("macro-search-hint") && !e.exiting),
+        "Cmd/Ctrl+F hides the slash hint"
+    );
+    type_text(&mut rt, "browser");
+    assert_eq!(
+        row_keys(&rt),
+        vec!["row/beta.json/m-palette", "row/beta.json/m-paste"]
+    );
+    assert_eq!(rt.state.selected_macro.as_deref(), Some("m-hold"));
+
+    blur_to_canvas(&mut rt);
+    assert!(!search_focused(&rt));
+    assert_eq!(textbox(&rt, "macro-search").unwrap().0, "browser");
+    assert_eq!(row_keys(&rt).len(), 2);
+
+    press_key(&mut rt, Key::Escape);
+    assert_eq!(textbox(&rt, "macro-search").unwrap().0, "");
+    assert_eq!(row_keys(&rt).len(), 5);
+    assert_eq!(text_of(&rt, "macro-count").as_deref(), Some("5"));
+    assert!(!search_focused(&rt), "Escape clears without stealing focus");
+    assert_eq!(rt.state.selected_macro.as_deref(), Some("m-hold"));
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("macro-search-hint") && !e.exiting),
+        "cleared unfocused search shows the slash hint"
+    );
+}
+
+#[test]
+fn rune_revert_clears_active_search_and_restores_rows() {
+    let (_tmp, dir) = search_fixture();
+    let mut rt = runtime_for(&dir);
+    click(&mut rt, "macro-search");
+    type_text(&mut rt, "browser");
+    assert_eq!(row_keys(&rt).len(), 2);
+    edit_hold_delay(&mut rt, "250");
+    assert!(rt.state.dirty());
+
+    click(&mut rt, "revert");
+    assert_eq!(textbox(&rt, "macro-search").unwrap().0, "");
+    assert!(!search_focused(&rt));
+    assert_eq!(row_keys(&rt).len(), 5);
+    assert_eq!(text_of(&rt, "macro-count").as_deref(), Some("5"));
+    assert_eq!(status_text(&rt), "reverted");
+    assert!(!rt.state.dirty());
+    assert_eq!(rt.state.open_profile.as_deref(), Some("alpha.json"));
+    assert_eq!(rt.state.selected_macro.as_deref(), Some("m-hold"));
+    assert_eq!(rt.state.selected().unwrap().events, hold(400));
+    assert!(!rt.state.can_undo());
 }
 
 #[test]
@@ -732,8 +867,14 @@ fn rune_search_and_shortcuts_do_not_interfere_with_recording() {
     assert!(!rt.state.dirty());
     assert!(rt.state.can_redo());
 
-    click(&mut rt, "macro-search");
+    if textbox(&rt, "macro-search").unwrap().0.is_empty() {
+        click(&mut rt, "macro-search");
+    } else {
+        click(&mut rt, "macro-search-clear");
+    }
+    assert_eq!(textbox(&rt, "macro-search").unwrap().0, "");
     type_text(&mut rt, "alpha");
+    assert_eq!(textbox(&rt, "macro-search").unwrap().0, "alpha");
     click(&mut rt, "record");
     assert!(rt.state.recording.is_some());
     send_key(&mut rt, PhysicalKeyCode::KeyF, true, 0.0);
@@ -805,6 +946,13 @@ fn rune_large_library_filters_by_name_and_profile_and_keeps_selection() {
 
     click(&mut rt, "macro-search-clear");
     type_text(&mut rt, "library-07");
+    assert_eq!(row_keys(&rt).len(), LARGE_PER_PROFILE);
+    assert!(row_keys(&rt)
+        .iter()
+        .all(|key| key.starts_with("row/library-07.json/")));
+
+    click(&mut rt, "macro-search-clear");
+    type_text(&mut rt, "library-07.json");
     assert_eq!(row_keys(&rt).len(), LARGE_PER_PROFILE);
     assert!(row_keys(&rt)
         .iter()

@@ -63,6 +63,10 @@ pub fn handle_shortcut(ws: &mut Workspace, ev: &KeyEvent, tx: &mut Tx) -> bool {
         tx.focus("macro-search", true);
         return true;
     }
+    if ev.key == Key::Escape && !ws.macro_filter.text.is_empty() {
+        ws.macro_filter.clear();
+        return true;
+    }
     if tx.focused() == Some("macro-search") {
         return false;
     }
@@ -234,30 +238,36 @@ fn macro_search_box(ws: &Workspace) -> El {
                 false
             }
         });
-    let trailing = if ws.macro_filter.text.is_empty() {
-        el().key("macro-search-hint")
-            .h(18.0)
-            .px(5.0)
-            .radius(3.0)
-            .border(1.0, muted())
-            .center()
-            .child(text("/").font(CAPTION).color(muted()))
+    let trailing = if !ws.macro_filter.text.is_empty() {
+        Some(
+            el().key("macro-search-clear")
+                .size(20.0, 20.0)
+                .radius(10.0)
+                .center()
+                .role("button")
+                .label("Clear search")
+                .focusable(false)
+                .preserve_focus_on_press(true)
+                .on_press_tx(|ws: &mut Workspace, tx: &mut Tx| {
+                    ws.macro_filter.clear();
+                    tx.focus("macro-search", false);
+                })
+                .child(clear_glyph(muted())),
+        )
+    } else if !ws.macro_filter.focused {
+        Some(
+            el().key("macro-search-hint")
+                .h(18.0)
+                .px(5.0)
+                .radius(3.0)
+                .border(1.0, muted())
+                .center()
+                .child(text("/").font(CAPTION).color(muted())),
+        )
     } else {
-        el().key("macro-search-clear")
-            .size(20.0, 20.0)
-            .radius(10.0)
-            .center()
-            .role("button")
-            .label("Clear search")
-            .focusable(false)
-            .preserve_focus_on_press(true)
-            .on_press_tx(|ws: &mut Workspace, tx: &mut Tx| {
-                ws.macro_filter.clear();
-                tx.focus("macro-search", false);
-            })
-            .child(clear_glyph(muted()))
+        None
     };
-    row()
+    let mut search = row()
         .key("macro-search-box")
         .w_full()
         .h(30.0)
@@ -271,8 +281,11 @@ fn macro_search_box(ws: &Workspace) -> El {
         .preserve_focus_on_press(true)
         .on_press_tx(|_: &mut Workspace, tx: &mut Tx| tx.focus("macro-search", false))
         .child(search_glyph(muted()))
-        .child(field)
-        .child(trailing)
+        .child(field);
+    if let Some(trailing) = trailing {
+        search = search.child(trailing);
+    }
+    search
 }
 
 fn empty_macro_list(ws: &Workspace, total: usize) -> El {

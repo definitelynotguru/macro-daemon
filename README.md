@@ -32,9 +32,9 @@ To build the Numpad 4 to E 400 ms hold without editing JSON, start with **+ NEW*
 
 ### Find a macro
 
-The search field at the top of the rail filters the macro list by macro name, profile name, or profile file name, ignoring case. Multiple words must all appear in the same field: `wheel burst` finds `wheel-burst`, `default` lists the `default` profile's macros, and for a profile named Design Suite, `design suite` lists only that profile's macros. The header shows the visible count, for example `3 of 300`.
+The search field at the top of the rail filters the macro list by macro name, profile name, or profile file name, with or without the `.json` extension, ignoring case. Multiple words must all appear in the same field: `wheel burst` finds `wheel-burst`, `default` lists the `default` profile's macros, and for a profile named Design Suite, `design suite` lists only that profile's macros. The header shows the visible count, for example `3 of 300`.
 
-Click the field or press Ctrl+F (Cmd+F on macOS) to focus it. `/` also focuses it when no text field or recording take has keyboard focus. Escape clears the query and keeps focus; a second Escape blurs the field. The clear button clears the query and returns focus to the field. A focused field has an orange outline.
+Click the field or press Ctrl+F (Cmd+F on macOS) to focus it. `/` also focuses it when no text field or recording take has keyboard focus; the `/` hint shows only while the field is empty and unfocused. Escape clears the query and keeps focus while the field is focused; a second Escape blurs the field. Escape also clears an active query after focus leaves the field. The clear button clears the query and returns focus to the field. A focused field has an orange outline.
 
 An empty result shows **No macros match**, the query, and a reminder that Escape clears it. An empty library shows **No macros yet**. Filtering is only a view: it never changes the open profile, selected macro, draft, dirty state, or undo and redo history. If the selected macro is filtered out, it stays open in the center and comes back selected with the orange row when the query clears.
 
@@ -118,7 +118,7 @@ The opt-in browser receiver example ([docs/browser-hold-example.md](docs/browser
 - **Prompt stop.** Disabling the daemon, a `SIGHUP` reload, a profile switch, and shutdown cancel every active run, including `playOnce` and `repeatNTimes`, during waits. Held keys release in reverse order, stopped runs emit no new presses, and releasing a held trigger stops a while-pressed loop, while toggle loops finish the current pass before the gate closes. An unmatched press at normal completion remains an intentional hold. In the library, `Runner::with_cancel(CancelToken)` is the stop signal, separate from the loop gate, and `RunStats::cancelled` reports a stop.
 - **Playback diagnostics.** Each timing value names its source: authored `plan`, `simulated_preview` from editor START, `observed_engine` at the injector call boundary, and `observed_receiver` from a receiver's own clock. Engine and receiver values stay separate, and a missing receiver reports `unavailable` with a null verdict instead of a pass. `--trace --execute` adds observed engine timestamps to the plan, `--status-file` tracks live active runs and held keys with ownership, and the daemon log carries observed milliseconds, holds, and held keys. The stop barrier clears released held entries and keeps failed releases visible; a bounded background writer updates the status file without blocking injection. Observations retain up to 512 events and 512 holds with exact totals. No device-level timing is claimed on this machine.
 - **Self-exclusion.** The daemon's own virtual device is excluded from trigger discovery, so a macro that emits its own trigger key cannot retrigger itself.
-- **Tested without hardware.** 236 tests in the daemon package, including `macro-mcp`, run with no root and no input devices, so CI runs the suite anywhere. `cargo test --workspace` runs all 396.
+- **Tested without hardware.** 236 tests in the daemon package, including `macro-mcp`, run with no root and no input devices, so CI runs the suite anywhere. `cargo test --workspace` runs all 398.
 
 ## Build and install
 
@@ -365,7 +365,7 @@ Both are modelled by one `#[repr(u8)]` enum whose discriminants are the wire val
 - `chord_fires_in_both_key_orders_without_firing_the_single_key_binding`. Ctrl then V and V then Ctrl each fire the chord once, suppress the lone-key binding, and respect the inclusive window and release cancellation.
 - `tap_hold_boundaries_399_taps_and_400_or_401_holds`. A 400 ms threshold taps at 399 ms and holds at 400 or 401 ms, with repeated cycles leaving no held state; hold targets release on trigger release and on lifecycle reset.
 
-The harness package carries 21 more tests and the studio 139, including Rune-driven recording, focus-loss, trim, undo/redo, and macro search tests. `cargo test --workspace` runs all 396. The hold-timing command and this machine's table are in [Hold timing](#hold-timing).
+The harness package carries 21 more tests and the studio 141, including Rune-driven recording, focus-loss, trim, undo/redo, and macro search tests. `cargo test --workspace` runs all 398. The hold-timing command and this machine's table are in [Hold timing](#hold-timing).
 
 ### Continuous integration
 

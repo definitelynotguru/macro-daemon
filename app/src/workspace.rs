@@ -103,6 +103,10 @@ pub struct MacroEntry {
     pub name: String,
 }
 
+fn profile_stem(file_name: &str) -> &str {
+    file_name.strip_suffix(".json").unwrap_or(file_name)
+}
+
 pub fn filter_entries(entries: &[MacroEntry], query: &str) -> Vec<MacroEntry> {
     let tokens: Vec<String> = query
         .split_whitespace()
@@ -117,7 +121,8 @@ pub fn filter_entries(entries: &[MacroEntry], query: &str) -> Vec<MacroEntry> {
             let fields = [
                 entry.name.to_lowercase(),
                 entry.profile_name.to_lowercase(),
-                entry.file_name.trim_end_matches(".json").to_lowercase(),
+                profile_stem(&entry.file_name).to_lowercase(),
+                entry.file_name.to_lowercase(),
             ];
             fields
                 .iter()
@@ -266,7 +271,7 @@ impl Workspace {
             match Self::read_profile(&path) {
                 Ok(mut file) => {
                     if file.profile.name.is_empty() {
-                        file.profile.name = file_name.trim_end_matches(".json").to_string();
+                        file.profile.name = profile_stem(&file_name).to_string();
                     }
                     docs.push(ProfileDoc {
                         file_name,
@@ -1980,7 +1985,7 @@ impl Workspace {
             }
         };
         if file.profile.name.is_empty() {
-            file.profile.name = file_name.trim_end_matches(".json").to_string();
+            file.profile.name = profile_stem(&file_name).to_string();
         }
         let Some(doc) = self.profiles.iter_mut().find(|doc| doc.file_name == file_name) else {
             return false;
@@ -2021,7 +2026,7 @@ impl Workspace {
         let mut entries = Vec::new();
         for doc in &self.profiles {
             let profile_name = if doc.file.profile.name.is_empty() {
-                doc.file_name.trim_end_matches(".json").to_string()
+                profile_stem(&doc.file_name).to_string()
             } else {
                 doc.file.profile.name.clone()
             };
