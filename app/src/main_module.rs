@@ -12,10 +12,12 @@ pub fn main() {
         std::process::exit(run_validate(&dir));
     }
     rune::set_app_id("macro-studio");
-    rune::run(AppSpec {
+    let mut spec = AppSpec {
         scenes: &[("delay", select_opening)],
         ..AppSpec::new("Macro Editor", (1080.0, 640.0), init_state, view)
-    });
+    };
+    spec.poll = Some(crate::workspace::poll_interval_edit);
+    rune::run(spec);
 }
 
 fn init_state() -> Workspace {

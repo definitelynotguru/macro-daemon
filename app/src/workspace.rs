@@ -1,7 +1,10 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use macro_daemon::config::ProfileFile;
+use macro_daemon::config::{EventType, ProfileFile};
+use rune::TextEdit;
+
+use crate::schema::{effective_gap_ms, parse_interval_ms, set_interval_ms, IntervalError};
 
 pub struct ProfileDoc {
     pub file_name: String,
@@ -23,6 +26,11 @@ pub struct MacroEntry {
     pub name: String,
 }
 
+pub struct IntervalEdit {
+    pub macro_id: String,
+    pub index: usize,
+}
+
 pub struct Workspace {
     pub keymap: macro_daemon::keymap::Keymap,
     pub dir: PathBuf,
@@ -30,6 +38,8 @@ pub struct Workspace {
     pub open_profile: Option<String>,
     pub selected_macro: Option<String>,
     pub selected_event: Option<usize>,
+    pub interval_edit: Option<IntervalEdit>,
+    pub interval_draft: TextEdit,
     pub status: Status,
 }
 
@@ -42,12 +52,16 @@ impl Workspace {
             open_profile: None,
             selected_macro: None,
             selected_event: None,
+            interval_edit: None,
+            interval_draft: TextEdit::default(),
             status: Status::Idle,
         }
     }
 
     pub fn load_dir(&mut self, dir: &Path) {
         self.dir = dir.to_path_buf();
+        self.interval_edit = None;
+        self.interval_draft = TextEdit::default();
         let mut docs = Vec::new();
         let mut errors = Vec::new();
         let Ok(entries) = std::fs::read_dir(dir) else {
@@ -155,6 +169,9 @@ impl Workspace {
         if self.open_profile.as_deref() == Some(file_name) {
             return;
         }
+        if !self.commit_interval_edit() {
+            return;
+        }
         self.open_profile = Some(file_name.to_string());
         self.clear_selection();
         self.status = Status::Idle;
@@ -168,6 +185,9 @@ impl Workspace {
             return;
         }
         if self.selected_macro.as_deref() == Some(id) {
+            return;
+        }
+        if !self.commit_interval_edit() {
             return;
         }
         self.selected_macro = Some(id.to_string());
@@ -190,6 +210,9 @@ impl Workspace {
     }
 
     pub fn new_macro(&mut self, id: String, binding: macro_daemon::config::Binding) -> bool {
+        if !self.commit_interval_edit() {
+            return false;
+        }
         let Some(doc) = self.open_mut() else {
             return false;
         };
@@ -214,6 +237,9 @@ impl Workspace {
     }
 
     pub fn duplicate_macro(&mut self, id: &str, new_id: String) {
+        if !self.commit_interval_edit() {
+            return;
+        }
         let Some(doc) = self.open_mut() else {
             return;
         };
@@ -250,6 +276,9 @@ impl Workspace {
     }
 
     pub fn delete_macro(&mut self, id: &str) {
+        if !self.commit_interval_edit() {
+            return;
+        }
         if let Some(doc) = self.open_mut() {
             let before = doc.file.macros.len() + doc.file.bindings.len();
             doc.file.macros.retain(|m| m.id != id);
@@ -355,11 +384,150 @@ impl Workspace {
         if index >= m.events.len() {
             return;
         }
+        let before = m.events[index];
         apply(&mut m.events[index]);
-        doc.dirty = true;
+        if m.events[index] != before {
+            doc.dirty = true;
+        }
+    }
+
+    pub fn set_interval_ms(
+        &mut self,
+        macro_id: &str,
+        index: usize,
+        ms: u32,
+    ) -> Result<bool, IntervalError> {
+        self.apply_interval(macro_id, index, ms)
+    }
+
+    fn apply_interval(
+        &mut self,
+        macro_id: &str,
+        index: usize,
+        ms: u32,
+    ) -> Result<bool, IntervalError> {
+        let Some(doc) = self.open_mut() else {
+            return Err(IntervalError::MissingMacro);
+        };
+        let Some(macro_def) = doc
+            .file
+            .macros
+            .iter_mut()
+            .find(|m| m.id == macro_id && m.is_deleted == 0)
+        else {
+            return Err(IntervalError::MissingMacro);
+        };
+        let changed = set_interval_ms(&mut macro_def.events, index, ms)?;
+        if changed {
+            doc.dirty = true;
+        }
+        Ok(changed)
+    }
+
+    pub fn begin_interval_edit(&mut self, index: usize) -> bool {
+        let Some(macro_id) = self.selected_macro.clone() else {
+            self.status = Status::Error("no macro selected".to_string());
+            return false;
+        };
+        if self
+            .interval_edit
+            .as_ref()
+            .is_some_and(|editing| editing.macro_id == macro_id && editing.index == index)
+        {
+            return true;
+        }
+        if !self.commit_interval_edit() {
+            return false;
+        }
+        let Some(events) = self.open().and_then(|doc| {
+            doc.file
+                .macro_by_id(&macro_id)
+                .map(|macro_def| &macro_def.events)
+        }) else {
+            return false;
+        };
+        if index >= events.len() {
+            return false;
+        }
+        let sequential = !events.iter().any(|event| event.timestamp > 0);
+        if sequential && events[index].event_type != EventType::Delay {
+            self.status = Status::Error(IntervalError::NotEditable.to_string());
+            return false;
+        }
+        let gap = effective_gap_ms(events, index).unwrap_or(0);
+        let mut draft = TextEdit::new(gap.to_string());
+        draft.anchor = 0;
+        draft.focus = draft.text.len();
+        draft.focused = true;
+        self.interval_draft = draft;
+        self.interval_edit = Some(IntervalEdit { macro_id, index });
+        self.status = Status::Info(format!("editing interval {gap} ms"));
+        true
+    }
+
+    pub fn commit_interval_edit(&mut self) -> bool {
+        let Some(editing) = self.interval_edit.take() else {
+            return true;
+        };
+        let typed = self.interval_draft.text.trim().parse::<u32>().ok();
+        let current = self.current_interval_ms(&editing.macro_id, editing.index);
+        let outcome = if typed.is_some_and(|ms| current == Some(u64::from(ms))) {
+            Ok((false, typed.unwrap()))
+        } else {
+            parse_interval_ms(&self.interval_draft.text).and_then(|ms| {
+                self.apply_interval(&editing.macro_id, editing.index, ms)
+                    .map(|changed| (changed, ms))
+            })
+        };
+        match outcome {
+            Ok((changed, ms)) => {
+                self.interval_draft = TextEdit::default();
+                self.status = Status::Info(if changed {
+                    format!("interval set to {ms} ms")
+                } else {
+                    format!("interval unchanged: {ms} ms")
+                });
+                true
+            }
+            Err(err) => {
+                self.status = Status::Error(err.to_string());
+                self.interval_edit = Some(editing);
+                false
+            }
+        }
+    }
+
+    fn current_interval_ms(&self, macro_id: &str, index: usize) -> Option<u64> {
+        let macro_def = self.open()?.file.macro_by_id(macro_id)?;
+        effective_gap_ms(&macro_def.events, index)
+    }
+
+    pub fn commit_interval_on_blur(&mut self) -> bool {
+        if self.interval_edit.is_none() {
+            return false;
+        }
+        if self.interval_draft.focused {
+            return false;
+        }
+        if self.commit_interval_edit() {
+            return true;
+        }
+        self.interval_edit = None;
+        self.interval_draft = TextEdit::default();
+        true
+    }
+
+    pub fn cancel_interval_edit(&mut self) {
+        if self.interval_edit.take().is_some() {
+            self.interval_draft = TextEdit::default();
+            self.status = Status::Idle;
+        }
     }
 
     pub fn save_open_profile(&mut self) -> Result<()> {
+        if !self.commit_interval_edit() {
+            anyhow::bail!("interval is invalid");
+        }
         let Some(file_name) = self.open_profile.clone() else {
             anyhow::bail!("no profile open");
         };
@@ -413,6 +581,9 @@ impl Workspace {
     }
 
     pub fn clear_selected_events(&mut self) {
+        if !self.commit_interval_edit() {
+            return;
+        }
         let Some(id) = self.selected_macro.clone() else {
             self.status = Status::Error("no macro selected".to_string());
             return;
@@ -434,6 +605,9 @@ impl Workspace {
     }
 
     pub fn play_selected(&mut self) {
+        if !self.commit_interval_edit() {
+            return;
+        }
         let Some(events) = self.selected().map(|m| m.events.clone()) else {
             self.status = Status::Error("no macro selected".to_string());
             return;
@@ -466,4 +640,8 @@ impl Default for Workspace {
     fn default() -> Self {
         Self::new()
     }
+}
+
+pub fn poll_interval_edit(ws: &mut Workspace, _t: f64, _tx: &mut rune::Tx) -> bool {
+    ws.commit_interval_on_blur()
 }
