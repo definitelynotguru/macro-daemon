@@ -223,12 +223,13 @@ pub fn open_device_names(paths: &[PathBuf]) -> Vec<(PathBuf, String)> {
         .collect()
 }
 
-/// Readiness probe for one configured trigger node, matching what `daemon()` refuses.
-pub fn check_device(path: &std::path::Path) -> std::result::Result<String, String> {
+/// Readiness probe for one trigger node, matching what `daemon()` refuses. When `grab` is
+/// requested, verifies the exclusive grab can be acquired and releases it before returning.
+pub fn check_device(path: &std::path::Path, grab: bool) -> std::result::Result<String, String> {
     if !path.exists() {
         return Err(format!("{} does not exist", path.display()));
     }
-    let device =
+    let mut device =
         Device::open(path).map_err(|err| format!("{} is not readable ({err})", path.display()))?;
     let name = device.name().unwrap_or("<unnamed>").to_string();
     if name == VIRTUAL_DEVICE_NAME {
@@ -236,6 +237,17 @@ pub fn check_device(path: &std::path::Path) -> std::result::Result<String, Strin
             "{} is this daemon's own virtual device",
             path.display()
         ));
+    }
+    if grab {
+        device
+            .grab()
+            .map_err(|err| format!("{} cannot be exclusively grabbed ({err})", path.display()))?;
+        device.ungrab().map_err(|err| {
+            format!(
+                "{} could not release exclusive grab ({err})",
+                path.display()
+            )
+        })?;
     }
     Ok(name)
 }

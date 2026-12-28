@@ -501,7 +501,10 @@ fn daemon(cfg: DaemonConfig, mut profiles: ProfileSet, dry_run: bool) -> Result<
                     }
                     tracing::info!(profile = %profiles.active, "profiles reloaded (SIGHUP)");
                 }
-                Err(e) => tracing::error!(error = %e, "reload failed; keeping previous profiles"),
+                Err(e) => {
+                    let error = format!("{e:#}");
+                    tracing::error!(error = %error, "reload failed; keeping previous profiles");
+                }
             }
         }
 

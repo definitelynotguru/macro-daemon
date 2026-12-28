@@ -63,34 +63,33 @@ fn check_uinput() -> Component {
 }
 
 fn check_triggers(cfg: &DaemonConfig) -> Component {
-    if cfg.devices.is_empty() {
+    let discovered = cfg.devices.is_empty();
+    let paths = if discovered {
         let found = trigger::discover_devices(Some(trigger::VIRTUAL_DEVICE_NAME));
         if found.is_empty() {
             return Component::not_ready(
                 "no readable input devices; add your user to the `input` group, or pass -d /dev/input/eventN",
             );
         }
-        let names = trigger::open_device_names(&found)
-            .into_iter()
-            .map(|(path, name)| format!("{} ({name})", path.display()))
-            .collect::<Vec<_>>()
-            .join(", ");
-        return Component::ready(format!("{} readable input device(s): {names}", found.len()));
-    }
+        found
+    } else {
+        cfg.devices.clone()
+    };
     let mut ready = Vec::new();
     let mut problems = Vec::new();
-    for path in &cfg.devices {
-        match trigger::check_device(path) {
+    for path in &paths {
+        match trigger::check_device(path, cfg.grab) {
             Ok(name) => ready.push(format!("{} ({name})", path.display())),
             Err(err) => problems.push(err),
         }
     }
     if problems.is_empty() {
-        Component::ready(format!(
-            "{} configured device(s): {}",
-            ready.len(),
-            ready.join(", ")
-        ))
+        let kind = if discovered {
+            "readable input device(s)"
+        } else {
+            "configured device(s)"
+        };
+        Component::ready(format!("{} {kind}: {}", ready.len(), ready.join(", ")))
     } else {
         Component::not_ready(problems.join("; "))
     }
