@@ -356,39 +356,50 @@ impl SharedInjector {
         if run.closed {
             return Ok(());
         }
-        let claimed = run.claims.contains(&input);
-        if claimed {
+        if run.claims.contains(&input) {
             if let Some(run) = state.runs.get_mut(&run_id) {
                 run.claims.retain(|held| *held != input);
             }
-            let mut remaining = false;
             if let Some(owners) = state.owners.get_mut(&input) {
                 owners.retain(|owner| *owner != run_id);
-                remaining = !owners.is_empty();
-                if !remaining {
-                    state.owners.remove(&input);
-                }
             }
-            if remaining {
-                return Ok(());
-            }
-            return emit_up(&mut state, input);
         }
-        let active_owner = state.owners.get(&input).is_some_and(|owners| {
-            owners
-                .iter()
-                .any(|owner| state.runs.get(owner).is_some_and(|run| run.active))
-        });
-        if active_owner {
+        let active = state.active_owners(input);
+        state.clear_finished_claims(input, &active);
+        if !active.is_empty() {
             return Ok(());
         }
-        state.owners.remove(&input);
-        for run in state.runs.values_mut() {
+        emit_up(&mut state, input)
+    }
+}
+
+impl SharedState {
+    fn active_owners(&self, input: HeldInput) -> Vec<u64> {
+        self.owners
+            .get(&input)
+            .map(|owners| {
+                owners
+                    .iter()
+                    .copied()
+                    .filter(|owner| self.runs.get(owner).is_some_and(|run| run.active))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn clear_finished_claims(&mut self, input: HeldInput, active: &[u64]) {
+        for run in self.runs.values_mut() {
             if !run.active {
                 run.claims.retain(|held| *held != input);
             }
         }
-        emit_up(&mut state, input)
+        self.runs
+            .retain(|_, run| run.active || !run.claims.is_empty());
+        if active.is_empty() {
+            self.owners.remove(&input);
+        } else if let Some(owners) = self.owners.get_mut(&input) {
+            owners.retain(|owner| active.contains(owner));
+        }
     }
 }
 
@@ -470,5 +481,26 @@ impl Drop for RunInjector {
         if remove {
             state.runs.remove(&self.run_id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn completed_holds_are_pruned_after_release_only_events() {
+        let shared = Arc::new(SharedInjector::new(Box::new(MockInjector::new())));
+        for _ in 0..3 {
+            let mut hold = shared.run();
+            hold.key(30, true).unwrap();
+            drop(hold);
+            let mut release = shared.run();
+            release.key(30, false).unwrap();
+        }
+        let state = shared.lock();
+        assert!(state.runs.is_empty(), "finished runs must not retain state");
+        assert!(state.owners.is_empty());
+        assert!(state.down.is_empty());
     }
 }

@@ -334,6 +334,10 @@ impl SharedRecorder {
         *self.fail_on_key.lock().unwrap() = Some((code, pressed));
     }
 
+    fn clear_failure(&self) {
+        *self.fail_on_key.lock().unwrap() = None;
+    }
+
     fn events(&self) -> Vec<MockEvent> {
         self.state.lock().unwrap().events.clone()
     }
@@ -686,6 +690,204 @@ fn release_all_mid_hold_releases_and_prevents_repress() {
         "shutdown or disable releases the held key and blocks later presses"
     );
     assert!(recorder.down().is_empty());
+}
+
+#[test]
+fn release_only_event_clears_finished_hold_while_active_owner_waits() {
+    let km = keymap();
+    let recorder = SharedRecorder::new();
+    let shared = Arc::new(SharedInjector::new(Box::new(recorder.clone())));
+
+    {
+        let mut hold = shared.run();
+        let mut wait = FakeWait::default();
+        let mut runner = Runner::new(&mut hold, &km, &mut wait);
+        runner
+            .execute(&[MacroEvent::key(224, true)], &play_once(), &mut |_| false)
+            .unwrap();
+    }
+    assert_eq!(recorder.down(), vec![KEY_LEFTCTRL]);
+
+    let entered = Arc::new(Latch::new());
+    let release = Arc::new(Latch::new());
+    let events = wait_macro();
+
+    std::thread::scope(|scope| {
+        let active = scope.spawn(|| {
+            let mut injection = shared.run();
+            let mut wait = ControlledWait {
+                entered: entered.clone(),
+                release: release.clone(),
+            };
+            let mut runner = Runner::new(&mut injection, &km, &mut wait);
+            runner
+                .execute(&events, &play_once(), &mut |_| false)
+                .unwrap();
+        });
+
+        entered.wait();
+        assert_eq!(
+            key_events(&recorder.events()),
+            vec![(KEY_LEFTCTRL, true), (KEY_LEFTCTRL, true)]
+        );
+
+        {
+            let mut release_only = shared.run();
+            let mut wait = FakeWait::default();
+            let mut runner = Runner::new(&mut release_only, &km, &mut wait);
+            runner
+                .execute(&[MacroEvent::key(224, false)], &play_once(), &mut |_| false)
+                .unwrap();
+        }
+        assert_eq!(
+            key_events(&recorder.events()),
+            vec![(KEY_LEFTCTRL, true), (KEY_LEFTCTRL, true)],
+            "physical release waits while an active owner still holds Ctrl"
+        );
+
+        release.open();
+        active.join().unwrap();
+    });
+
+    assert_eq!(
+        key_events(&recorder.events()),
+        vec![
+            (KEY_LEFTCTRL, true),
+            (KEY_LEFTCTRL, true),
+            (KEY_LEFTCTRL, false)
+        ],
+        "after the release-only macro ended the finished hold, the active owner's release emits up"
+    );
+    assert!(recorder.down().is_empty());
+}
+
+#[test]
+fn intentional_hold_ends_when_later_balanced_macro_releases_key() {
+    let km = keymap();
+    let recorder = SharedRecorder::new();
+    let shared = Arc::new(SharedInjector::new(Box::new(recorder.clone())));
+
+    {
+        let mut hold = shared.run();
+        let mut wait = FakeWait::default();
+        let mut runner = Runner::new(&mut hold, &km, &mut wait);
+        runner
+            .execute(&[MacroEvent::key(224, true)], &play_once(), &mut |_| false)
+            .unwrap();
+    }
+    {
+        let events = vec![
+            MacroEvent::key(224, true),
+            MacroEvent::key(5, true),
+            MacroEvent::key(5, false),
+            MacroEvent::key(224, false),
+        ];
+        let mut chord = shared.run();
+        let mut wait = FakeWait::default();
+        let mut runner = Runner::new(&mut chord, &km, &mut wait);
+        runner
+            .execute(&events, &play_once(), &mut |_| false)
+            .unwrap();
+    }
+    assert_eq!(
+        key_events(&recorder.events()),
+        vec![
+            (KEY_LEFTCTRL, true),
+            (KEY_LEFTCTRL, true),
+            (KEY_B, true),
+            (KEY_B, false),
+            (KEY_LEFTCTRL, false)
+        ],
+        "a completed run must not suppress a later balanced macro's key-up"
+    );
+    assert!(recorder.down().is_empty());
+}
+
+#[test]
+fn release_only_run_spares_live_owners_key() {
+    let recorder = SharedRecorder::new();
+    let shared = Arc::new(SharedInjector::new(Box::new(recorder.clone())));
+    let mut owner = shared.run();
+    owner.key(KEY_LEFTCTRL, true).unwrap();
+    let mut other = shared.run();
+    other.key(KEY_LEFTCTRL, false).unwrap();
+    assert_eq!(
+        key_events(&recorder.events()),
+        vec![(KEY_LEFTCTRL, true)],
+        "release-only event must not lift a live owner's key"
+    );
+    assert_eq!(recorder.down(), vec![KEY_LEFTCTRL]);
+    owner.key(KEY_LEFTCTRL, false).unwrap();
+    assert_eq!(
+        key_events(&recorder.events()),
+        vec![(KEY_LEFTCTRL, true), (KEY_LEFTCTRL, false)]
+    );
+    assert!(recorder.down().is_empty());
+}
+
+#[test]
+fn release_all_releases_held_mouse_button() {
+    let recorder = SharedRecorder::new();
+    let shared = Arc::new(SharedInjector::new(Box::new(recorder.clone())));
+    let mut run = shared.run();
+    run.button(0x110, true).unwrap();
+    shared.release_all();
+    assert_eq!(
+        recorder.events(),
+        vec![
+            MockEvent::Button {
+                code: 0x110,
+                pressed: true
+            },
+            MockEvent::Button {
+                code: 0x110,
+                pressed: false
+            },
+            MockEvent::Sync
+        ]
+    );
+    assert!(recorder.down().is_empty());
+}
+
+#[test]
+fn release_all_retries_failed_release_on_next_barrier() {
+    let recorder = SharedRecorder::new();
+    let shared = Arc::new(SharedInjector::new(Box::new(recorder.clone())));
+    let mut run = shared.run();
+    run.key(KEY_A, true).unwrap();
+    recorder.fail_on(KEY_A, false);
+    shared.release_all();
+    assert_eq!(recorder.down(), vec![KEY_A], "failed release stays pending");
+    recorder.clear_failure();
+    shared.release_all();
+    assert_eq!(
+        key_events(&recorder.events()),
+        vec![(KEY_A, true), (KEY_A, false)],
+        "a later barrier retries the failed key-up"
+    );
+    assert!(recorder.down().is_empty());
+}
+
+#[test]
+fn iteration_cap_releases_held_keys() {
+    let km = keymap();
+    let mut injector = MockInjector::new();
+    let mut wait = FakeWait::default();
+    let events = vec![MacroEvent::key(4, true)];
+    let opts = PlaybackOptions {
+        playback_type: PlaybackType::RepeatWhilePressed,
+        num_repeat: 1,
+        repeat_delay: 0,
+        direction: 1,
+    };
+    let stats = {
+        let mut runner = Runner::new(&mut injector, &km, &mut wait);
+        runner.execute(&events, &opts, &mut |_| true).unwrap()
+    };
+    assert_eq!(stats.iterations, 10_000);
+    let keys = key_events(&injector.events);
+    assert_eq!(keys.last(), Some(&(KEY_A, false)));
+    assert!(held_codes(&injector.events).is_empty());
 }
 
 #[test]

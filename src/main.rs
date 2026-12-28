@@ -423,10 +423,7 @@ fn daemon(cfg: DaemonConfig, mut profiles: ProfileSet, dry_run: bool) -> Result<
                         fresh.select_for(current_app.as_deref(), &default_profile)
                     };
                     profiles = fresh;
-                    for (_, flag) in held.lock().unwrap().drain() {
-                        flag.store(false, Ordering::SeqCst);
-                    }
-                    injector.release_all();
+                    stop_active_macros(&held, &toggles, &injector);
                     tracing::info!(profile = %profiles.active, "profiles reloaded (SIGHUP)");
                 }
                 Err(e) => tracing::error!(error = %e, "reload failed; keeping previous profiles"),
@@ -449,10 +446,7 @@ fn daemon(cfg: DaemonConfig, mut profiles: ProfileSet, dry_run: bool) -> Result<
                 profiles.active = next;
                 // Bindings from the profile we left are gone; close their loops now or they
                 // keep running until the iteration cap.
-                for (_, flag) in held.lock().unwrap().drain() {
-                    flag.store(false, Ordering::SeqCst);
-                }
-                injector.release_all();
+                stop_active_macros(&held, &toggles, &injector);
             }
         }
 
@@ -468,10 +462,7 @@ fn daemon(cfg: DaemonConfig, mut profiles: ProfileSet, dry_run: bool) -> Result<
                 let now_enabled = !was;
                 tracing::warn!(enabled = now_enabled, "daemon toggled by hotkey");
                 if !now_enabled {
-                    for (_, flag) in held.lock().unwrap().drain() {
-                        flag.store(false, Ordering::SeqCst);
-                    }
-                    injector.release_all();
+                    stop_active_macros(&held, &toggles, &injector);
                 }
                 continue;
             }
@@ -597,8 +588,20 @@ fn daemon(cfg: DaemonConfig, mut profiles: ProfileSet, dry_run: bool) -> Result<
     }
 
     tracing::info!("shutting down");
-    injector.release_all();
+    stop_active_macros(&held, &toggles, &injector);
     Ok(())
+}
+
+fn stop_active_macros(
+    held: &Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    toggles: &Arc<Mutex<HashMap<String, bool>>>,
+    injector: &SharedInjector,
+) {
+    for (_, flag) in held.lock().unwrap().drain() {
+        flag.store(false, Ordering::SeqCst);
+    }
+    toggles.lock().unwrap().clear();
+    injector.release_all();
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -724,4 +727,29 @@ fn spawn_signal_thread(stop: Arc<AtomicBool>, reload: Arc<AtomicBool>) -> Result
     flag::register(SIGTERM, stop.clone()).context("registering SIGTERM")?;
     tracing::debug!("signal handlers installed (SIGHUP=reload, SIGINT/SIGTERM=stop)");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_active_macros_clears_gates_and_toggles() {
+        let held: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let toggles: Arc<Mutex<HashMap<String, bool>>> = Arc::new(Mutex::new(HashMap::new()));
+        let flag = Arc::new(AtomicBool::new(true));
+        held.lock().unwrap().insert("b1".into(), flag.clone());
+        toggles.lock().unwrap().insert("b1".into(), true);
+        let injector = SharedInjector::new(Box::new(MockInjector::new()));
+
+        stop_active_macros(&held, &toggles, &injector);
+
+        assert!(!flag.load(Ordering::SeqCst), "loop gates must close");
+        assert!(held.lock().unwrap().is_empty());
+        assert!(
+            toggles.lock().unwrap().is_empty(),
+            "toggleRepeat must reset"
+        );
+    }
 }
