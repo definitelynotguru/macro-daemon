@@ -15,6 +15,7 @@
 pub mod apprule;
 pub mod clock;
 pub mod config;
+pub mod diagnostics;
 pub mod engine;
 pub mod init;
 pub mod inject;
@@ -31,6 +32,12 @@ pub use config::{
     Binding, ChordTrigger, DaemonConfig, EventType, Macro, MacroEvent, PlaybackOptions,
     PlaybackType, ProfileFile, ProfileSet, RecordingOptions, TapHoldTrigger, TransparentMacroData,
     TriggerData, TriggerKey, TriggerKind, TriggerTarget,
+};
+pub use diagnostics::{
+    project_receiver_hold_ms, receiver_verdict, ActiveRunSnapshot, DiagnosticsSnapshot,
+    EngineObservation, HeldInput, HeldInputSnapshot, InputAction, ObservedEvent, ObservedHold,
+    ReceiverDelivery, ReceiverSample, ReceiverTiming, RunFinish, RunMeta, RunMonitor, RunTracker,
+    SimulatedPreview, TimingPlan, TimingSource,
 };
 pub use engine::{plan_offsets, unmatched_presses, PressKind, RunStats, Runner, UnmatchedPress};
 pub use inject::{

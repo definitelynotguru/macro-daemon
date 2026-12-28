@@ -40,6 +40,10 @@ one cold attempt and 30 warm holds, keeps the receiver page at
 `e2e/examples/browser-hold.html`, and is not part of this harness's pass
 condition or CI.
 
+The separate plan, observed engine, and optional receiver layers, with live
+daemon status, are described in
+[docs/playback-diagnostics.md](playback-diagnostics.md).
+
 ## How to run
 
 Human-readable table:
@@ -61,9 +65,14 @@ Add `--device` to also run a device-level probe. The probe needs a writable
 writable, and the engine-level result still prints and exits 0.
 
 `--json` keeps stdout to one JSON object in every mode: device and preflight
-notes go to stderr. The object carries `"ok": true` on success. When the device
-probe cannot create or open the virtual device, `--device` writes one error
-object to stdout and exits 1:
+notes go to stderr. The object carries `"ok": true` on success,
+`"pass_basis": "engine-level median hold; no device readback is scored"`, and a
+`device_level` object: `{"status":"not_requested"}` without `--device`,
+`{"status":"unavailable","reason":"..."}` when `--device` is requested and the
+node is missing or not writable, and `{"status":"injected_without_readback",...}`
+when the probe ran. The `pass` field is the engine-level median verdict only and
+never a device-level sample. When the device probe cannot open the virtual
+device, `--device` writes one error object to stdout and exits 1:
 
 ```json
 {

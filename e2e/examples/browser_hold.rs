@@ -56,6 +56,10 @@ struct Cli {
     /// Write a PNG screenshot of the receiver page after the holds finish.
     #[arg(long)]
     snapshot: Option<PathBuf>,
+
+    /// Delay the first press call by this many ms before sending it to Chromium.
+    #[arg(long, default_value_t = 0)]
+    delay_first_press_ms: u64,
 }
 
 struct Failure {
@@ -97,13 +101,17 @@ struct KeyCall {
 struct CdpInjector<'a> {
     devtools: &'a mut DevTools,
     calls: Vec<KeyCall>,
+    delay_first_press_ms: u64,
+    first_press_pending: bool,
 }
 
 impl<'a> CdpInjector<'a> {
-    fn new(devtools: &'a mut DevTools) -> Self {
+    fn new(devtools: &'a mut DevTools, delay_first_press_ms: u64) -> Self {
         Self {
             devtools,
             calls: Vec::new(),
+            delay_first_press_ms,
+            first_press_pending: true,
         }
     }
 
@@ -114,6 +122,12 @@ impl<'a> CdpInjector<'a> {
             )
         })?;
         let started = Instant::now();
+        if pressed && self.first_press_pending {
+            self.first_press_pending = false;
+            if self.delay_first_press_ms > 0 {
+                std::thread::sleep(Duration::from_millis(self.delay_first_press_ms));
+            }
+        }
         let mut params = json!({
             "type": if pressed { "keyDown" } else { "keyUp" },
             "key": browser_key.key,
@@ -676,7 +690,7 @@ fn run(cli: &Cli) -> Result<(), Failure> {
     };
     let mut wait = RealWait;
     let calls = {
-        let mut injector = CdpInjector::new(&mut devtools);
+        let mut injector = CdpInjector::new(&mut devtools, cli.delay_first_press_ms);
         {
             let mut runner = Runner::new(&mut injector, &keymap, &mut wait);
             for _ in 0..total_holds {
@@ -754,6 +768,23 @@ fn run(cli: &Cli) -> Result<(), Failure> {
                 "requested_hold_ms": cli.hold_ms,
                 "tolerance_ms": HOLD_TOLERANCE_MS,
                 "pass": pass,
+                "pass_basis": "observed receiver warm median browser hold within tolerance",
+                "timing_layers": {
+                    "plan": {
+                        "source": "plan",
+                        "authored_hold_ms": cli.hold_ms,
+                        "note": "authored delay between press and release; not a measurement",
+                    },
+                    "engine": {
+                        "source": "observed_engine",
+                        "boundary": "Injector::key call entry for press to call entry for release, wall clock in this harness; not device readback",
+                    },
+                    "receiver": {
+                        "source": "observed_receiver",
+                        "boundary": "DOM keydown to keyup event.timeStamp in headless Chromium; not evdev/uinput, OS focus, or hardware",
+                    },
+                },
+                "delay_first_press_ms": cli.delay_first_press_ms,
                 "protocol": {
                     "cold_attempts": COLD_HOLDS,
                     "warm_holds": cli.warm_holds,
@@ -777,6 +808,17 @@ fn run(cli: &Cli) -> Result<(), Failure> {
         println!(
             "boundary: engine Injector::key call -> CDP Input.dispatchKeyEvent -> DOM keydown/keyup event.timeStamp (headless Chromium; not hardware)"
         );
+        println!(
+            "timing layers: plan = authored {} ms; engine = observed Injector::key call boundary; receiver = observed DOM event.timeStamp",
+            cli.hold_ms
+        );
+        println!("pass basis: observed receiver warm median; engine hold is reported separately");
+        if cli.delay_first_press_ms > 0 {
+            println!(
+                "experiment: first press delayed {} ms before CDP dispatch",
+                cli.delay_first_press_ms
+            );
+        }
         println!("macro: HID usage 8 (E) -> KEY_E (evdev 18) through Runner::execute");
         println!("browser: {browser_display}");
         println!("user agent: {user_agent}");
@@ -880,6 +922,11 @@ fn main() -> ExitCode {
                     json!({
                         "binary": "browser-hold-example",
                         "ok": false,
+                        "pass": Value::Null,
+                        "receiver": {
+                            "status": "unavailable",
+                            "reason": "invalid_arguments",
+                        },
                         "error": {
                             "code": "invalid_arguments",
                             "message": err.to_string().trim(),
@@ -901,6 +948,11 @@ fn main() -> ExitCode {
                     json!({
                         "binary": "browser-hold-example",
                         "ok": false,
+                        "pass": Value::Null,
+                        "receiver": {
+                            "status": "unavailable",
+                            "reason": failure.code,
+                        },
                         "error": {
                             "code": failure.code,
                             "message": format!("{:#}", failure.error),
