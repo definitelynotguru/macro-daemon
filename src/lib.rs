@@ -17,6 +17,7 @@ pub mod clock;
 pub mod config;
 pub mod diagnostics;
 pub mod engine;
+pub mod init;
 pub mod inject;
 pub mod keymap;
 pub mod preflight;

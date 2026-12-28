@@ -2,7 +2,10 @@ use std::path::PathBuf;
 
 use macro_studio::editor::{select_opening, view};
 use macro_studio::workspace::{Status, Workspace};
-use macro_daemon::config::{EventType, MacroEvent};
+use macro_daemon::config::{
+    binding_types, Binding, EventType, Macro, MacroEvent, PlaybackOptions, ProfileFile,
+    TriggerData,
+};
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
 #[test]
@@ -906,4 +909,284 @@ fn timestamped_hold_delay_insert_keeps_original_gap_in_rune() {
         events.iter().map(|event| event.timestamp).collect::<Vec<_>>(),
         vec![0, 200, 600]
     );
+}
+
+fn add_external_hold(dir: &std::path::Path) {
+    let path = dir.join("hold.json");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let mut file: ProfileFile = serde_json::from_str(&text).unwrap();
+    file.macros.push(Macro {
+        id: "hold-KEY_F5".to_string(),
+        name: "hold KEY_F5 for 400 ms".to_string(),
+        events: vec![
+            MacroEvent::key(8, true),
+            MacroEvent::delay(400),
+            MacroEvent::key(8, false),
+        ],
+        recording_options: None,
+        cloud_last_updated_at: String::new(),
+        is_deleted: 0,
+        is_new: 0,
+    });
+    file.bindings.push(Binding {
+        binding_type: binding_types::CUSTOM_ACTION.to_string(),
+        id: Some("trig-KEY_F5".to_string()),
+        config_id: None,
+        macro_id: Some("hold-KEY_F5".to_string()),
+        trigger_data: TriggerData::key(64),
+        playback_options_data: PlaybackOptions::default(),
+        os_macro_type: String::new(),
+        transparent_macro_data: None,
+        is_passthrough: false,
+    });
+    file.validate().unwrap();
+    std::fs::write(&path, serde_json::to_string_pretty(&file).unwrap()).unwrap();
+}
+
+fn edit_delay_to_250(rt: &mut Runtime<Workspace>) {
+    click(rt, "delay-1");
+    type_text(rt, "250");
+    press_key(rt, Key::Enter);
+    assert!(texts_under(rt, "delay-1").iter().any(|t| t == "250 ms"));
+    assert!(rt.state.dirty());
+}
+
+#[test]
+fn stale_save_shows_conflict_bar_and_reload_recovers() {
+    let (_tmp, dir) = temp_profiles(SEQ_EVENTS);
+    let mut rt = runtime_for(&dir);
+    edit_delay_to_250(&mut rt);
+
+    add_external_hold(&dir);
+    let external_bytes = std::fs::read(dir.join("hold.json")).unwrap();
+
+    click(&mut rt, "save");
+    assert!(
+        status_text(&rt).contains("changed on disk"),
+        "{}",
+        status_text(&rt)
+    );
+    assert!(rt.state.dirty(), "the conflict preserves the dirty state");
+    assert_eq!(std::fs::read(dir.join("hold.json")).unwrap(), external_bytes);
+    assert_eq!(rt.state.selected().unwrap().events[1].extra_data, 250);
+
+    assert!(rt.elements().iter().any(|el| el.key.as_deref() == Some("conflict")));
+    assert!(rt
+        .elements()
+        .iter()
+        .any(|el| el.text.as_deref() == Some("CHANGED ON DISK")));
+    assert!(texts_under(&rt, "conflict")
+        .iter()
+        .any(|t| t.contains("Your edits are still here")));
+    assert!(texts_under(&rt, "conflict-reload")
+        .iter()
+        .any(|t| t == "RELOAD"));
+    assert!(texts_under(&rt, "conflict-overwrite")
+        .iter()
+        .any(|t| t == "OVERWRITE"));
+
+    click(&mut rt, "conflict-reload");
+    assert!(rt.state.save_conflict().is_none());
+    assert!(!rt.state.dirty());
+    assert!(rt
+        .elements()
+        .iter()
+        .all(|el| el.exiting || el.key.as_deref() != Some("conflict")));
+    assert!(texts_under(&rt, "delay-1").iter().any(|t| t == "400 ms"));
+    assert!(status_text(&rt).contains("Reloaded"), "{}", status_text(&rt));
+    assert!(rt
+        .state
+        .open()
+        .unwrap()
+        .file
+        .macro_by_id("hold-KEY_F5")
+        .is_some());
+    assert!(rt.state.entries().iter().any(|entry| entry.id == "hold-KEY_F5"));
+}
+
+#[test]
+fn conflict_overwrite_saves_local_edits_over_external_version() {
+    let (_tmp, dir) = temp_profiles(SEQ_EVENTS);
+    let mut rt = runtime_for(&dir);
+    edit_delay_to_250(&mut rt);
+    add_external_hold(&dir);
+    click(&mut rt, "save");
+    assert!(rt.state.save_conflict().is_some());
+
+    click(&mut rt, "conflict-overwrite");
+    assert!(rt.state.save_conflict().is_none());
+    assert!(!rt.state.dirty());
+    assert!(status_text(&rt).contains("Saved"), "{}", status_text(&rt));
+    assert!(texts_under(&rt, "delay-1").iter().any(|t| t == "250 ms"));
+    let saved: ProfileFile =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("hold.json")).unwrap()).unwrap();
+    saved.validate().unwrap();
+    assert_eq!(saved.macro_by_id("m-hold").unwrap().events[1].extra_data, 250);
+    assert!(saved.macro_by_id("hold-KEY_F5").is_none());
+
+    click(&mut rt, "save");
+    assert!(rt.state.save_conflict().is_none());
+    assert!(status_text(&rt).contains("Saved"), "{}", status_text(&rt));
+}
+
+#[test]
+fn clean_save_does_not_clobber_external_update() {
+    let (_tmp, dir) = temp_profiles(SEQ_EVENTS);
+    let mut rt = runtime_for(&dir);
+    assert!(!rt.state.dirty());
+    add_external_hold(&dir);
+    let external_bytes = std::fs::read(dir.join("hold.json")).unwrap();
+
+    click(&mut rt, "save");
+    assert!(
+        status_text(&rt).contains("changed on disk"),
+        "{}",
+        status_text(&rt)
+    );
+    assert_eq!(std::fs::read(dir.join("hold.json")).unwrap(), external_bytes);
+    assert!(rt.state.save_conflict().is_some());
+
+    click(&mut rt, "conflict-reload");
+    assert!(rt.state.save_conflict().is_none());
+    assert!(rt.state.entries().iter().any(|entry| entry.id == "hold-KEY_F5"));
+}
+
+#[test]
+fn removed_profile_conflict_title_and_overwrite_recovery() {
+    let (_tmp, dir) = temp_profiles(SEQ_EVENTS);
+    let mut rt = runtime_for(&dir);
+    edit_delay_to_250(&mut rt);
+    std::fs::remove_file(dir.join("hold.json")).unwrap();
+
+    click(&mut rt, "save");
+    assert!(
+        status_text(&rt).contains("removed from disk"),
+        "{}",
+        status_text(&rt)
+    );
+    assert!(rt
+        .elements()
+        .iter()
+        .any(|el| el.text.as_deref() == Some("REMOVED ON DISK")));
+    assert!(rt.state.dirty());
+    assert!(!dir.join("hold.json").exists());
+
+    click(&mut rt, "conflict-overwrite");
+    assert!(rt.state.save_conflict().is_none());
+    assert!(!rt.state.dirty());
+    let saved: ProfileFile =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("hold.json")).unwrap()).unwrap();
+    assert_eq!(saved.macro_by_id("m-hold").unwrap().events[1].extra_data, 250);
+}
+
+fn multi_profile(profile_name: &str, entries: &[(&str, &str, u16)]) -> String {
+    let macros: Vec<serde_json::Value> = entries
+        .iter()
+        .map(|(id, name, _)| {
+            serde_json::json!({
+                "id": id,
+                "name": name,
+                "events": [
+                    { "type": 2, "page": 1, "code": 8, "extraData": 1, "timestamp": 0 },
+                    { "type": 2, "page": 1, "code": 8, "extraData": 0, "timestamp": 0 }
+                ]
+            })
+        })
+        .collect();
+    let bindings: Vec<serde_json::Value> = entries
+        .iter()
+        .map(|(id, _, trigger)| {
+            serde_json::json!({
+                "type": "customAction",
+                "id": format!("b-{id}"),
+                "macro_id": id,
+                "trigger_data": { "hidCode": trigger, "page": 1, "type": 2, "direction": 1 },
+                "playback_options_data": { "type": 0, "num_repeat": 1, "repeat_delay": 15 }
+            })
+        })
+        .collect();
+    serde_json::to_string_pretty(&serde_json::json!({
+        "version": 1,
+        "profile": { "name": profile_name, "apps": [] },
+        "macros": macros,
+        "bindings": bindings
+    }))
+    .unwrap()
+}
+
+fn two_profiles() -> (tempfile::TempDir, PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("profiles");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("a.json"),
+        multi_profile("a", &[("m-alpha", "alpha", 64), ("m-zeta", "zeta", 65)]),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("b.json"),
+        multi_profile("b", &[("m-beta", "beta", 66)]),
+    )
+    .unwrap();
+    (tmp, dir)
+}
+
+#[test]
+fn revert_clears_a_clean_profile_conflict() {
+    let (_tmp, dir) = temp_profiles(SEQ_EVENTS);
+    let mut rt = runtime_for(&dir);
+    add_external_hold(&dir);
+    click(&mut rt, "save");
+    assert!(rt.state.save_conflict().is_some());
+    assert!(!rt.state.dirty());
+
+    click(&mut rt, "revert");
+    assert!(rt.state.save_conflict().is_none());
+    assert!(rt
+        .elements()
+        .iter()
+        .all(|el| el.exiting || el.key.as_deref() != Some("conflict")));
+    assert_eq!(status_text(&rt), "reverted");
+}
+
+#[test]
+fn reload_after_macro_removal_keeps_profile_and_confirmation() {
+    let (_tmp, dir) = two_profiles();
+    let mut rt = runtime_for(&dir);
+    assert_eq!(rt.state.open_profile.as_deref(), Some("a.json"));
+    assert_eq!(rt.state.selected_macro.as_deref(), Some("m-alpha"));
+
+    std::fs::write(
+        dir.join("a.json"),
+        multi_profile("a", &[("m-zeta", "zeta", 65)]),
+    )
+    .unwrap();
+    click(&mut rt, "save");
+    assert!(rt.state.save_conflict().is_some());
+
+    click(&mut rt, "conflict-reload");
+    assert!(rt.state.save_conflict().is_none());
+    assert_eq!(rt.state.open_profile.as_deref(), Some("a.json"));
+    assert_eq!(rt.state.selected_macro.as_deref(), Some("m-zeta"));
+    assert_eq!(status_text(&rt), "Reloaded a.json from disk");
+}
+
+#[test]
+fn revert_clears_a_conflict_recorded_on_another_profile() {
+    let (_tmp, dir) = two_profiles();
+    let mut rt = runtime_for(&dir);
+    click(&mut rt, "row/b.json/m-beta");
+    assert_eq!(rt.state.open_profile.as_deref(), Some("b.json"));
+    let external = multi_profile("b", &[("m-beta", "beta", 66), ("m-gamma", "gamma", 67)]);
+    std::fs::write(dir.join("b.json"), external).unwrap();
+    click(&mut rt, "save");
+    assert!(rt.state.save_conflict().is_some());
+    assert!(!rt.state.dirty());
+
+    click(&mut rt, "row/a.json/m-alpha");
+    assert!(rt.state.save_conflict().is_none());
+    assert!(rt.state.has_conflicts());
+    click(&mut rt, "revert");
+    assert!(!rt.state.has_conflicts());
+    assert_eq!(status_text(&rt), "reverted");
 }
