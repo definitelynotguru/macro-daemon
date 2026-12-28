@@ -457,6 +457,8 @@ fn replacement_requires_explicit_replace_and_removes_orphans() {
     let text = refused["text"].as_str().unwrap();
     assert!(text.contains("b-paste"), "{text}");
     assert!(text.contains("m-paste"), "{text}");
+    assert!(text.contains("replace:true"), "{text}");
+    assert!(text.contains("preview:true"), "{text}");
     assert_eq!(snapshot(dir.path()), before);
 
     let mut explicit_false = base.clone();
@@ -471,14 +473,43 @@ fn replacement_requires_explicit_replace_and_removes_orphans() {
 
     let mut preview_conflict = base.clone();
     preview_conflict["preview"] = json!(true);
-    let refused_preview = rpc.call("bind_hold", preview_conflict);
-    assert_eq!(refused_preview["isError"], true, "{refused_preview}");
+    let preview_conflict = rpc.tool_json("bind_hold", preview_conflict);
+    assert_eq!(preview_conflict["preview"], true);
+    assert_eq!(preview_conflict["written"], false);
+    assert_eq!(preview_conflict["requires_replace"], true);
+    assert_eq!(
+        preview_conflict["conflict"]["requires_replace"], true,
+        "{preview_conflict}"
+    );
+    assert_eq!(
+        preview_conflict["conflict"]["bindings"][0]["binding_id"],
+        "b-paste"
+    );
+    assert_eq!(
+        preview_conflict["conflict"]["bindings"][0]["macro_id"],
+        "m-paste"
+    );
+    assert_eq!(preview_conflict["old_binding"]["id"], "b-paste");
+    assert_eq!(preview_conflict["new_events"].as_array().unwrap().len(), 3);
     assert!(
-        refused_preview["text"]
-            .as_str()
+        preview_conflict["affected_macros"]
+            .as_array()
             .unwrap()
-            .contains("b-paste"),
-        "{refused_preview}"
+            .iter()
+            .any(|row| row["id"] == "m-paste" && row["action"] == "remove"),
+        "{preview_conflict}"
+    );
+    assert!(
+        preview_conflict.get("preview_token").is_none(),
+        "{preview_conflict}"
+    );
+    assert!(
+        preview_conflict["proposed_file"]["bindings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|binding| binding["id"] != "b-paste"),
+        "{preview_conflict}"
     );
     assert_eq!(snapshot(dir.path()), before);
 
@@ -740,16 +771,15 @@ fn mismatched_internal_profile_name_is_rejected_without_writing() {
         "hold_key": "A",
         "hold_ms": 50
     });
-    for mut args in [base.clone(), base.clone()] {
-        if args == base {
-            args["preview"] = json!(true);
-        }
+    for (preview, label) in [(true, "preview"), (false, "apply")] {
+        let mut args = base.clone();
+        args["preview"] = json!(preview);
         let refused = rpc.call("bind_hold", args);
-        assert_eq!(refused["isError"], true, "{refused}");
+        assert_eq!(refused["isError"], true, "{label}: {refused}");
         let text = refused["text"].as_str().unwrap();
-        assert!(text.contains("renamed.json"), "{text}");
-        assert!(text.contains("editor"), "{text}");
-        assert!(text.contains("declares internal name"), "{text}");
+        assert!(text.contains("renamed.json"), "{label}: {text}");
+        assert!(text.contains("editor"), "{label}: {text}");
+        assert!(text.contains("declares internal name"), "{label}: {text}");
     }
     assert_eq!(snapshot(dir.path()), before);
     let validated = rpc.tool_json(
@@ -1049,22 +1079,30 @@ fn idless_binding_requires_replace_and_removes_its_orphan() {
 }
 
 #[test]
-fn in_place_binding_update_prunes_its_unreferenced_old_macro() {
+fn custom_binding_with_generated_id_requires_replace_and_prunes_orphan() {
     let dir = tempfile::tempdir().unwrap();
     let mut profile = hold_profile("default", "m-custom", "trig-KEY_SCROLLLOCK", 71, 25);
     profile["macros"][0]["events"][2]["code"] = json!(25);
     write_json(&dir.path().join("default.json"), &profile);
+    let before = snapshot(dir.path());
     let mut rpc = Rpc::spawn();
-    let applied = rpc.tool_json(
-        "bind_hold",
-        json!({
-            "profiles_dir": dir.path().display().to_string(),
-            "profile": "default",
-            "trigger": "ScrollLock",
-            "hold_key": "B",
-            "hold_ms": 250
-        }),
-    );
+    let base = json!({
+        "profiles_dir": dir.path().display().to_string(),
+        "profile": "default",
+        "trigger": "ScrollLock",
+        "hold_key": "B",
+        "hold_ms": 250
+    });
+    let refused = rpc.call("bind_hold", base.clone());
+    assert_eq!(refused["isError"], true, "{refused}");
+    let text = refused["text"].as_str().unwrap();
+    assert!(text.contains("trig-KEY_SCROLLLOCK"), "{text}");
+    assert!(text.contains("m-custom"), "{text}");
+    assert_eq!(snapshot(dir.path()), before);
+
+    let mut replace = base;
+    replace["replace"] = json!(true);
+    let applied = rpc.tool_json("bind_hold", replace);
     let removed = applied["affected_macros"]
         .as_array()
         .unwrap()
@@ -1082,6 +1120,7 @@ fn in_place_binding_update_prunes_its_unreferenced_old_macro() {
         .map(|row| row["id"].as_str().unwrap())
         .collect();
     assert_eq!(ids, vec!["hold-KEY_SCROLLLOCK"], "{ids:?}");
+    assert_eq!(file["bindings"].as_array().unwrap().len(), 1);
 }
 
 #[test]

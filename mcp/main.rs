@@ -186,13 +186,13 @@ const BIND_HOLD_ARGS: &[ArgSpec] = &[
         name: "preview",
         kind: ArgKind::Bool,
         required: false,
-        description: "Return the proposed file, old binding, new events, affected macros, and preview_token without writing.",
+        description: "Return the proposed file, old binding, new events, affected macros, and a preview_token without writing. A conflicting binding reports requires_replace and the replacement plan; preview with replace:true for a confirmable token.",
     },
     ArgSpec {
         name: "preview_token",
         kind: ArgKind::String,
         required: false,
-        description: "Token from a preview. Rejected as stale if the file bytes or request changed.",
+        description: "Token from a preview without requires_replace. Rejected as stale if the file bytes or request changed.",
     },
 ];
 
@@ -229,7 +229,7 @@ const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "bind_hold",
-        description: "Write or update one profile so a trigger press plays a macro that holds another key for hold_ms milliseconds. The file is the daemon's ProfileFile JSON. Use preview:true to inspect the exact file, old binding, new events, and affected macros before writing. Replacing a different binding on the same trigger requires replace:true. Pass preview_token from a preview to reject stale state.",
+        description: "Write or update one profile so a trigger press plays a macro that holds another key for hold_ms milliseconds. The file is the daemon's ProfileFile JSON. Use preview:true to inspect the proposed file, old binding, new events, and affected macros before writing. Replacing a different binding on the same trigger requires replace:true. Pass preview_token from a preview to reject stale state.",
         args: BIND_HOLD_ARGS,
     },
     ToolSpec {

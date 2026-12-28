@@ -140,6 +140,8 @@ struct HoldPlan {
     old_macro: Option<Macro>,
     affected_macros: Vec<AffectedMacro>,
     removed_macros: Vec<Macro>,
+    requires_replace: bool,
+    conflict: Value,
 }
 
 impl HoldPlan {
@@ -149,6 +151,7 @@ impl HoldPlan {
         path: &Path,
         trigger: &ResolvedKey,
         hold: &ResolvedKey,
+        preview: bool,
         preview_token: Option<&str>,
     ) -> Value {
         let old_binding = self
@@ -156,8 +159,8 @@ impl HoldPlan {
             .first()
             .or_else(|| self.old_bindings.first());
         let mut value = json!({
-            "preview": preview_token.is_some(),
-            "written": preview_token.is_none(),
+            "preview": preview,
+            "written": !preview,
             "path": path.display().to_string(),
             "file_exists": self.file_exists,
             "profile": self.file.profile.name,
@@ -174,6 +177,8 @@ impl HoldPlan {
             "new_macro": &self.new_macro,
             "new_events": &self.new_macro.events,
             "affected_macros": &self.affected_macros,
+            "requires_replace": self.requires_replace,
+            "conflict": &self.conflict,
             "replaces_bindings": self
                 .displaced_bindings
                 .iter()
@@ -205,10 +210,15 @@ pub fn bind_hold(args: BindHold) -> Result<Value> {
         let token = state_token(&args, &path, &trigger, &hold, state.as_deref());
         ProfileSet::validate_existing(&args.profiles_dir)
             .with_context(|| format!("preview rejected for {}", path.display()))?;
-        let plan = build_plan(&args, &trigger, &hold, &path, state.as_deref())?;
+        let plan = build_plan(&args, &trigger, &hold, &path, state.as_deref(), false)?;
         ProfileSet::validate_replacement(&args.profiles_dir, &path, &plan.file)
             .with_context(|| format!("preview rejected for {}", path.display()))?;
-        return Ok(plan.report(&args, &path, &trigger, &hold, Some(&token)));
+        let token = if plan.requires_replace {
+            None
+        } else {
+            Some(token.as_str())
+        };
+        return Ok(plan.report(&args, &path, &trigger, &hold, true, token));
     }
 
     prepare_write(&args, &trigger, &hold, &path)?;
@@ -219,7 +229,7 @@ pub fn bind_hold(args: BindHold) -> Result<Value> {
     with_profile_lock(&path, || {
         let (plan, _) = prepare_write(&args, &trigger, &hold, &path)?;
         write_profile(&path, &plan.file)?;
-        Ok(plan.report(&args, &path, &trigger, &hold, None))
+        Ok(plan.report(&args, &path, &trigger, &hold, false, None))
     })
 }
 
@@ -241,7 +251,7 @@ fn prepare_write(
     }
     ProfileSet::validate_existing(&args.profiles_dir)
         .with_context(|| format!("write rejected for {}", path.display()))?;
-    let plan = build_plan(args, trigger, hold, path, state.as_deref())?;
+    let plan = build_plan(args, trigger, hold, path, state.as_deref(), true)?;
     ProfileSet::validate_replacement(&args.profiles_dir, path, &plan.file)
         .with_context(|| format!("write rejected for {}", path.display()))?;
     Ok((plan, token))
@@ -261,6 +271,7 @@ fn build_plan(
     hold: &ResolvedKey,
     path: &Path,
     state: Option<&[u8]>,
+    enforce_replace: bool,
 ) -> Result<HoldPlan> {
     let file_exists = state.is_some();
     let mut file = match state {
@@ -335,25 +346,49 @@ fn build_plan(
         .collect();
     let displaced_bindings: Vec<Binding> = old_bindings
         .iter()
-        .filter(|binding| binding.id.as_deref() != Some(&binding_id))
+        .filter(|binding| {
+            !(binding.id.as_deref() == Some(&binding_id)
+                && binding.macro_id.as_deref() == Some(&macro_id))
+        })
         .cloned()
         .collect();
-    if !displaced_bindings.is_empty() && !args.replace {
-        let conflicts: Vec<String> = displaced_bindings
-            .iter()
-            .map(|binding| {
-                let id = binding.id.as_deref().unwrap_or("<unnamed binding>");
-                match binding.macro_id.as_deref() {
-                    Some(macro_id) => format!("binding `{id}` (macro `{macro_id}`)"),
-                    None => format!("binding `{id}`"),
-                }
-            })
-            .collect();
+    let conflict_labels: Vec<String> = displaced_bindings
+        .iter()
+        .map(|binding| {
+            let id = binding.id.as_deref().unwrap_or("<unnamed binding>");
+            match binding.macro_id.as_deref() {
+                Some(macro_id) => format!("binding `{id}` (macro `{macro_id}`)"),
+                None => format!("binding `{id}`"),
+            }
+        })
+        .collect();
+    let requires_replace = !displaced_bindings.is_empty() && !args.replace;
+    let conflict = if requires_replace {
+        json!({
+            "requires_replace": true,
+            "bindings": displaced_bindings
+                .iter()
+                .map(|binding| json!({
+                    "binding_id": binding.id,
+                    "macro_id": binding.macro_id,
+                }))
+                .collect::<Vec<_>>(),
+            "message": format!(
+                "trigger {} in {} is already bound by {}",
+                trigger.evdev_name,
+                path.display(),
+                conflict_labels.join(", ")
+            ),
+        })
+    } else {
+        Value::Null
+    };
+    if requires_replace && enforce_replace {
         bail!(
-            "trigger {} in {} is already bound by {}; pass preview:true to inspect and replace:true to replace it",
+            "trigger {} in {} is already bound by {}; pass replace:true to replace it, or preview:true to inspect the file, old binding, new events, and affected macros",
             trigger.evdev_name,
             path.display(),
-            conflicts.join(", ")
+            conflict_labels.join(", ")
         );
     }
 
@@ -444,6 +479,8 @@ fn build_plan(
         old_macro,
         affected_macros,
         removed_macros,
+        requires_replace,
+        conflict,
     })
 }
 
