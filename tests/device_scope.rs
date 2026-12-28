@@ -4,7 +4,7 @@ use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use macro_daemon::config::{DeviceIdentity, DeviceSelector};
+use macro_daemon::config::{DeviceIdentity, DeviceSelector, TriggerKey};
 use macro_daemon::keymap::Keymap;
 use macro_daemon::preflight;
 use macro_daemon::resolver::{TriggerAction, TriggerPlan, TriggerResolver};
@@ -777,34 +777,12 @@ fn cli_validate_accepts_device_scopes_and_reports_malformed_ones() {
     assert!(err.contains("must not be empty"), "{err}");
 }
 
-#[test]
-fn mcp_bind_does_not_displace_device_scoped_binding_on_same_key() {
-    let tmp = tempfile::tempdir().unwrap();
-    let profiles = tmp.path().join("profiles");
-    std::fs::create_dir_all(&profiles).unwrap();
-    let initial = profile_json(
-        json!([macro_json("m-a", key_events(8))]),
-        json!([with_device(
-            binding_json("b-a", "m-a", key_obj(HID_V)),
-            json!("Keyboard A")
-        )]),
-    );
-    let path = profiles.join("default.json");
-    std::fs::write(&path, serde_json::to_string_pretty(&initial).unwrap()).unwrap();
+fn mcp_tool(name: &str, arguments: Value) -> Value {
     let message = json!({
         "jsonrpc": "2.0",
         "id": 1,
         "method": "tools/call",
-        "params": {
-            "name": "bind_hold",
-            "arguments": {
-                "profile": "default",
-                "profiles_dir": profiles.display().to_string(),
-                "trigger": "V",
-                "hold_key": "E",
-                "hold_ms": 100
-            }
-        }
+        "params": {"name": name, "arguments": arguments}
     });
     let mut child = Command::new(env!("CARGO_BIN_EXE_macro-mcp"))
         .stdin(Stdio::piped())
@@ -815,16 +793,289 @@ fn mcp_bind_does_not_displace_device_scoped_binding_on_same_key() {
     writeln!(child.stdin.as_mut().unwrap(), "{message}").unwrap();
     let output = child.wait_with_output().unwrap();
     let text = String::from_utf8_lossy(&output.stdout);
-    let line = text.lines().find(|line| !line.trim().is_empty()).unwrap();
+    let line = text
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or_else(|| panic!("no response: {}", String::from_utf8_lossy(&output.stderr)));
     let response: Value = serde_json::from_str(line).unwrap();
-    assert!(response["result"]["isError"] != json!(true), "{response}");
+    if let Some(error) = response.get("error") {
+        return json!({"isError": true, "response": response, "error": error});
+    }
+    let result = &response["result"];
+    let body = result["content"][0]["text"].as_str().unwrap_or_default();
+    let parsed = serde_json::from_str::<Value>(body).unwrap_or(Value::Null);
+    json!({
+        "isError": result["isError"].as_bool().unwrap_or(true),
+        "text": body,
+        "json": parsed,
+        "response": response,
+    })
+}
+
+#[test]
+fn mcp_bind_does_not_displace_device_scoped_binding_on_same_key() {
+    let tmp = tempfile::tempdir().unwrap();
+    let profiles = tmp.path().join("profiles");
+    std::fs::create_dir_all(&profiles).unwrap();
+    let scoped_macro = macro_json("hold-KEY_V", key_events(HID_A));
+    let initial = profile_json(
+        json!([scoped_macro.clone()]),
+        json!([with_device(
+            binding_json("trig-KEY_V", "hold-KEY_V", key_obj(HID_V)),
+            json!("Keyboard A")
+        )]),
+    );
+    let path = profiles.join("default.json");
+    std::fs::write(&path, serde_json::to_string_pretty(&initial).unwrap()).unwrap();
+    let args = |hold_key: &str, hold_ms: u32| {
+        json!({
+            "profile": "default",
+            "profiles_dir": profiles.display().to_string(),
+            "trigger": "V",
+            "hold_key": hold_key,
+            "hold_ms": hold_ms
+        })
+    };
+
+    let first = mcp_tool("bind_hold", args("E", 100));
+    assert_eq!(first["isError"], false, "{first}");
+    assert_eq!(first["json"]["written"], true, "{first}");
+    assert_eq!(first["json"]["binding_id"], "trig-KEY_V-2", "{first}");
+    assert_eq!(first["json"]["macro_id"], "hold-KEY_V-2", "{first}");
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let bindings = saved["bindings"].as_array().unwrap();
+    assert_eq!(bindings.len(), 2, "{saved}");
+    assert!(bindings.iter().any(|binding| binding["id"] == "trig-KEY_V"
+        && binding["macro_id"] == "hold-KEY_V"
+        && binding["device"] == "Keyboard A"));
+    assert!(bindings
+        .iter()
+        .any(|binding| binding["id"] == "trig-KEY_V-2"
+            && binding["macro_id"] == "hold-KEY_V-2"
+            && binding.get("device").is_none()));
+    let macros = saved["macros"].as_array().unwrap();
+    assert_eq!(macros.len(), 2, "{saved}");
+    assert!(macros.contains(&scoped_macro), "{saved}");
+    let after_first = std::fs::read(&path).unwrap();
+
+    let repeat = mcp_tool("bind_hold", args("E", 100));
+    assert_eq!(repeat["isError"], false, "{repeat}");
+    assert_eq!(repeat["json"]["binding_id"], "trig-KEY_V-2", "{repeat}");
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        after_first,
+        "repeat bind must stay byte-identical and keep the scoped binding"
+    );
+
+    let updated = mcp_tool("bind_hold", args("R", 75));
+    assert_eq!(updated["isError"], false, "{updated}");
+    assert_eq!(updated["json"]["binding_id"], "trig-KEY_V-2", "{updated}");
     let saved: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     let bindings = saved["bindings"].as_array().unwrap();
     assert_eq!(bindings.len(), 2, "{saved}");
     assert!(bindings
         .iter()
-        .any(|binding| binding["id"] == "b-a" && binding["device"] == "Keyboard A"));
-    assert!(bindings
+        .any(|binding| binding["id"] == "trig-KEY_V" && binding["device"] == "Keyboard A"));
+    assert!(bindings.iter().any(|binding| {
+        binding["id"] == "trig-KEY_V-2"
+            && binding["macro_id"] == "hold-KEY_V-2"
+            && binding.get("device").is_none()
+    }));
+    let macros = saved["macros"].as_array().unwrap();
+    assert_eq!(macros.len(), 2, "{saved}");
+    assert!(macros.contains(&scoped_macro), "{saved}");
+    let global_macro = macros
         .iter()
-        .any(|binding| binding["id"] != "b-a" && binding.get("device").is_none()));
+        .find(|row| row["id"] == "hold-KEY_V-2")
+        .unwrap();
+    assert_eq!(global_macro["events"][0]["code"], 21);
+
+    let updated_bytes = std::fs::read(&path).unwrap();
+    let repeat_updated = mcp_tool("bind_hold", args("R", 75));
+    assert_eq!(repeat_updated["isError"], false, "{repeat_updated}");
+    assert_eq!(std::fs::read(&path).unwrap(), updated_bytes);
+}
+
+#[test]
+fn device_scoped_chord_shadows_identical_global_chord_in_either_order() {
+    let chord = json!({
+        "kind": "chord",
+        "keys": [key_obj(HID_LEFTCTRL), key_obj(HID_V)],
+        "timeout_ms": 100
+    });
+    for scoped_first in [false, true] {
+        let global = binding_json("b-global", "m-global", chord.clone());
+        let scoped = with_device(
+            binding_json("b-scoped", "m-scoped", chord.clone()),
+            json!("Keyboard A"),
+        );
+        let (bindings, scoped_index, global_index) = if scoped_first {
+            (json!([scoped, global]), 0, 1)
+        } else {
+            (json!([global, scoped]), 1, 0)
+        };
+        let profile = profile_json(
+            json!([
+                macro_json("m-global", key_events(8)),
+                macro_json("m-scoped", key_events(9))
+            ]),
+            bindings,
+        );
+        let mut resolver = resolver_for(&profile);
+        assert_eq!(
+            resolver.handle(&sample_on(Some(&device_a()), HID_LEFTCTRL, true), 0),
+            vec![]
+        );
+        assert_eq!(
+            resolver.handle(&sample_on(Some(&device_a()), HID_V, true), 20),
+            vec![fire(scoped_index)],
+            "scoped chord shadows the identical global chord (scoped_first={scoped_first})"
+        );
+        assert_eq!(
+            resolver.handle(&sample_on(Some(&device_a()), HID_V, false), 30),
+            vec![release_binding(scoped_index)]
+        );
+        assert_eq!(
+            resolver.handle(&sample_on(Some(&device_a()), HID_LEFTCTRL, false), 35),
+            vec![]
+        );
+
+        assert_eq!(
+            resolver.handle(&sample_on(Some(&device_b()), HID_LEFTCTRL, true), 100),
+            vec![]
+        );
+        assert_eq!(
+            resolver.handle(&sample_on(Some(&device_b()), HID_V, true), 120),
+            vec![fire(global_index)],
+            "global chord still fires on devices outside the scope"
+        );
+        assert_eq!(
+            resolver.handle(&sample_on(Some(&device_b()), HID_V, false), 130),
+            vec![release_binding(global_index)]
+        );
+        assert_eq!(
+            resolver.handle(&sample_on(Some(&device_b()), HID_LEFTCTRL, false), 135),
+            vec![]
+        );
+    }
+}
+
+#[test]
+fn simultaneous_tap_hold_activations_keep_device_identity_for_cleanup() {
+    let hold_macro = json!({
+        "type": "customAction",
+        "id": "b-caps",
+        "trigger_data": {
+            "kind": "tap_hold",
+            "hidCode": HID_CAPSLOCK,
+            "page": 1,
+            "type": 2,
+            "tapping_term_ms": 400,
+            "tap": {"hidCode": 41, "page": 1, "type": 2},
+            "hold": {"macro_id": "m-hold"}
+        },
+        "playback_options_data": {"type": 0, "num_repeat": 1, "repeat_delay": 15}
+    });
+    let profile = profile_json(
+        json!([macro_json("m-hold", key_events(8))]),
+        json!([hold_macro]),
+    );
+    let mut resolver = resolver_for(&profile);
+    assert_eq!(
+        resolver.handle(&sample_on(Some(&device_a()), HID_CAPSLOCK, true), 0),
+        vec![]
+    );
+    assert_eq!(
+        resolver.handle(&sample_on(Some(&device_b()), HID_CAPSLOCK, true), 50),
+        vec![]
+    );
+    assert_eq!(resolver.advance(399), vec![]);
+    assert_eq!(
+        resolver.advance(400),
+        vec![TriggerAction::HoldMacroStart {
+            binding_index: 0,
+            macro_id: "m-hold".into(),
+            device: Some(device_a()),
+        }]
+    );
+    assert_eq!(
+        resolver.advance(450),
+        vec![TriggerAction::HoldMacroStart {
+            binding_index: 0,
+            macro_id: "m-hold".into(),
+            device: Some(device_b()),
+        }]
+    );
+    assert_eq!(
+        resolver.handle(&sample_on(Some(&device_a()), HID_CAPSLOCK, false), 500),
+        vec![TriggerAction::HoldMacroStop {
+            binding_index: 0,
+            device: Some(device_a()),
+        }]
+    );
+    assert_eq!(
+        resolver.handle(&sample_on(Some(&device_b()), HID_CAPSLOCK, false), 520),
+        vec![TriggerAction::HoldMacroStop {
+            binding_index: 0,
+            device: Some(device_b()),
+        }]
+    );
+    assert_eq!(resolver.advance(1000), vec![]);
+
+    let hold_key = json!({
+        "type": "customAction",
+        "id": "b-caps-key",
+        "trigger_data": {
+            "kind": "tap_hold",
+            "hidCode": HID_CAPSLOCK,
+            "page": 1,
+            "type": 2,
+            "tapping_term_ms": 400,
+            "tap": {"hidCode": 41, "page": 1, "type": 2},
+            "hold": {"hidCode": HID_LEFTCTRL, "page": 1, "type": 2}
+        },
+        "playback_options_data": {"type": 0, "num_repeat": 1, "repeat_delay": 15}
+    });
+    let key_profile = profile_json(json!([]), json!([hold_key]));
+    let mut resolver = resolver_for(&key_profile);
+    assert_eq!(
+        resolver.handle(&sample_on(Some(&device_a()), HID_CAPSLOCK, true), 0),
+        vec![]
+    );
+    assert_eq!(
+        resolver.handle(&sample_on(Some(&device_b()), HID_CAPSLOCK, true), 10),
+        vec![]
+    );
+    assert_eq!(
+        resolver.advance(400),
+        vec![TriggerAction::HoldKeyDown {
+            binding_index: 0,
+            key: TriggerKey::key(HID_LEFTCTRL),
+            device: Some(device_a()),
+        }]
+    );
+    assert_eq!(
+        resolver.advance(410),
+        vec![TriggerAction::HoldKeyDown {
+            binding_index: 0,
+            key: TriggerKey::key(HID_LEFTCTRL),
+            device: Some(device_b()),
+        }]
+    );
+    let cleanup = resolver.reset();
+    assert_eq!(
+        cleanup,
+        vec![
+            TriggerAction::HoldKeyUp {
+                binding_index: 0,
+                key: TriggerKey::key(HID_LEFTCTRL),
+                device: Some(device_a()),
+            },
+            TriggerAction::HoldKeyUp {
+                binding_index: 0,
+                key: TriggerKey::key(HID_LEFTCTRL),
+                device: Some(device_b()),
+            }
+        ]
+    );
 }

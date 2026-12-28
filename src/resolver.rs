@@ -195,10 +195,12 @@ pub enum TriggerAction {
     HoldKeyDown {
         binding_index: usize,
         key: TriggerKey,
+        device: Option<DeviceIdentity>,
     },
     HoldKeyUp {
         binding_index: usize,
         key: TriggerKey,
+        device: Option<DeviceIdentity>,
     },
     TapMacro {
         binding_index: usize,
@@ -207,9 +209,11 @@ pub enum TriggerAction {
     HoldMacroStart {
         binding_index: usize,
         macro_id: String,
+        device: Option<DeviceIdentity>,
     },
     HoldMacroStop {
         binding_index: usize,
+        device: Option<DeviceIdentity>,
     },
 }
 
@@ -286,16 +290,18 @@ impl TriggerResolver {
     /// hold targets that were active (key-up or hold-macro stop).
     pub fn reset(&mut self) -> Vec<TriggerAction> {
         let mut actions = Vec::new();
-        for ((tap_index, _), state) in std::mem::take(&mut self.tap_states) {
+        for ((tap_index, id), state) in std::mem::take(&mut self.tap_states) {
             if let TapState::Holding { emitted: true } = state {
                 let tap = &self.plan.taps[tap_index];
                 match &tap.hold {
                     TriggerTarget::Key(key) => actions.push(TriggerAction::HoldKeyUp {
                         binding_index: tap.binding_index,
                         key: *key,
+                        device: id.device.clone(),
                     }),
                     TriggerTarget::Macro(_) => actions.push(TriggerAction::HoldMacroStop {
                         binding_index: tap.binding_index,
+                        device: id.device.clone(),
                     }),
                 }
             }
@@ -399,10 +405,12 @@ impl TriggerResolver {
                 TriggerTarget::Key(key) => actions.push(TriggerAction::HoldKeyDown {
                     binding_index: tap.binding_index,
                     key: *key,
+                    device: id.device.clone(),
                 }),
                 TriggerTarget::Macro(target) => actions.push(TriggerAction::HoldMacroStart {
                     binding_index: tap.binding_index,
                     macro_id: target.macro_id.clone(),
+                    device: id.device.clone(),
                 }),
             }
             true
@@ -592,12 +600,17 @@ impl TriggerResolver {
             if extends_active {
                 continue;
             }
+            let scoped = chord.device.is_some();
             let better = match &best {
                 None => true,
                 Some((best_index, _, _)) => {
-                    let best_len = self.plan.chords[*best_index].keys.len();
+                    let best_chord = &self.plan.chords[*best_index];
+                    let best_len = best_chord.keys.len();
+                    let best_scoped = best_chord.device.is_some();
                     chord.keys.len() > best_len
-                        || (chord.keys.len() == best_len && index < *best_index)
+                        || (chord.keys.len() == best_len
+                            && ((scoped && !best_scoped)
+                                || (scoped == best_scoped && index < *best_index)))
                 }
             };
             if better {
@@ -773,9 +786,11 @@ impl TriggerResolver {
                     TriggerTarget::Key(key) => actions.push(TriggerAction::HoldKeyUp {
                         binding_index: tap.binding_index,
                         key: *key,
+                        device: id.device.clone(),
                     }),
                     TriggerTarget::Macro(_) => actions.push(TriggerAction::HoldMacroStop {
                         binding_index: tap.binding_index,
+                        device: id.device.clone(),
                     }),
                 },
                 Some(TapState::Holding { emitted: false }) => {}

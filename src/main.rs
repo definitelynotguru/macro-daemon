@@ -12,8 +12,8 @@ use clap::Parser;
 use macro_daemon::apprule;
 use macro_daemon::clock::{CancelToken, Jitter, RealWait};
 use macro_daemon::config::{
-    binding_types, Binding, DaemonConfig, MacroEvent, PlaybackOptions, PlaybackType, ProfileFile,
-    ProfileSet, TriggerData, TriggerTarget,
+    binding_types, Binding, DaemonConfig, DeviceIdentity, MacroEvent, PlaybackOptions,
+    PlaybackType, ProfileFile, ProfileSet, TriggerData, TriggerTarget,
 };
 use macro_daemon::diagnostics::{
     EngineObservation, ReceiverTiming, RunFinish, RunMeta, RunMonitor, TimingPlan,
@@ -1081,7 +1081,8 @@ enum HoldEntry {
     Macro(Arc<Mutex<HoldMacroState>>),
 }
 
-type HoldRegistry = Arc<Mutex<HashMap<usize, HoldEntry>>>;
+type HoldKey = (usize, Option<DeviceIdentity>);
+type HoldRegistry = Arc<Mutex<HashMap<HoldKey, HoldEntry>>>;
 
 fn display_app(app: Option<&std::path::Path>) -> String {
     app.map(|path| path.display().to_string())
@@ -1472,11 +1473,25 @@ fn execute_trigger_actions(
                     trigger::emit_key_target(injector, keymap, key, false);
                 }
             }
-            TriggerAction::HoldKeyDown { binding_index, key } => {
-                start_hold_key(keymap, injector, holds, *binding_index, key);
+            TriggerAction::HoldKeyDown {
+                binding_index,
+                key,
+                device,
+            } => {
+                start_hold_key(
+                    keymap,
+                    injector,
+                    holds,
+                    (*binding_index, device.clone()),
+                    key,
+                );
             }
-            TriggerAction::HoldKeyUp { binding_index, .. } => {
-                stop_hold_key(holds, *binding_index);
+            TriggerAction::HoldKeyUp {
+                binding_index,
+                device,
+                ..
+            } => {
+                stop_hold_key(holds, (*binding_index, device.clone()));
             }
             TriggerAction::TapMacro {
                 binding_index,
@@ -1521,6 +1536,7 @@ fn execute_trigger_actions(
             TriggerAction::HoldMacroStart {
                 binding_index,
                 macro_id,
+                device,
             } => {
                 let Some(profile) = profile else {
                     tracing::warn!(
@@ -1550,15 +1566,18 @@ fn execute_trigger_actions(
                     runs,
                     next_run,
                     holds,
-                    *binding_index,
+                    (*binding_index, device.clone()),
                     gate,
                     mac.events.clone(),
                     mac.name.clone(),
                     monitor,
                 );
             }
-            TriggerAction::HoldMacroStop { binding_index } => {
-                stop_hold_macro(holds, *binding_index, monitor);
+            TriggerAction::HoldMacroStop {
+                binding_index,
+                device,
+            } => {
+                stop_hold_macro(holds, (*binding_index, device.clone()), monitor);
             }
         }
     }
@@ -1682,12 +1701,12 @@ fn release_unmatched_with(
                     tracing::warn!(%error, "failed to sync hold target release");
                 }
                 released.push(match press.kind {
-                    PressKind::Key => macro_daemon::diagnostics::HeldInput::Key {
-                        evdev: press.evdev,
-                    },
-                    PressKind::Button => macro_daemon::diagnostics::HeldInput::Button {
-                        evdev: press.evdev,
-                    },
+                    PressKind::Key => {
+                        macro_daemon::diagnostics::HeldInput::Key { evdev: press.evdev }
+                    }
+                    PressKind::Button => {
+                        macro_daemon::diagnostics::HeldInput::Button { evdev: press.evdev }
+                    }
                 });
             }
             Err(error) => {
@@ -1711,7 +1730,7 @@ fn start_hold_macro(
     runs: &RunRegistry,
     next_run: &Arc<AtomicU64>,
     holds: &HoldRegistry,
-    binding_index: usize,
+    hold_key: HoldKey,
     gate_key: String,
     events: Vec<MacroEvent>,
     label: String,
@@ -1746,7 +1765,7 @@ fn start_hold_macro(
     holds
         .lock()
         .unwrap()
-        .insert(binding_index, HoldEntry::Macro(state.clone()));
+        .insert(hold_key.clone(), HoldEntry::Macro(state.clone()));
     let run_id = next_run.fetch_add(1, Ordering::Relaxed);
     runs.lock().unwrap().insert(
         run_id,
@@ -1853,7 +1872,7 @@ fn start_hold_macro(
             },
             Some(format!("could not spawn hold target thread: {error}")),
         );
-        holds.lock().unwrap().remove(&binding_index);
+        holds.lock().unwrap().remove(&hold_key);
         remove_own_run(runs, run_id);
         inflight.fetch_sub(1, Ordering::SeqCst);
         tracing::error!(macro = %label, %error, "could not spawn hold target thread");
@@ -1872,12 +1891,12 @@ fn start_hold_key(
     keymap: &Keymap,
     injector: &Arc<SharedInjector>,
     holds: &HoldRegistry,
-    binding_index: usize,
+    hold_key: HoldKey,
     key: &macro_daemon::config::TriggerKey,
 ) {
-    if holds.lock().unwrap().contains_key(&binding_index) {
+    if holds.lock().unwrap().contains_key(&hold_key) {
         tracing::warn!(
-            binding = binding_index,
+            binding = hold_key.0,
             "hold target already active; ignoring duplicate start"
         );
         return;
@@ -1897,13 +1916,13 @@ fn start_hold_key(
         return;
     }
     holds.lock().unwrap().insert(
-        binding_index,
+        hold_key,
         HoldEntry::Key(HoldKeyState { run, input: target }),
     );
 }
 
-fn stop_hold_key(holds: &HoldRegistry, binding_index: usize) {
-    let Some(entry) = holds.lock().unwrap().remove(&binding_index) else {
+fn stop_hold_key(holds: &HoldRegistry, hold_key: HoldKey) {
+    let Some(entry) = holds.lock().unwrap().remove(&hold_key) else {
         return;
     };
     let HoldEntry::Key(mut held) = entry else {
@@ -1914,8 +1933,8 @@ fn stop_hold_key(holds: &HoldRegistry, binding_index: usize) {
     }
 }
 
-fn stop_hold_macro(holds: &HoldRegistry, binding_index: usize, monitor: &RunMonitor) {
-    let Some(entry) = holds.lock().unwrap().remove(&binding_index) else {
+fn stop_hold_macro(holds: &HoldRegistry, hold_key: HoldKey, monitor: &RunMonitor) {
+    let Some(entry) = holds.lock().unwrap().remove(&hold_key) else {
         return;
     };
     let HoldEntry::Macro(state) = entry else {
@@ -2554,7 +2573,7 @@ mod tests {
             &fixture.runs,
             &fixture.next_run,
             &holds,
-            0,
+            (0, None),
             "b-hold".into(),
             vec![MacroEvent::key(4, true)],
             "hold-ctrl".into(),
@@ -2569,7 +2588,7 @@ mod tests {
         );
 
         let stop_at = Instant::now();
-        stop_hold_macro(&holds, 0, &fixture.monitor);
+        stop_hold_macro(&holds, (0, None), &fixture.monitor);
         fixture
             .recorder
             .wait_for_up(30, stop_at, Duration::from_millis(100));
@@ -2596,7 +2615,7 @@ mod tests {
             &fixture.runs,
             &fixture.next_run,
             &holds,
-            0,
+            (0, None),
             "b-hold".into(),
             events,
             "hold-long".into(),
@@ -2605,7 +2624,7 @@ mod tests {
         fixture.recorder.wait_for_down(30, Duration::from_secs(2));
         thread::sleep(Duration::from_millis(20));
         let stop_at = Instant::now();
-        stop_hold_macro(&holds, 0, &fixture.monitor);
+        stop_hold_macro(&holds, (0, None), &fixture.monitor);
         fixture
             .recorder
             .wait_for_up(30, stop_at, Duration::from_millis(100));
@@ -2641,7 +2660,7 @@ mod tests {
             &fixture.runs,
             &fixture.next_run,
             &holds,
-            0,
+            (0, None),
             "b-hold".into(),
             key_a_wait_events(),
             "hold-long".into(),
@@ -2670,11 +2689,11 @@ mod tests {
         let fixture = FireFixture::new();
         let holds: HoldRegistry = Arc::new(Mutex::new(HashMap::new()));
         let ctrl = macro_daemon::config::TriggerKey::key(224);
-        start_hold_key(&fixture.keymap, &fixture.injector, &holds, 0, &ctrl);
-        start_hold_key(&fixture.keymap, &fixture.injector, &holds, 1, &ctrl);
+        start_hold_key(&fixture.keymap, &fixture.injector, &holds, (0, None), &ctrl);
+        start_hold_key(&fixture.keymap, &fixture.injector, &holds, (1, None), &ctrl);
         assert_eq!(fixture.recorder.down_keys(), vec![29]);
 
-        stop_hold_key(&holds, 0);
+        stop_hold_key(&holds, (0, None));
         assert_eq!(
             fixture.recorder.down_keys(),
             vec![29],
@@ -2701,7 +2720,7 @@ mod tests {
             "first release must not emit key-up"
         );
 
-        stop_hold_key(&holds, 1);
+        stop_hold_key(&holds, (1, None));
         assert!(fixture.recorder.down_keys().is_empty());
         assert_eq!(ups(&fixture.recorder), 1);
         assert!(holds.lock().unwrap().is_empty());
@@ -2719,7 +2738,7 @@ mod tests {
             &fixture.runs,
             &fixture.next_run,
             &holds,
-            0,
+            (0, None),
             "b-hold".into(),
             vec![MacroEvent::key(224, true)],
             "hold-ctrl".into(),
@@ -2729,8 +2748,8 @@ mod tests {
         fixture.wait_for_idle(Duration::from_secs(2));
 
         let ctrl = macro_daemon::config::TriggerKey::key(224);
-        start_hold_key(&fixture.keymap, &fixture.injector, &holds, 1, &ctrl);
-        stop_hold_key(&holds, 1);
+        start_hold_key(&fixture.keymap, &fixture.injector, &holds, (1, None), &ctrl);
+        stop_hold_key(&holds, (1, None));
         assert_eq!(
             fixture.recorder.down_keys(),
             vec![29],
@@ -2751,7 +2770,7 @@ mod tests {
             "no key-up while the retained hold macro still owns the key"
         );
 
-        stop_hold_macro(&holds, 0, &fixture.monitor);
+        stop_hold_macro(&holds, (0, None), &fixture.monitor);
         assert!(fixture.recorder.down_keys().is_empty());
         assert_eq!(
             fixture
@@ -2769,6 +2788,51 @@ mod tests {
             1
         );
         assert!(holds.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn hold_macro_activations_for_one_binding_stop_independently_per_device() {
+        let fixture = FireFixture::new();
+        let holds: HoldRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let device = |name: &str| DeviceIdentity {
+            name: name.to_string(),
+            uniq: None,
+            phys: None,
+            vendor: 1,
+            product: 1,
+        };
+        let a = device("Keyboard A");
+        let b = device("Keyboard B");
+        for activation in [a.clone(), b.clone()] {
+            start_hold_macro(
+                &fixture.cfg,
+                &fixture.keymap,
+                &fixture.injector,
+                &fixture.inflight,
+                &fixture.runs,
+                &fixture.next_run,
+                &holds,
+                (0, Some(activation)),
+                "b-hold".into(),
+                vec![MacroEvent::key(4, true)],
+                "hold-ctrl".into(),
+                &fixture.monitor,
+            );
+        }
+        fixture.recorder.wait_for_down(30, Duration::from_secs(2));
+        fixture.wait_for_idle(Duration::from_secs(2));
+        assert_eq!(holds.lock().unwrap().len(), 2);
+
+        stop_hold_macro(&holds, (0, Some(a)), &fixture.monitor);
+        assert_eq!(holds.lock().unwrap().len(), 1);
+        assert_eq!(
+            fixture.recorder.down_keys(),
+            vec![30],
+            "the other device's activation still owns the held key"
+        );
+        stop_hold_macro(&holds, (0, Some(b)), &fixture.monitor);
+        assert!(holds.lock().unwrap().is_empty());
+        assert!(fixture.recorder.down_keys().is_empty());
     }
 
     #[test]
@@ -2907,6 +2971,7 @@ mod tests {
             &[TriggerAction::HoldMacroStart {
                 binding_index: 0,
                 macro_id: "m-hold".to_string(),
+                device: None,
             }],
             &plan,
             Some(&profile),
@@ -2927,7 +2992,10 @@ mod tests {
         assert!(!holds.lock().unwrap().is_empty());
 
         execute_trigger_actions(
-            &[TriggerAction::HoldMacroStop { binding_index: 0 }],
+            &[TriggerAction::HoldMacroStop {
+                binding_index: 0,
+                device: None,
+            }],
             &plan,
             Some(&profile),
             &fixture.cfg,
@@ -2943,7 +3011,6 @@ mod tests {
         );
         assert!(fixture.recorder.down_keys().is_empty());
         assert!(holds.lock().unwrap().is_empty());
-
     }
 
     fn read_status(path: &std::path::Path) -> serde_json::Value {
@@ -3134,11 +3201,7 @@ mod tests {
             Ok(())
         }
 
-        fn wheel(
-            &mut self,
-            _axis: macro_daemon::inject::WheelAxis,
-            _delta: i32,
-        ) -> Result<()> {
+        fn wheel(&mut self, _axis: macro_daemon::inject::WheelAxis, _delta: i32) -> Result<()> {
             Ok(())
         }
 
@@ -3220,6 +3283,5 @@ mod tests {
         assert_eq!(after.held_inputs.len(), 1);
         assert_eq!(after.held_inputs[0].input, HeldInput::Key { evdev: 30 });
         assert!(after.held_inputs[0].intentional);
-
     }
 }

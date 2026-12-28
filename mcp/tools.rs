@@ -514,8 +514,8 @@ fn build_plan(
         },
     };
 
-    let binding_id = draft.binding_id.clone();
-    let macro_id = draft.macro_id.clone();
+    let (binding_id, macro_id) =
+        generated_ids_for(&file, trigger, &draft.binding_id, &draft.macro_id);
     let new_macro = Macro {
         id: macro_id.clone(),
         name: draft.name.clone(),
@@ -764,6 +764,39 @@ fn same_trigger(binding: &Binding, trigger: &ResolvedKey) -> bool {
             key.hid_code == trigger.hid_usage && key.page == trigger.page && key.direction == 1
         }
         TriggerData::Chord(_) => false,
+    }
+}
+
+/// Generated binding/macro ids must not overwrite bindings preserved by another trigger or
+/// device scope. Prefer the base ids; if a preserved binding uses either, pick the first
+/// deterministic suffix that leaves both untouched so repeat writes stay idempotent.
+fn generated_ids_for(
+    file: &ProfileFile,
+    trigger: &ResolvedKey,
+    base_binding: &str,
+    base_macro: &str,
+) -> (String, String) {
+    let preserved: Vec<&Binding> = file
+        .bindings
+        .iter()
+        .filter(|binding| !same_trigger(binding, trigger))
+        .collect();
+    let available = |binding_id: &str, macro_id: &str| {
+        !preserved.iter().any(|binding| {
+            binding.id.as_deref() == Some(binding_id) || binding.references_macro(macro_id)
+        })
+    };
+    if available(base_binding, base_macro) {
+        return (base_binding.to_string(), base_macro.to_string());
+    }
+    let mut suffix = 2u64;
+    loop {
+        let binding_id = format!("{base_binding}-{suffix}");
+        let macro_id = format!("{base_macro}-{suffix}");
+        if available(&binding_id, &macro_id) {
+            return (binding_id, macro_id);
+        }
+        suffix += 1;
     }
 }
 
