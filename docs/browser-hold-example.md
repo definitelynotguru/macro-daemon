@@ -159,15 +159,15 @@ of target). Cold versus warm separation is done by the harness.
 ### Delayed delivery and unavailable receiver checks
 
 On 2026-12-29 on the same 4-vCPU Linux machine, Chrome 159 headless, release
-example, `--hold-ms 400 --warm-holds 30 --json` reported warm browser hold
-median 400.85 ms (min 398.7, max 403.2, 30/30 within ±10 ms), warm engine hold
-median 400.633 ms, cold engine 400.734 ms and browser 400.9 ms, and `pass:
-true` on the receiver warm median.
+example at the final branch head, `--hold-ms 400 --warm-holds 30 --json`
+reported warm browser hold median 400.7 ms (min 400.1, max 402.0, 30/30 within
+±10 ms), warm engine hold median 400.482 ms, cold engine 400.588 ms and
+browser 397.8 ms, and `pass: true` on the receiver warm median.
 
 With `--delay-first-press-ms 60 --warm-holds 3`, the cold hold reported engine
-400.551 ms and browser 340.6 ms. The bridge delta was -59.951 ms and the error
-against 400 ms was -59.4 ms. The engine value stayed near 400 ms; only the
-receiver measurement shortened. Warm holds returned to 401.0 ms median because
+400.911 ms and browser 340.8 ms. The bridge delta was -60.111 ms and the error
+against 400 ms was -59.2 ms. The engine value stayed near 400 ms; only the
+receiver measurement shortened. Warm holds returned to 400.2 ms median because
 the flag delays only the first press.
 
 With `--browser /definitely/missing/chrome --json`, the example exited 1 and

@@ -81,9 +81,9 @@ runs=1  single_run_ms=400  total_ms=400
 
 observed engine (wall clock at Injector call boundary; MockInjector, not /dev/uinput):
   run1 event 0 (macro event 0, planned +0ms) observed +0.000ms  KEY_E (18) down
-  run1 event 1 (macro event 2, planned +400ms) observed +400.114ms  KEY_E (18) up
-  hold KEY_E (18): observed 400.114 ms (planned 400 ms)
-  total elapsed 400.145 ms, iterations 1, injected 2, skipped 0, cancelled false
+  run1 event 1 (macro event 2, planned +400ms) observed +400.113ms  KEY_E (18) up
+  hold KEY_E (18): observed 400.113 ms (planned 400 ms)
+  total elapsed 400.143 ms, iterations 1, injected 2, skipped 0, cancelled false
   held keys at completion: none
 
 receiver: unavailable (no receiver attached; this command observes the engine call boundary only)
