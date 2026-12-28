@@ -32,6 +32,10 @@ Three layers, one direction of flow:
    - `picker: Option<PickerKind>` and `picker_query: TextEdit` — the key picker's target
      (trigger, new press, or new release) and search text. The key list is filtered from the
      embedded keymap, keeping Keypad 4 (HID 92) and top-row 4 (HID 33) distinct.
+   - `recording: Option<ActiveRecording>` — one active take: its target (selected macro or open
+     draft), in-memory capture (key transitions, held keys, times, ignored count), displayed
+     elapsed milliseconds, and next poll deadline. `recorder.rs` owns capture and take
+     conversion; recording never touches disk or `persist.rs`.
    - `dirty: bool`, `status: Status` (idle / error(String) / info(String) with a timestamp
      so the status bar can fade a message after a few seconds). A pending draft counts as
      dirty so REVERT stays available to discard it.
@@ -50,10 +54,14 @@ Three layers, one direction of flow:
      the daemon replays with. Unknown usages render as `usage(page, code)`, mirroring the
      daemon's skip-unknown posture.
    - Structural edits over `Vec<MacroEvent>`: `append_key_event`, `insert_delay_after`,
-     `delete_event`, `move_event`. Sequential macros use `type:4` delay rows; timestamped
-     macros shift or rewrite timestamps so later gaps stay intact. Inserting a delay between
-     an adjacent zero-gap press and release works for both representations, including a
-     timestamp-only hold that collapsed to all-zero timestamps.
+     `delete_event`, `move_event`, `trim_events`. Sequential macros use `type:4` delay rows;
+     timestamped macros shift or rewrite timestamps so later gaps stay intact. Inserting a
+     delay between an adjacent zero-gap press and release works for both representations,
+     including a timestamp-only hold that collapsed to all-zero timestamps. `trim_events`
+     drops leading and trailing delay rows and subtracts a leading timestamp offset. When
+     dropping a timestamped lead makes every timestamp zero, ignored Delay extras are cleared
+     so the sequential fallback does not activate rows that were previously ignored by
+     timestamp mode.
    - helpers: `macro_total_ms(events)`, `is_key_down/up`, `human_trigger(TriggerData)`.
 3. **Views** render from `Workspace` and mutate it through `&mut self` methods
    (`select_profile`, `update_event`, `save_profile`, …) that keep invariants:
@@ -68,8 +76,35 @@ No second parser anywhere: load is `serde_json::from_str::<ProfileFile>`, save i
 The window title is `Macro Editor`. The view is one function of `Workspace`, not a second model.
 
 - Left rail, titled MACROS. Rows are a radio and the macro name, flattened across profile files and sorted by name. The selected row is orange with a filled dot. Selecting a row sets `open_profile` and `selected_macro` and discards any incomplete draft.
-- Center. The macro name with its trigger button (and a DRAFT badge while drafting), then either the key picker or the event toolbar and one horizontal chip strip: key down, delay (`N ms`), key up. Key chips select their event; clicking a delay or gap chip also opens the inline interval editor. The toolbar appends presses and releases through the picker, inserts a delay after the selected event, and moves or deletes the selected event. When a save conflicts, a red-bordered conflict bar sits between the heading and the canvas with the file state, `RELOAD`, and `OVERWRITE`.
-- Bottom bar. Gear prints the profiles directory. CLEAR empties the selected macro's events. START plays that macro through `MockInjector` and `FakeWait` and reports a simulated preview of the injected count and planned total milliseconds, stating that engine and receiver timing were not observed; it refuses an incomplete draft. Record does not write events. REVERT reloads the directory and discards unsaved edits, conflicts, and any draft. SAVE writes the open profile after `ProfileFile::validate`, refuses while a draft is incomplete, and pauses on a stale or missing disk version without touching disk or discarding dirty state.
+- Center. The macro name with its trigger button (and a DRAFT badge while drafting), then either the key picker or the event toolbar and one horizontal chip strip: key down, delay (`N ms`), key up. Key chips select their event; clicking a delay or gap chip also opens the inline interval editor. The toolbar appends presses and releases through the picker, inserts a delay after the selected event, moves or deletes the selected event, and trims boundary delays with TRIM when any exist. While recording, the canvas is replaced by the recording panel: pulsing RECORDING header with elapsed time, FOCUSED WINDOW ONLY badge, live key and pause chips, held-key line, stats, and CANCEL and STOP buttons. When a save conflicts, a red-bordered conflict bar sits between the heading and the canvas with the file state, `RELOAD`, and `OVERWRITE`.
+- Bottom bar. Gear prints the profiles directory. CLEAR empties the selected macro's events. START plays that macro through `MockInjector` and `FakeWait` and reports a simulated preview of the injected count and planned total milliseconds, stating that engine and receiver timing were not observed; it refuses an incomplete draft. Record starts and stops focused-window recording; while a take runs the bar shows RECORDING, elapsed time, and a red square Stop button instead of the idle controls. REVERT reloads the directory and discards unsaved edits, conflicts, and any draft. SAVE writes the open profile after `ProfileFile::validate`, refuses while a draft is incomplete, and pauses on a stale or missing disk version without touching disk or discarding dirty state.
+
+## Recording
+
+Recording is opt-in and visible. Clicking record with a macro selected or a draft open creates
+`ActiveRecording` and focuses the recording panel. That panel alone mounts
+`on_physical_input`, so Rune delivers physical keys only while the window and panel have focus;
+when recording is off there is no handler and no capture. Keys are never logged, and a cancelled
+take is dropped without touching the profile.
+
+STOP and focus loss keep the take; CANCEL discards it. Window blur, in-window focus loss, a 2
+minute timeout, and a 256 key-transition cap also end the take. A 100 ms poll wake keeps elapsed
+time and the timeout advancing while the window is idle. Keys still held at take end receive
+release events in reverse press order; repeats are ignored, releases without a captured press
+are ignored (so keys held before clicking record cannot leave a lone release or replace the
+macro), and keys outside
+the embedded keymap are skipped and counted.
+
+`recorder.rs` converts a kept take into the existing sequential shape: key events with `type:4`
+delay rows between them, zero timestamps, and no leading or trailing dead air. Times use Rune's
+input arrival time when the host provides it and fall back to the frame clock rounded to
+milliseconds. Applying the take replaces the selected macro's events (dirty) or the draft's
+events (materializing once its trigger exists), so interval chips, START planning, TRIM,
+validation, SAVE, and stale-save checks stay on the existing path with no persistence changes.
+A fresh take is already tight, so TRIM is enabled only for boundary delays or a leading
+timestamp offset. Loading or reloading the workspace, reloading the open profile, or selecting
+another profile or macro invalidates an active take, and the conflict bar is hidden while
+recording, so a stale take or RELOAD cannot overwrite freshly loaded disk state.
 
 ## Round-trip discipline
 
@@ -89,7 +124,7 @@ a round-trip test loads, saves, reloads, and compares.
 
 ## Motion
 
-Selection fill and selected-chip borders use Rune's `motion::SNAPPY`. Purpose is state indication on controls used tens of times a day, so the motion is the token spring and nothing else. Chips, toolbar buttons, the key picker, the conflict bar, and playback do not animate on mount or exit; the picker is keyboard-initiated and the conflict bar is a blocking status notice, so both appear at once. The START simulated preview readout is data the user reads, so it appears without motion. Rune snaps spatial travel under reduced motion. The first frame does not animate.
+Selection fill and selected-chip borders use Rune's `motion::SNAPPY`. Purpose is state indication on controls used tens of times a day, so the motion is the token spring and nothing else. The recording header pulse is the one continuous animation: a 1.2 s opacity `Cycle` on the red dot, still at full opacity under reduced motion. Chips, toolbar buttons, the key picker, the conflict bar, and playback do not animate on mount or exit; the picker is keyboard-initiated and the conflict bar is a blocking status notice, so both appear at once. The START simulated preview readout is data the user reads, so it appears without motion. Rune snaps spatial travel under reduced motion. The first frame does not animate.
 
 ## CLI
 
