@@ -723,6 +723,15 @@ impl ProfileSet {
         Ok((profiles, sources))
     }
 
+    /// Validate the profiles already on disk without requiring the directory to exist or
+    /// contain a profile.
+    pub fn validate_existing(dir: &std::path::Path) -> Result<()> {
+        if !dir.exists() {
+            return Ok(());
+        }
+        Self::read_dir(dir).map(|_| ())
+    }
+
     /// Validate `dir` as it would look with `file` written at `target`. Rejects a broken
     /// neighbour, two other files with the same name, or a proposed name already used by
     /// another file, before the writer changes any bytes.

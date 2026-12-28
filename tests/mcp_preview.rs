@@ -299,6 +299,23 @@ fn preview_shows_plan_without_touching_files_and_token_applies_it() {
         preview["path"],
         dir.path().join("default.json").display().to_string()
     );
+    assert_eq!(preview["proposed_file"]["profile"]["name"], "default");
+    assert_eq!(
+        preview["proposed_file"]["macros"].as_array().unwrap().len(),
+        3
+    );
+    assert_eq!(
+        preview["proposed_file"]["bindings"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    assert!(preview["proposed_file"]["bindings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|binding| binding["id"] != "b-paste"));
     assert_eq!(preview["old_binding"]["id"], "b-paste");
     assert_eq!(preview["old_binding"]["macro_id"], "m-paste");
     assert_eq!(preview["old_binding"]["trigger_data"]["hidCode"], 71);
@@ -391,6 +408,18 @@ fn preview_of_new_profile_creates_nothing_until_applied() {
     assert_eq!(preview["old_bindings"], json!([]));
     assert_eq!(preview["new_events"].as_array().unwrap().len(), 3);
     assert!(preview["affected_macros"].is_array());
+    assert_eq!(preview["proposed_file"]["profile"]["name"], "sentence");
+    assert_eq!(
+        preview["proposed_file"]["macros"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(
+        preview["proposed_file"]["bindings"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
 
     let applied = rpc.tool_json(
         "bind_hold",
@@ -523,7 +552,7 @@ fn stale_preview_token_is_rejected_without_writing() {
         "stale confirmation must not write"
     );
 
-    let preview = rpc.tool_json("bind_hold", preview_args);
+    let preview = rpc.tool_json("bind_hold", preview_args.clone());
     let fresh_token = preview["preview_token"].as_str().unwrap().to_string();
     let before_changed_request = snapshot(dir.path());
     let mut changed_request = args.clone();
@@ -540,6 +569,52 @@ fn stale_preview_token_is_rejected_without_writing() {
         "{changed}"
     );
     assert_eq!(snapshot(dir.path()), before_changed_request);
+
+    let preview = rpc.tool_json("bind_hold", preview_args);
+    let field_token = preview["preview_token"].as_str().unwrap().to_string();
+    let before_field_change = snapshot(dir.path());
+    let mut changed_trigger = args.clone();
+    changed_trigger["trigger"] = json!("F6");
+    changed_trigger["preview_token"] = json!(field_token);
+    let stale_trigger = rpc.call("bind_hold", changed_trigger);
+    assert_eq!(stale_trigger["isError"], true, "{stale_trigger}");
+    assert!(
+        stale_trigger["text"]
+            .as_str()
+            .unwrap()
+            .to_lowercase()
+            .contains("stale"),
+        "{stale_trigger}"
+    );
+    assert_eq!(snapshot(dir.path()), before_field_change);
+    let mut changed_key = args.clone();
+    changed_key["hold_key"] = json!("C");
+    changed_key["preview_token"] = json!(field_token);
+    let stale_key = rpc.call("bind_hold", changed_key);
+    assert_eq!(stale_key["isError"], true, "{stale_key}");
+    assert!(
+        stale_key["text"]
+            .as_str()
+            .unwrap()
+            .to_lowercase()
+            .contains("stale"),
+        "{stale_key}"
+    );
+    assert_eq!(snapshot(dir.path()), before_field_change);
+    let mut changed_replace = args.clone();
+    changed_replace["replace"] = json!(false);
+    changed_replace["preview_token"] = json!(field_token);
+    let stale_replace = rpc.call("bind_hold", changed_replace);
+    assert_eq!(stale_replace["isError"], true, "{stale_replace}");
+    assert!(
+        stale_replace["text"]
+            .as_str()
+            .unwrap()
+            .to_lowercase()
+            .contains("stale"),
+        "{stale_replace}"
+    );
+    assert_eq!(snapshot(dir.path()), before_field_change);
 
     let mut apply = args;
     apply["preview_token"] = json!(fresh_token);
@@ -650,28 +725,33 @@ fn new_file_name_collision_is_rejected_without_creating_target() {
 }
 
 #[test]
-fn renamed_file_aligns_internal_name_and_conflicts_stay_untouched() {
+fn mismatched_internal_profile_name_is_rejected_without_writing() {
     let dir = tempfile::tempdir().unwrap();
     write_json(
         &dir.path().join("renamed.json"),
         &hold_profile("editor", "m-ren", "b-ren", 4, 8),
     );
+    let before = snapshot(dir.path());
     let mut rpc = Rpc::spawn();
-    let applied = rpc.tool_json(
-        "bind_hold",
-        json!({
-            "profiles_dir": dir.path().display().to_string(),
-            "profile": "renamed",
-            "trigger": "F",
-            "hold_key": "A",
-            "hold_ms": 50
-        }),
-    );
-    assert_eq!(applied["profile"], "renamed");
-    let file: Value =
-        serde_json::from_str(&std::fs::read_to_string(dir.path().join("renamed.json")).unwrap())
-            .unwrap();
-    assert_eq!(file["profile"]["name"], "renamed");
+    let base = json!({
+        "profiles_dir": dir.path().display().to_string(),
+        "profile": "renamed",
+        "trigger": "F",
+        "hold_key": "A",
+        "hold_ms": 50
+    });
+    for mut args in [base.clone(), base.clone()] {
+        if args == base {
+            args["preview"] = json!(true);
+        }
+        let refused = rpc.call("bind_hold", args);
+        assert_eq!(refused["isError"], true, "{refused}");
+        let text = refused["text"].as_str().unwrap();
+        assert!(text.contains("renamed.json"), "{text}");
+        assert!(text.contains("editor"), "{text}");
+        assert!(text.contains("declares internal name"), "{text}");
+    }
+    assert_eq!(snapshot(dir.path()), before);
     let validated = rpc.tool_json(
         "validate",
         json!({"profiles_dir": dir.path().display().to_string()}),
@@ -699,7 +779,7 @@ fn renamed_file_aligns_internal_name_and_conflicts_stay_untouched() {
     assert_eq!(refused["isError"], true, "{refused}");
     let text = refused["text"].as_str().unwrap();
     assert!(
-        text.contains("renamed.json") && text.contains("editor.json"),
+        text.contains("renamed.json") && text.contains("editor"),
         "{text}"
     );
     let mut preview = base;
@@ -851,6 +931,157 @@ fn directory_consistency_blocks_writes_until_neighbour_is_fixed() {
     let applied = rpc.tool_json("bind_hold", args);
     assert_eq!(applied["written"], true);
     assert!(dir.path().join("work.json").is_file());
+}
+
+#[test]
+fn rejected_apply_on_missing_directory_creates_nothing() {
+    let parent = tempfile::tempdir().unwrap();
+    let target = parent.path().join("never-created");
+    let mut rpc = Rpc::spawn();
+    let refused = rpc.call(
+        "bind_hold",
+        json!({
+            "profiles_dir": target.display().to_string(),
+            "profile": "new",
+            "trigger": "F",
+            "hold_key": "A",
+            "hold_ms": 50,
+            "preview_token": "stale"
+        }),
+    );
+    assert_eq!(refused["isError"], true, "{refused}");
+    assert!(
+        refused["text"]
+            .as_str()
+            .unwrap()
+            .to_lowercase()
+            .contains("stale"),
+        "{refused}"
+    );
+    assert!(
+        !target.exists(),
+        "rejected apply must not create the directory"
+    );
+}
+
+#[test]
+fn stale_token_rejects_a_target_file_created_after_preview() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("sentence.json");
+    let mut rpc = Rpc::spawn();
+    let preview = rpc.tool_json(
+        "bind_hold",
+        json!({
+            "profiles_dir": dir.path().display().to_string(),
+            "profile": "sentence",
+            "trigger": "Numpad 4",
+            "hold_key": "E",
+            "hold_ms": 400,
+            "preview": true
+        }),
+    );
+    let token = preview["preview_token"].as_str().unwrap().to_string();
+    assert!(!target.exists());
+    write_json(
+        &target,
+        &hold_profile("sentence", "m-created", "b-created", 4, 8),
+    );
+    let before = snapshot(dir.path());
+    let refused = rpc.call(
+        "bind_hold",
+        json!({
+            "profiles_dir": dir.path().display().to_string(),
+            "profile": "sentence",
+            "trigger": "Numpad 4",
+            "hold_key": "E",
+            "hold_ms": 400,
+            "preview_token": token
+        }),
+    );
+    assert_eq!(refused["isError"], true, "{refused}");
+    assert!(
+        refused["text"]
+            .as_str()
+            .unwrap()
+            .to_lowercase()
+            .contains("stale"),
+        "{refused}"
+    );
+    assert_eq!(snapshot(dir.path()), before);
+}
+
+#[test]
+fn idless_binding_requires_replace_and_removes_its_orphan() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut profile = hold_profile("default", "m-old", "b-old", 71, 5);
+    let binding = profile["bindings"][0].as_object_mut().unwrap();
+    binding.remove("id");
+    write_json(&dir.path().join("default.json"), &profile);
+    let before = snapshot(dir.path());
+    let mut rpc = Rpc::spawn();
+    let base = json!({
+        "profiles_dir": dir.path().display().to_string(),
+        "profile": "default",
+        "trigger": "ScrollLock",
+        "hold_key": "B",
+        "hold_ms": 250
+    });
+    let refused = rpc.call("bind_hold", base.clone());
+    assert_eq!(refused["isError"], true, "{refused}");
+    assert!(
+        refused["text"]
+            .as_str()
+            .unwrap()
+            .contains("unnamed binding"),
+        "{refused}"
+    );
+    assert_eq!(snapshot(dir.path()), before);
+    let mut replace = base;
+    replace["replace"] = json!(true);
+    let applied = rpc.tool_json("bind_hold", replace);
+    assert_eq!(applied["written"], true);
+    let file: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.path().join("default.json")).unwrap())
+            .unwrap();
+    assert!(unreferenced_macros(&file).is_empty(), "{file}");
+    assert_eq!(file["macros"].as_array().unwrap().len(), 1);
+    assert_eq!(file["macros"][0]["id"], "hold-KEY_SCROLLLOCK");
+}
+
+#[test]
+fn in_place_binding_update_prunes_its_unreferenced_old_macro() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut profile = hold_profile("default", "m-custom", "trig-KEY_SCROLLLOCK", 71, 25);
+    profile["macros"][0]["events"][2]["code"] = json!(25);
+    write_json(&dir.path().join("default.json"), &profile);
+    let mut rpc = Rpc::spawn();
+    let applied = rpc.tool_json(
+        "bind_hold",
+        json!({
+            "profiles_dir": dir.path().display().to_string(),
+            "profile": "default",
+            "trigger": "ScrollLock",
+            "hold_key": "B",
+            "hold_ms": 250
+        }),
+    );
+    let removed = applied["affected_macros"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|row| row["id"] == "m-custom" && row["action"] == "remove");
+    assert!(removed, "{applied}");
+    let file: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.path().join("default.json")).unwrap())
+            .unwrap();
+    assert!(unreferenced_macros(&file).is_empty(), "{file}");
+    let ids: Vec<&str> = file["macros"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec!["hold-KEY_SCROLLLOCK"], "{ids:?}");
 }
 
 #[test]

@@ -131,7 +131,6 @@ struct AffectedMacro {
 struct HoldPlan {
     file: ProfileFile,
     file_exists: bool,
-    profile_renamed_from: Option<String>,
     binding_id: String,
     macro_id: String,
     new_binding: Binding,
@@ -162,7 +161,7 @@ impl HoldPlan {
             "path": path.display().to_string(),
             "file_exists": self.file_exists,
             "profile": self.file.profile.name,
-            "profile_renamed_from": self.profile_renamed_from,
+            "proposed_file": &self.file,
             "trigger": trigger,
             "hold_key": hold,
             "hold_ms": args.hold_ms,
@@ -204,33 +203,48 @@ pub fn bind_hold(args: BindHold) -> Result<Value> {
     if args.preview {
         let state = read_target_bytes(&path)?;
         let token = state_token(&args, &path, &trigger, &hold, state.as_deref());
+        ProfileSet::validate_existing(&args.profiles_dir)
+            .with_context(|| format!("preview rejected for {}", path.display()))?;
         let plan = build_plan(&args, &trigger, &hold, &path, state.as_deref())?;
         ProfileSet::validate_replacement(&args.profiles_dir, &path, &plan.file)
             .with_context(|| format!("preview rejected for {}", path.display()))?;
         return Ok(plan.report(&args, &path, &trigger, &hold, Some(&token)));
     }
 
+    prepare_write(&args, &trigger, &hold, &path)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
     }
     with_profile_lock(&path, || {
-        let state = read_target_bytes(&path)?;
-        let token = state_token(&args, &path, &trigger, &hold, state.as_deref());
-        if let Some(expected) = &args.preview_token {
-            if expected != &token {
-                bail!(
-                    "stale preview: {} or the request changed since preview; run preview:true again",
-                    path.display()
-                );
-            }
-        }
-        let plan = build_plan(&args, &trigger, &hold, &path, state.as_deref())?;
-        ProfileSet::validate_replacement(&args.profiles_dir, &path, &plan.file)
-            .with_context(|| format!("write rejected for {}", path.display()))?;
+        let (plan, _) = prepare_write(&args, &trigger, &hold, &path)?;
         write_profile(&path, &plan.file)?;
         Ok(plan.report(&args, &path, &trigger, &hold, None))
     })
+}
+
+fn prepare_write(
+    args: &BindHold,
+    trigger: &ResolvedKey,
+    hold: &ResolvedKey,
+    path: &Path,
+) -> Result<(HoldPlan, String)> {
+    let state = read_target_bytes(path)?;
+    let token = state_token(args, path, trigger, hold, state.as_deref());
+    if let Some(expected) = &args.preview_token {
+        if expected != &token {
+            bail!(
+                "stale preview: {} or the request changed since preview; run preview:true again",
+                path.display()
+            );
+        }
+    }
+    ProfileSet::validate_existing(&args.profiles_dir)
+        .with_context(|| format!("write rejected for {}", path.display()))?;
+    let plan = build_plan(args, trigger, hold, path, state.as_deref())?;
+    ProfileSet::validate_replacement(&args.profiles_dir, path, &plan.file)
+        .with_context(|| format!("write rejected for {}", path.display()))?;
+    Ok((plan, token))
 }
 
 fn read_target_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
@@ -249,34 +263,33 @@ fn build_plan(
     state: Option<&[u8]>,
 ) -> Result<HoldPlan> {
     let file_exists = state.is_some();
-    let (mut file, existing_name) = match state {
+    let mut file = match state {
         Some(bytes) => {
             let text = std::str::from_utf8(bytes)
                 .with_context(|| format!("parsing {}", path.display()))?;
             let mut parsed: ProfileFile = serde_json::from_str(text)
                 .with_context(|| format!("parsing {}", path.display()))?;
-            let existing_name = if parsed.profile.name.is_empty() {
-                None
-            } else {
-                Some(parsed.profile.name.clone())
-            };
+            if !parsed.profile.name.is_empty() && parsed.profile.name != args.profile {
+                bail!(
+                    "profile file {} declares internal name `{}`, not `{}`; align profile.name with the file stem and daemon default_profile/trace references before writing",
+                    path.display(),
+                    parsed.profile.name,
+                    args.profile
+                );
+            }
             parsed.profile.name = args.profile.clone();
-            (parsed, existing_name)
+            parsed
         }
-        None => (
-            ProfileFile {
-                version: CONFIG_VERSION,
-                profile: ProfileMeta {
-                    name: args.profile.clone(),
-                    apps: Vec::new(),
-                },
-                macros: Vec::new(),
-                bindings: Vec::new(),
+        None => ProfileFile {
+            version: CONFIG_VERSION,
+            profile: ProfileMeta {
+                name: args.profile.clone(),
+                apps: Vec::new(),
             },
-            None,
-        ),
+            macros: Vec::new(),
+            bindings: Vec::new(),
+        },
     };
-    let profile_renamed_from = existing_name.filter(|name| name != &args.profile);
 
     let binding_id = format!("trig-{}", trigger.evdev_name);
     let macro_id = format!("hold-{}", trigger.evdev_name);
@@ -379,19 +392,16 @@ fn build_plan(
             events: macro_row.events.clone(),
         });
     }
-    let mut displaced_macro_ids: Vec<String> = Vec::new();
-    for binding in &displaced_bindings {
+    let mut candidate_macro_ids: Vec<String> = Vec::new();
+    for binding in &old_bindings {
         if let Some(id) = &binding.macro_id {
-            if !displaced_macro_ids.contains(id) {
-                displaced_macro_ids.push(id.clone());
+            if id != &macro_id && !candidate_macro_ids.contains(id) {
+                candidate_macro_ids.push(id.clone());
             }
         }
     }
     let mut removed_macros = Vec::new();
-    for id in displaced_macro_ids {
-        if id == macro_id {
-            continue;
-        }
+    for id in candidate_macro_ids {
         let Some(original) = original_macros.iter().find(|row| row.id == id) else {
             continue;
         };
@@ -425,7 +435,6 @@ fn build_plan(
     Ok(HoldPlan {
         file,
         file_exists,
-        profile_renamed_from,
         binding_id,
         macro_id,
         new_binding,
