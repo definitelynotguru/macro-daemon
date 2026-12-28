@@ -901,6 +901,7 @@ pub fn validate_profiles(dir: &Path) -> Result<Value> {
             dir.display()
         )
     })?;
+    let keymap = Keymap::load_embedded().context("loading embedded keymap")?;
     let profiles: Vec<Value> = set
         .profiles
         .iter()
@@ -912,10 +913,20 @@ pub fn validate_profiles(dir: &Path) -> Result<Value> {
             })
         })
         .collect();
+    let warnings: Vec<String> = set
+        .profiles
+        .iter()
+        .flat_map(|(name, file)| {
+            macro_daemon::overlaps::profile_warnings(name, file, &keymap)
+                .into_iter()
+                .map(|finding| finding.to_string())
+        })
+        .collect();
     Ok(json!({
         "ok": true,
         "profiles_dir": dir.display().to_string(),
         "profiles": profiles,
+        "warnings": warnings,
     }))
 }
 

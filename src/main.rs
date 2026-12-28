@@ -1701,12 +1701,12 @@ fn release_unmatched_with(
                     tracing::warn!(%error, "failed to sync hold target release");
                 }
                 released.push(match press.kind {
-                    PressKind::Key => {
-                        macro_daemon::diagnostics::HeldInput::Key { evdev: press.evdev }
-                    }
-                    PressKind::Button => {
-                        macro_daemon::diagnostics::HeldInput::Button { evdev: press.evdev }
-                    }
+                    PressKind::Key => macro_daemon::diagnostics::HeldInput::Key {
+                        evdev: press.evdev,
+                    },
+                    PressKind::Button => macro_daemon::diagnostics::HeldInput::Button {
+                        evdev: press.evdev,
+                    },
                 });
             }
             Err(error) => {
@@ -3011,6 +3011,7 @@ mod tests {
         );
         assert!(fixture.recorder.down_keys().is_empty());
         assert!(holds.lock().unwrap().is_empty());
+
     }
 
     fn read_status(path: &std::path::Path) -> serde_json::Value {
@@ -3201,7 +3202,11 @@ mod tests {
             Ok(())
         }
 
-        fn wheel(&mut self, _axis: macro_daemon::inject::WheelAxis, _delta: i32) -> Result<()> {
+        fn wheel(
+            &mut self,
+            _axis: macro_daemon::inject::WheelAxis,
+            _delta: i32,
+        ) -> Result<()> {
             Ok(())
         }
 
@@ -3283,5 +3288,6 @@ mod tests {
         assert_eq!(after.held_inputs.len(), 1);
         assert_eq!(after.held_inputs[0].input, HeldInput::Key { evdev: 30 });
         assert!(after.held_inputs[0].intentional);
+
     }
 }

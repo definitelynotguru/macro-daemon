@@ -1122,6 +1122,9 @@ pub fn check_daemon(
             }
         }
     }
+    for (name, profile) in &profiles.profiles {
+        warnings.extend(crate::overlaps::profile_warnings(name, profile, keymap));
+    }
     if !cfg.default_profile.is_empty() && !profiles.profiles.contains_key(&cfg.default_profile) {
         let fallback = profiles.select_for(None, &cfg.default_profile);
         warnings.push(Finding {

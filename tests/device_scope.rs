@@ -106,6 +106,36 @@ fn resolver_for(profile: &Value) -> TriggerResolver {
     TriggerResolver::new(TriggerPlan::from_profile(Some(&file), 0))
 }
 
+fn validation_warnings(profile: &Value) -> Vec<String> {
+    let tmp = tempfile::tempdir().unwrap();
+    let profiles_dir = tmp.path().join("profiles");
+    std::fs::create_dir_all(&profiles_dir).unwrap();
+    let config_path = tmp.path().join("daemon.json");
+    std::fs::write(
+        &config_path,
+        serde_json::to_string(&json!({
+            "devices": [],
+            "profiles_dir": profiles_dir.display().to_string(),
+            "default_profile": "default"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        profiles_dir.join("default.json"),
+        serde_json::to_string_pretty(profile).unwrap(),
+    )
+    .unwrap();
+    let keymap = Keymap::load_embedded().unwrap();
+    let source = ConfigSource::new(Some(config_path), None, vec![]);
+    RuntimeState::load(&source, &keymap, None)
+        .unwrap()
+        .warnings
+        .iter()
+        .map(ToString::to_string)
+        .collect()
+}
+
 fn fire(index: usize) -> TriggerAction {
     TriggerAction::FireBinding {
         binding_index: index,
@@ -958,6 +988,158 @@ fn device_scoped_chord_shadows_identical_global_chord_in_either_order() {
             vec![]
         );
     }
+}
+
+#[test]
+fn overlap_warnings_are_device_scope_aware() {
+    let macros = json!([
+        macro_json("m-a", key_events(8)),
+        macro_json("m-b", key_events(9))
+    ]);
+    let plain = |id: &str, device: Option<Value>| {
+        let binding = binding_json(id, "m-a", key_obj(HID_V));
+        match device {
+            Some(device) => with_device(binding, device),
+            None => binding,
+        }
+    };
+    let chord = |id: &str, keys: &[u16], device: Option<Value>| {
+        let binding = binding_json(
+            id,
+            "m-a",
+            json!({
+                "kind": "chord",
+                "keys": keys.iter().map(|hid| key_obj(*hid)).collect::<Vec<_>>(),
+                "timeout_ms": 100
+            }),
+        );
+        match device {
+            Some(device) => with_device(binding, device),
+            None => binding,
+        }
+    };
+
+    for bindings in [
+        json!([
+            plain("b-a", Some(json!("Keyboard A"))),
+            plain("b-b", Some(json!("Keyboard B")))
+        ]),
+        json!([
+            plain(
+                "b-port-a",
+                Some(json!({"name": "USB Keyboard", "phys": "usb-0000:00:14.0-1/input0"}))
+            ),
+            plain(
+                "b-port-b",
+                Some(json!({"name": "USB Keyboard", "phys": "usb-0000:00:14.0-2/input0"}))
+            )
+        ]),
+        json!([
+            plain("b-global", None),
+            plain("b-a", Some(json!("Keyboard A")))
+        ]),
+    ] {
+        let profile = profile_json(macros.clone(), bindings);
+        preflight::parse_profile(&profile.to_string())
+            .expect("scope-aware plain bindings validate");
+        let warnings = validation_warnings(&profile);
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    let overlapping_plain = profile_json(
+        macros.clone(),
+        json!([
+            plain("b-name", Some(json!("Keyboard A"))),
+            plain("b-vendor", Some(json!({"vendor": 0x046d})))
+        ]),
+    );
+    let warnings = validation_warnings(&overlapping_plain);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("b-name"), "{}", warnings[0]);
+    assert!(warnings[0].contains("b-vendor"), "{}", warnings[0]);
+    assert!(
+        warnings[0].contains("both bindings fire together"),
+        "{}",
+        warnings[0]
+    );
+
+    let global_plain = profile_json(
+        macros.clone(),
+        json!([plain("b-global-a", None), plain("b-global-b", None)]),
+    );
+    let warnings = validation_warnings(&global_plain);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains("both bindings fire together"),
+        "{}",
+        warnings[0]
+    );
+
+    for bindings in [
+        json!([
+            chord(
+                "b-chord-a",
+                &[HID_LEFTCTRL, HID_V],
+                Some(json!("Keyboard A"))
+            ),
+            chord(
+                "b-chord-b",
+                &[HID_LEFTCTRL, HID_V],
+                Some(json!("Keyboard B"))
+            )
+        ]),
+        json!([
+            chord("b-chord-global", &[HID_LEFTCTRL, HID_V], None),
+            chord(
+                "b-chord-a",
+                &[HID_LEFTCTRL, HID_V],
+                Some(json!("Keyboard A"))
+            )
+        ]),
+        json!([
+            chord(
+                "b-chord-a",
+                &[HID_LEFTCTRL, HID_V],
+                Some(json!("Keyboard A"))
+            ),
+            chord("b-chord-global", &[HID_LEFTCTRL, HID_V], None)
+        ]),
+    ] {
+        let profile = profile_json(macros.clone(), bindings);
+        preflight::parse_profile(&profile.to_string()).expect("scope-aware chords validate");
+        let warnings = validation_warnings(&profile);
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    let overlapping_chords = profile_json(
+        macros.clone(),
+        json!([
+            chord("b-name", &[HID_LEFTCTRL, HID_V], Some(json!("Keyboard A"))),
+            chord(
+                "b-vendor",
+                &[HID_LEFTCTRL, HID_V],
+                Some(json!({"vendor": 0x046d}))
+            )
+        ]),
+    );
+    let warnings = validation_warnings(&overlapping_chords);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("wins ties"), "{}", warnings[0]);
+
+    let nested = profile_json(
+        macros.clone(),
+        json!([
+            chord("b-global-short", &[HID_LEFTCTRL, HID_V], None),
+            chord(
+                "b-scoped-long",
+                &[HID_LEFTCTRL, HID_V, HID_A],
+                Some(json!("Keyboard A"))
+            )
+        ]),
+    );
+    let warnings = validation_warnings(&nested);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("overlaps"), "{}", warnings[0]);
 }
 
 #[test]
