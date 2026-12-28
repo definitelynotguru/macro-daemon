@@ -13,9 +13,11 @@ use macro_daemon::keymap::Keymap;
 use serde::Serialize;
 use serde_json::{json, Value};
 
-const MAX_HOLD_MS: u32 = 60_000;
+pub const MAX_HOLD_MS: u32 = 60_000;
+pub const MAX_SEQUENCE_STEPS: usize = 32;
 const MAX_ITERS: usize = 30;
 const MAX_PROOF_TOTAL_MS: u64 = 60_000;
+const MAX_SEQUENCE_TOTAL_MS: u64 = 60_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ResolvedKey {
@@ -119,6 +121,129 @@ pub struct BindHold {
     pub preview_token: Option<String>,
 }
 
+pub struct BindSequence {
+    pub profiles_dir: PathBuf,
+    pub profile: String,
+    pub trigger: String,
+    pub steps: Vec<SequenceStep>,
+    pub replace: bool,
+    pub preview: bool,
+    pub preview_token: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyAction {
+    Down,
+    Up,
+    Tap,
+}
+
+impl KeyAction {
+    fn as_str(self) -> &'static str {
+        match self {
+            KeyAction::Down => "down",
+            KeyAction::Up => "up",
+            KeyAction::Tap => "tap",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SequenceStep {
+    Key { key: String, action: KeyAction },
+    Delay { delay_ms: u32 },
+}
+
+pub fn parse_sequence_steps(value: &Value) -> Result<Vec<SequenceStep>> {
+    let Some(items) = value.as_array() else {
+        bail!("steps must be an array of step objects");
+    };
+    if items.is_empty() {
+        bail!("steps must contain at least 1 step");
+    }
+    if items.len() > MAX_SEQUENCE_STEPS {
+        bail!(
+            "steps must contain at most {MAX_SEQUENCE_STEPS} steps, got {}",
+            items.len()
+        );
+    }
+    let mut steps = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let Some(object) = item.as_object() else {
+            bail!("steps[{index}] must be an object");
+        };
+        for key in object.keys() {
+            if !matches!(key.as_str(), "key" | "action" | "delay_ms") {
+                bail!("steps[{index}] has unknown field `{key}` (allowed: key, action, delay_ms)");
+            }
+        }
+        let has_delay = object.contains_key("delay_ms");
+        let has_key = object.contains_key("key");
+        let has_action = object.contains_key("action");
+        if has_delay {
+            if has_key || has_action {
+                bail!(
+                    "steps[{index}] must be either a key step (`key` + `action`) or a delay step (`delay_ms`), not both"
+                );
+            }
+            let Some(delay_ms) = object.get("delay_ms").and_then(Value::as_u64) else {
+                bail!("steps[{index}].delay_ms must be an integer from 0 to {MAX_HOLD_MS}");
+            };
+            if delay_ms > u64::from(MAX_HOLD_MS) {
+                bail!("steps[{index}].delay_ms must be from 0 to {MAX_HOLD_MS}, got {delay_ms}");
+            }
+            steps.push(SequenceStep::Delay {
+                delay_ms: delay_ms as u32,
+            });
+        } else {
+            if !has_key || !has_action {
+                bail!(
+                    "steps[{index}] must have `key` and `action` (down, up, or tap), or `delay_ms`"
+                );
+            }
+            let Some(key) = object.get("key").and_then(Value::as_str) else {
+                bail!("steps[{index}].key must be a string");
+            };
+            if key.trim().is_empty() {
+                bail!("steps[{index}].key must not be empty");
+            }
+            let Some(action) = object.get("action").and_then(Value::as_str) else {
+                bail!("steps[{index}].action must be `down`, `up`, or `tap`");
+            };
+            let action = match action {
+                "down" => KeyAction::Down,
+                "up" => KeyAction::Up,
+                "tap" => KeyAction::Tap,
+                other => {
+                    bail!("steps[{index}].action must be `down`, `up`, or `tap`, got `{other}`")
+                }
+            };
+            steps.push(SequenceStep::Key {
+                key: key.to_string(),
+                action,
+            });
+        }
+    }
+    Ok(steps)
+}
+
+#[derive(Clone, Copy)]
+struct BindRequest<'a> {
+    profiles_dir: &'a Path,
+    profile: &'a str,
+    replace: bool,
+    preview: bool,
+    preview_token: Option<&'a str>,
+}
+
+struct MacroDraft {
+    kind: &'static str,
+    binding_id: String,
+    macro_id: String,
+    name: String,
+    events: Vec<MacroEvent>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 struct AffectedMacro {
     id: String,
@@ -129,7 +254,7 @@ struct AffectedMacro {
     events: Vec<MacroEvent>,
 }
 
-struct HoldPlan {
+struct WritePlan {
     file: ProfileFile,
     file_exists: bool,
     binding_id: String,
@@ -145,15 +270,14 @@ struct HoldPlan {
     conflict: Value,
 }
 
-impl HoldPlan {
+impl WritePlan {
     fn report(
         &self,
-        args: &BindHold,
         path: &Path,
         trigger: &ResolvedKey,
-        hold: &ResolvedKey,
         preview: bool,
         preview_token: Option<&str>,
+        extra: &Value,
     ) -> Value {
         let old_binding = self
             .displaced_bindings
@@ -167,8 +291,6 @@ impl HoldPlan {
             "profile": self.file.profile.name,
             "proposed_file": &self.file,
             "trigger": trigger,
-            "hold_key": hold,
-            "hold_ms": args.hold_ms,
             "binding_id": self.binding_id,
             "macro_id": self.macro_id,
             "old_binding": old_binding,
@@ -191,6 +313,11 @@ impl HoldPlan {
                 .map(|macro_row| macro_row.id.clone())
                 .collect::<Vec<_>>(),
         });
+        if let (Some(object), Some(extra)) = (value.as_object_mut(), extra.as_object()) {
+            for (key, item) in extra {
+                object.insert(key.clone(), item.clone());
+            }
+        }
         if let Some(token) = preview_token {
             value["preview_token"] = json!(token);
         }
@@ -204,56 +331,201 @@ pub fn bind_hold(args: BindHold) -> Result<Value> {
     }
     let trigger = resolve_key(&args.trigger)?;
     let hold = resolve_key(&args.hold_key)?;
-    let path = profile_path(&args.profiles_dir, &args.profile)?;
+    let draft = MacroDraft {
+        kind: "hold",
+        binding_id: format!("trig-{}", trigger.evdev_name),
+        macro_id: format!("hold-{}", trigger.evdev_name),
+        name: format!("hold {} for {} ms", hold.evdev_name, args.hold_ms),
+        events: vec![
+            key_event(&hold, true),
+            MacroEvent::delay(args.hold_ms),
+            key_event(&hold, false),
+        ],
+    };
+    let extra = json!({
+        "hold_key": &hold,
+        "hold_ms": args.hold_ms,
+    });
+    let request = BindRequest {
+        profiles_dir: &args.profiles_dir,
+        profile: &args.profile,
+        replace: args.replace,
+        preview: args.preview,
+        preview_token: args.preview_token.as_deref(),
+    };
+    bind_macro(&request, &trigger, &draft, &extra)
+}
 
-    if args.preview {
+pub fn bind_sequence(args: BindSequence) -> Result<Value> {
+    let trigger = resolve_key(&args.trigger)?;
+    let mut events: Vec<MacroEvent> = Vec::new();
+    let mut held: Vec<ResolvedKey> = Vec::new();
+    let mut normalized_steps: Vec<Value> = Vec::new();
+    let mut summary: Vec<String> = Vec::new();
+    let mut total_delay_ms: u64 = 0;
+    let mut key_steps: usize = 0;
+
+    for (index, step) in args.steps.iter().enumerate() {
+        match step {
+            SequenceStep::Key { key, action } => {
+                key_steps += 1;
+                let resolved =
+                    resolve_key(key).with_context(|| format!("steps[{index}].key `{key}`"))?;
+                match action {
+                    KeyAction::Down => {
+                        if held.iter().any(|other| other.evdev == resolved.evdev) {
+                            bail!(
+                                "unbalanced sequence: steps[{index}] presses {} while it is already pressed",
+                                resolved.evdev_name
+                            );
+                        }
+                        held.push(resolved.clone());
+                        events.push(key_event(&resolved, true));
+                    }
+                    KeyAction::Up => {
+                        if let Some(position) =
+                            held.iter().position(|other| other.evdev == resolved.evdev)
+                        {
+                            held.remove(position);
+                        } else {
+                            bail!(
+                                "unbalanced sequence: steps[{index}] releases {} without a matching press",
+                                resolved.evdev_name
+                            );
+                        }
+                        events.push(key_event(&resolved, false));
+                    }
+                    KeyAction::Tap => {
+                        if held.iter().any(|other| other.evdev == resolved.evdev) {
+                            bail!(
+                                "unbalanced sequence: steps[{index}] taps {} while it is already pressed",
+                                resolved.evdev_name
+                            );
+                        }
+                        events.push(key_event(&resolved, true));
+                        events.push(key_event(&resolved, false));
+                    }
+                }
+                summary.push(format!("{} {}", resolved.evdev_name, action.as_str()));
+                normalized_steps.push(json!({
+                    "action": action.as_str(),
+                    "key": resolved,
+                }));
+            }
+            SequenceStep::Delay { delay_ms } => {
+                total_delay_ms = total_delay_ms.saturating_add(u64::from(*delay_ms));
+                if total_delay_ms > MAX_SEQUENCE_TOTAL_MS {
+                    bail!(
+                        "steps total delay exceeds the bounded limit of {MAX_SEQUENCE_TOTAL_MS} ms at steps[{index}]"
+                    );
+                }
+                events.push(MacroEvent::delay(*delay_ms));
+                summary.push(format!("delay {delay_ms} ms"));
+                normalized_steps.push(json!({
+                    "action": "delay",
+                    "delay_ms": delay_ms,
+                }));
+            }
+        }
+    }
+    if key_steps == 0 {
+        bail!("sequence must contain at least one key step");
+    }
+    if !held.is_empty() {
+        let names: Vec<&str> = held.iter().map(|key| key.evdev_name.as_str()).collect();
+        bail!(
+            "unbalanced sequence: {} still pressed at the end; add an `up` step or use `tap`",
+            names.join(", ")
+        );
+    }
+    let draft = MacroDraft {
+        kind: "sequence",
+        binding_id: format!("trig-{}", trigger.evdev_name),
+        macro_id: format!("seq-{}", trigger.evdev_name),
+        name: format!("sequence {}", summary.join(", ")),
+        events,
+    };
+    let event_count = draft.events.len();
+    let extra = json!({
+        "steps": normalized_steps,
+        "event_count": event_count,
+        "total_delay_ms": total_delay_ms,
+    });
+    let request = BindRequest {
+        profiles_dir: &args.profiles_dir,
+        profile: &args.profile,
+        replace: args.replace,
+        preview: args.preview,
+        preview_token: args.preview_token.as_deref(),
+    };
+    bind_macro(&request, &trigger, &draft, &extra)
+}
+
+fn key_event(key: &ResolvedKey, pressed: bool) -> MacroEvent {
+    MacroEvent::new(
+        EventType::KeyboardKey,
+        key.page,
+        key.hid_usage,
+        u32::from(pressed),
+    )
+}
+
+fn bind_macro(
+    request: &BindRequest<'_>,
+    trigger: &ResolvedKey,
+    draft: &MacroDraft,
+    extra: &Value,
+) -> Result<Value> {
+    let path = profile_path(request.profiles_dir, request.profile)?;
+
+    if request.preview {
         let state = read_target_bytes(&path)?;
-        let token = state_token(&args, &path, &trigger, &hold, state.as_deref());
-        ProfileSet::validate_existing_except(&args.profiles_dir, &path)
+        let token = state_token(request, &path, trigger, draft, state.as_deref());
+        ProfileSet::validate_existing_except(request.profiles_dir, &path)
             .with_context(|| format!("preview rejected for {}", path.display()))?;
-        let plan = build_plan(&args, &trigger, &hold, &path, state.as_deref(), false)?;
-        ProfileSet::validate_replacement(&args.profiles_dir, &path, &plan.file)
+        let plan = build_plan(request, trigger, draft, &path, state.as_deref(), false)?;
+        ProfileSet::validate_replacement(request.profiles_dir, &path, &plan.file)
             .with_context(|| format!("preview rejected for {}", path.display()))?;
         let token = if plan.requires_replace {
             None
         } else {
             Some(token.as_str())
         };
-        return Ok(plan.report(&args, &path, &trigger, &hold, true, token));
+        return Ok(plan.report(&path, trigger, true, token, extra));
     }
 
-    prepare_write(&args, &trigger, &hold, &path)?;
+    prepare_write(request, trigger, draft, &path)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
     }
     with_profile_lock(&path, || {
-        let (plan, _) = prepare_write(&args, &trigger, &hold, &path)?;
+        let (plan, _) = prepare_write(request, trigger, draft, &path)?;
         write_profile(&path, &plan.file)?;
-        Ok(plan.report(&args, &path, &trigger, &hold, false, None))
+        Ok(plan.report(&path, trigger, false, None, extra))
     })
 }
 
 fn prepare_write(
-    args: &BindHold,
+    request: &BindRequest<'_>,
     trigger: &ResolvedKey,
-    hold: &ResolvedKey,
+    draft: &MacroDraft,
     path: &Path,
-) -> Result<(HoldPlan, String)> {
+) -> Result<(WritePlan, String)> {
     let state = read_target_bytes(path)?;
-    let token = state_token(args, path, trigger, hold, state.as_deref());
-    if let Some(expected) = &args.preview_token {
-        if expected != &token {
+    let token = state_token(request, path, trigger, draft, state.as_deref());
+    if let Some(expected) = request.preview_token {
+        if expected != token {
             bail!(
                 "stale preview: {} or the request changed since preview; run preview:true again",
                 path.display()
             );
         }
     }
-    ProfileSet::validate_existing_except(&args.profiles_dir, &path)
+    ProfileSet::validate_existing_except(request.profiles_dir, path)
         .with_context(|| format!("write rejected for {}", path.display()))?;
-    let plan = build_plan(args, trigger, hold, path, state.as_deref(), true)?;
-    ProfileSet::validate_replacement(&args.profiles_dir, path, &plan.file)
+    let plan = build_plan(request, trigger, draft, path, state.as_deref(), true)?;
+    ProfileSet::validate_replacement(request.profiles_dir, path, &plan.file)
         .with_context(|| format!("write rejected for {}", path.display()))?;
     Ok((plan, token))
 }
@@ -267,36 +539,36 @@ fn read_target_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
 }
 
 fn build_plan(
-    args: &BindHold,
+    request: &BindRequest<'_>,
     trigger: &ResolvedKey,
-    hold: &ResolvedKey,
+    draft: &MacroDraft,
     path: &Path,
     state: Option<&[u8]>,
     enforce_replace: bool,
-) -> Result<HoldPlan> {
+) -> Result<WritePlan> {
     let file_exists = state.is_some();
     let mut file = match state {
         Some(bytes) => {
             let text = std::str::from_utf8(bytes)
                 .with_context(|| format!("parsing {}", path.display()))?;
             let mut parsed =
-                macro_daemon::preflight::parse_profile_shape(text, Some(&args.profile))
+                macro_daemon::preflight::parse_profile_shape(text, Some(request.profile))
                     .with_context(|| format!("parsing {}", path.display()))?;
-            if !parsed.profile.name.is_empty() && parsed.profile.name != args.profile {
+            if !parsed.profile.name.is_empty() && parsed.profile.name != request.profile {
                 bail!(
                     "profile file {} declares internal name `{}`, not `{}`; align profile.name with the file stem and daemon default_profile/trace references before writing",
                     path.display(),
                     parsed.profile.name,
-                    args.profile
+                    request.profile
                 );
             }
-            parsed.profile.name = args.profile.clone();
+            parsed.profile.name = request.profile.to_string();
             parsed
         }
         None => ProfileFile {
             version: CONFIG_VERSION,
             profile: ProfileMeta {
-                name: args.profile.clone(),
+                name: request.profile.to_string(),
                 apps: Vec::new(),
             },
             macros: Vec::new(),
@@ -304,17 +576,12 @@ fn build_plan(
         },
     };
 
-    let binding_id = format!("trig-{}", trigger.evdev_name);
-    let macro_id = format!("hold-{}", trigger.evdev_name);
-    let new_events = vec![
-        MacroEvent::key(hold.hid_usage, true),
-        MacroEvent::delay(args.hold_ms),
-        MacroEvent::key(hold.hid_usage, false),
-    ];
+    let binding_id = draft.binding_id.clone();
+    let macro_id = draft.macro_id.clone();
     let new_macro = Macro {
         id: macro_id.clone(),
-        name: format!("hold {} for {} ms", hold.evdev_name, args.hold_ms),
-        events: new_events,
+        name: draft.name.clone(),
+        events: draft.events.clone(),
         recording_options: None,
         cloud_last_updated_at: String::new(),
         is_deleted: 0,
@@ -364,7 +631,7 @@ fn build_plan(
             }
         })
         .collect();
-    let requires_replace = !displaced_bindings.is_empty() && !args.replace;
+    let requires_replace = !displaced_bindings.is_empty() && !request.replace;
     let conflict = if requires_replace {
         json!({
             "requires_replace": true,
@@ -469,7 +736,7 @@ fn build_plan(
 
     file.validate()
         .with_context(|| format!("profile `{}` failed validation", file.profile.name))?;
-    Ok(HoldPlan {
+    Ok(WritePlan {
         file,
         file_exists,
         binding_id,
@@ -487,27 +754,36 @@ fn build_plan(
 }
 
 fn state_token(
-    args: &BindHold,
+    request: &BindRequest<'_>,
     path: &Path,
     trigger: &ResolvedKey,
-    hold: &ResolvedKey,
+    draft: &MacroDraft,
     state: Option<&[u8]>,
 ) -> String {
     let mut material = Vec::new();
-    material.extend_from_slice(b"macro-mcp-preview-v1\0");
+    material.extend_from_slice(b"macro-mcp-preview-v2\0");
     material.extend_from_slice(path.display().to_string().as_bytes());
     material.push(0);
-    material.extend_from_slice(args.profile.as_bytes());
+    material.extend_from_slice(request.profile.as_bytes());
     material.push(0);
-    for key in [trigger, hold] {
-        material.extend_from_slice(key.evdev_name.as_bytes());
-        material.push(0);
-        material.extend_from_slice(&key.page.to_le_bytes());
-        material.extend_from_slice(&key.hid_usage.to_le_bytes());
-        material.extend_from_slice(&key.evdev.to_le_bytes());
+    push_resolved_key(&mut material, trigger);
+    material.extend_from_slice(draft.kind.as_bytes());
+    material.push(0);
+    material.extend_from_slice(draft.binding_id.as_bytes());
+    material.push(0);
+    material.extend_from_slice(draft.macro_id.as_bytes());
+    material.push(0);
+    material.extend_from_slice(draft.name.as_bytes());
+    material.push(0);
+    material.extend_from_slice(&(draft.events.len() as u64).to_le_bytes());
+    for event in &draft.events {
+        material.push(event.event_type.as_code());
+        material.push(event.page);
+        material.extend_from_slice(&event.code.to_le_bytes());
+        material.extend_from_slice(&event.extra_data.to_le_bytes());
+        material.extend_from_slice(&event.timestamp.to_le_bytes());
     }
-    material.extend_from_slice(&args.hold_ms.to_le_bytes());
-    material.push(u8::from(args.replace));
+    material.push(u8::from(request.replace));
     match state {
         Some(bytes) => {
             material.extend_from_slice(b"present\0");
@@ -517,6 +793,14 @@ fn state_token(
         None => material.extend_from_slice(b"absent\0"),
     }
     format!("{:016x}", fnv1a64(&material))
+}
+
+fn push_resolved_key(material: &mut Vec<u8>, key: &ResolvedKey) {
+    material.extend_from_slice(key.evdev_name.as_bytes());
+    material.push(0);
+    material.extend_from_slice(&key.page.to_le_bytes());
+    material.extend_from_slice(&key.hid_usage.to_le_bytes());
+    material.extend_from_slice(&key.evdev.to_le_bytes());
 }
 
 fn fnv1a64(bytes: &[u8]) -> u64 {
