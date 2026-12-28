@@ -216,6 +216,54 @@ pub fn delete_event(events: &mut Vec<MacroEvent>, index: usize) -> Result<(), In
     Ok(())
 }
 
+/// Trim dead air from the edges of a macro.
+///
+/// Sequential macros drop leading and trailing Delay events. Timestamped macros drop the same
+/// boundary delays and subtract the first event's timestamp from every event, so a recorded
+/// lead-in no longer delays playback. Returns `false` when there is nothing to trim.
+pub fn trim_events(events: &mut Vec<MacroEvent>) -> bool {
+    if events.is_empty() {
+        return false;
+    }
+    let absolute = events.iter().any(|event| event.timestamp > 0);
+    let mut changed = false;
+    if let (Some(first), Some(last)) = (
+        events
+            .iter()
+            .position(|event| event.event_type != EventType::Delay),
+        events
+            .iter()
+            .rposition(|event| event.event_type != EventType::Delay),
+    ) {
+        if first > 0 || last + 1 < events.len() {
+            let kept = events[first..=last].to_vec();
+            *events = kept;
+            changed = true;
+        }
+    }
+    if absolute {
+        let offsets = plan_offsets(events);
+        if let Some(&lead) = offsets.first() {
+            if lead > 0 {
+                let lead = lead.min(u64::from(u32::MAX)) as u32;
+                for event in events.iter_mut() {
+                    event.timestamp = event.timestamp.saturating_sub(lead);
+                }
+                changed = true;
+            }
+        }
+        if !events.iter().any(|event| event.timestamp > 0) {
+            clear_delay_extras(events);
+        }
+    }
+    changed
+}
+
+pub fn can_trim_events(events: &[MacroEvent]) -> bool {
+    let mut probe = events.to_vec();
+    trim_events(&mut probe)
+}
+
 /// Move the event at `index` by `delta` positions.
 ///
 /// Sequential macros swap adjacent events. Timestamped macros carry each event's preceding gap
