@@ -4,6 +4,7 @@ use anyhow::{Context, Result};
 use macro_daemon::config::{EventType, Macro, MacroEvent, ProfileFile, TriggerData};
 use rune::TextEdit;
 
+use crate::persist::{disk_state, resolve_write_path, write_atomic, DiskState, ProfileLock};
 use crate::schema::{
     append_key_event, delete_event, effective_gap_ms, human_trigger, insert_delay_after, key_name,
     move_event, new_macro_id, parse_interval_ms, set_interval_ms, IntervalError, DEFAULT_DELAY_MS,
@@ -13,6 +14,53 @@ pub struct ProfileDoc {
     pub file_name: String,
     pub file: ProfileFile,
     pub dirty: bool,
+    baseline: ProfileFile,
+    pub conflict: Option<SaveConflict>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveConflictKind {
+    ChangedOnDisk,
+    RemovedFromDisk,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaveConflict {
+    pub file_name: String,
+    pub kind: SaveConflictKind,
+}
+
+impl SaveConflict {
+    pub fn title(&self) -> &'static str {
+        match self.kind {
+            SaveConflictKind::ChangedOnDisk => "CHANGED ON DISK",
+            SaveConflictKind::RemovedFromDisk => "REMOVED ON DISK",
+        }
+    }
+
+    pub fn summary(&self) -> String {
+        match self.kind {
+            SaveConflictKind::ChangedOnDisk => {
+                format!("{} changed on disk; save paused", self.file_name)
+            }
+            SaveConflictKind::RemovedFromDisk => {
+                format!("{} was removed from disk; save paused", self.file_name)
+            }
+        }
+    }
+
+    pub fn message(&self) -> String {
+        match self.kind {
+            SaveConflictKind::ChangedOnDisk => format!(
+                "{} changed on disk since you opened it. Your edits are still here.",
+                self.file_name
+            ),
+            SaveConflictKind::RemovedFromDisk => format!(
+                "{} was removed from disk since you opened it. Your edits are still here.",
+                self.file_name
+            ),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -145,8 +193,10 @@ impl Workspace {
                     }
                     docs.push(ProfileDoc {
                         file_name,
+                        baseline: file.clone(),
                         file,
                         dirty: false,
+                        conflict: None,
                     });
                 }
                 Err(err) => errors.push(format!("{file_name}: {err:#}")),
@@ -173,9 +223,14 @@ impl Workspace {
     fn read_profile(path: &Path) -> Result<ProfileFile> {
         let text =
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        let stem = path.file_stem().and_then(|stem| stem.to_str());
-        macro_daemon::preflight::parse_profile_named(&text, stem)
+        let file_name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+        Self::parse_profile_text(&text, file_name)
             .with_context(|| format!("validating {}", path.display()))
+    }
+
+    fn parse_profile_text(text: &str, file_name: &str) -> Result<ProfileFile> {
+        let stem = Path::new(file_name).file_stem().and_then(|stem| stem.to_str());
+        macro_daemon::preflight::parse_profile_named(text, stem)
     }
 
     fn clear_selection(&mut self) {
@@ -185,6 +240,10 @@ impl Workspace {
 
     pub fn dirty(&self) -> bool {
         self.draft.is_some() || self.profiles.iter().any(|p| p.dirty)
+    }
+
+    pub fn has_conflicts(&self) -> bool {
+        self.profiles.iter().any(|doc| doc.conflict.is_some())
     }
 
     pub fn open(&self) -> Option<&ProfileDoc> {
@@ -1026,7 +1085,19 @@ impl Workspace {
         }
     }
 
+    pub fn save_conflict(&self) -> Option<&SaveConflict> {
+        self.open().and_then(|doc| doc.conflict.as_ref())
+    }
+
     pub fn save_open_profile(&mut self) -> Result<()> {
+        self.write_open_profile(false)
+    }
+
+    pub fn overwrite_open_profile(&mut self) -> Result<()> {
+        self.write_open_profile(true)
+    }
+
+    fn write_open_profile(&mut self, overwrite: bool) -> Result<()> {
         if !self.commit_interval_edit() {
             anyhow::bail!("interval is invalid");
         }
@@ -1037,20 +1108,122 @@ impl Workspace {
         let Some(file_name) = self.open_profile.clone() else {
             anyhow::bail!("no profile open");
         };
-        let text = {
+        let link_path = self.dir.join(&file_name);
+        let _lock = ProfileLock::acquire(&link_path)?;
+        let path = resolve_write_path(&link_path)?;
+        let mut conflict = None;
+        let mut text = String::new();
+        {
             let Some(doc) = self.open_mut() else {
                 anyhow::bail!("no profile open");
             };
-            doc.file.validate()?;
-            serde_json::to_string_pretty(&doc.file)?
-        };
-        let path = self.dir.join(&file_name);
-        std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
-        if let Some(doc) = self.open_mut() {
-            doc.dirty = false;
+            if !overwrite {
+                let kind = match disk_state(&path, &file_name, &doc.baseline)? {
+                    DiskState::Current => None,
+                    DiskState::Changed => Some(SaveConflictKind::ChangedOnDisk),
+                    DiskState::Removed => Some(SaveConflictKind::RemovedFromDisk),
+                };
+                if let Some(kind) = kind {
+                    let pending = SaveConflict {
+                        file_name: file_name.clone(),
+                        kind,
+                    };
+                    doc.conflict = Some(pending.clone());
+                    conflict = Some(pending);
+                }
+            }
+            if conflict.is_none() {
+                doc.file.validate()?;
+                text = serde_json::to_string_pretty(&doc.file)?;
+            }
         }
+        if let Some(conflict) = conflict {
+            let summary = conflict.summary();
+            self.status = Status::Error(summary.clone());
+            anyhow::bail!(
+                "{summary}. Your edits are still here. Use RELOAD to load the disk version or OVERWRITE to save yours."
+            );
+        }
+        write_atomic(&path, text.as_bytes())?;
+        let Some(doc) = self.open_mut() else {
+            anyhow::bail!("no profile open");
+        };
+        doc.baseline = doc.file.clone();
+        doc.dirty = false;
+        doc.conflict = None;
         self.status = Status::Info(format!("Saved {file_name}"));
         Ok(())
+    }
+
+    pub fn reload_open_profile(&mut self) -> bool {
+        let Some(file_name) = self.open_profile.clone() else {
+            self.status = Status::Error("no profile open".to_string());
+            return false;
+        };
+        let path = self.dir.join(&file_name);
+        let text = match std::fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                self.profiles.retain(|doc| doc.file_name != file_name);
+                self.draft = None;
+                self.close_picker();
+                self.interval_edit = None;
+                self.interval_draft = TextEdit::default();
+                if self.open_profile.as_deref() == Some(file_name.as_str()) {
+                    self.open_profile = self.profiles.first().map(|doc| doc.file_name.clone());
+                    self.clear_selection();
+                }
+                self.status = Status::Info(format!(
+                    "{file_name} is no longer on disk; removed it from the workspace"
+                ));
+                return true;
+            }
+            Err(err) => {
+                self.status = Status::Error(format!(
+                    "cannot reload {file_name}: reading {}: {err}",
+                    path.display()
+                ));
+                return false;
+            }
+        };
+        let mut file = match Self::parse_profile_text(&text, &file_name) {
+            Ok(file) => file,
+            Err(err) => {
+                self.status = Status::Error(format!("cannot reload {file_name}: {err:#}"));
+                return false;
+            }
+        };
+        if file.profile.name.is_empty() {
+            file.profile.name = file_name.trim_end_matches(".json").to_string();
+        }
+        let Some(doc) = self.profiles.iter_mut().find(|doc| doc.file_name == file_name) else {
+            return false;
+        };
+        doc.file = file;
+        doc.baseline = doc.file.clone();
+        doc.dirty = false;
+        doc.conflict = None;
+        self.draft = None;
+        self.close_picker();
+        self.interval_edit = None;
+        self.interval_draft = TextEdit::default();
+        let selection_valid = match (&self.selected_macro, self.open()) {
+            (Some(id), Some(doc)) => doc.file.macro_by_id(id).is_some(),
+            _ => false,
+        };
+        if !selection_valid {
+            self.clear_selection();
+        } else if let Some(index) = self.selected_event {
+            let len = self
+                .selected()
+                .map(|macro_def| macro_def.events.len())
+                .unwrap_or(0);
+            if index >= len {
+                self.selected_event = None;
+            }
+        }
+        self.status = Status::Info(format!("Reloaded {file_name} from disk"));
+        true
     }
 
     pub fn reload(&mut self) {
