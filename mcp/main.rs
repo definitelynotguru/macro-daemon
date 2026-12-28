@@ -123,6 +123,7 @@ enum ArgKind {
     String,
     Bool,
     Integer { min: u64, max: u64 },
+    Steps,
 }
 
 struct ArgSpec {
@@ -175,6 +176,51 @@ const BIND_HOLD_ARGS: &[ArgSpec] = &[
         kind: ArgKind::Integer { min: 0, max: 60_000 },
         required: true,
         description: "Hold duration in milliseconds.",
+    },
+    ArgSpec {
+        name: "replace",
+        kind: ArgKind::Bool,
+        required: false,
+        description: "Replace a different binding already on the trigger. Without it, a conflict is an error.",
+    },
+    ArgSpec {
+        name: "preview",
+        kind: ArgKind::Bool,
+        required: false,
+        description: "Return the proposed file, old binding, new events, affected macros, and a preview_token without writing. A conflicting binding reports requires_replace and the replacement plan; preview with replace:true for a confirmable token.",
+    },
+    ArgSpec {
+        name: "preview_token",
+        kind: ArgKind::String,
+        required: false,
+        description: "Token from a preview without requires_replace. Rejected as stale if the file bytes or request changed.",
+    },
+];
+
+const BIND_SEQUENCE_ARGS: &[ArgSpec] = &[
+    ArgSpec {
+        name: "profiles_dir",
+        kind: ArgKind::String,
+        required: true,
+        description: "Profiles directory containing <profile>.json.",
+    },
+    ArgSpec {
+        name: "profile",
+        kind: ArgKind::String,
+        required: true,
+        description: "Profile file stem. The written profile.name matches this name.",
+    },
+    ArgSpec {
+        name: "trigger",
+        kind: ArgKind::String,
+        required: true,
+        description: "Trigger key name, resolved through the embedded keymap.",
+    },
+    ArgSpec {
+        name: "steps",
+        kind: ArgKind::Steps,
+        required: true,
+        description: "Ordered steps: either {\"key\":\"E\",\"action\":\"down\"|\"up\"|\"tap\"} or {\"delay_ms\":400}. Keys resolve through the embedded keymap. Every pressed key must be released. At most 32 steps and 60000 ms total delay.",
     },
     ArgSpec {
         name: "replace",
@@ -262,6 +308,11 @@ const TOOLS: &[ToolSpec] = &[
         args: BIND_HOLD_ARGS,
     },
     ToolSpec {
+        name: "bind_sequence",
+        description: "Write or update one profile so a trigger press plays an ordered sequence of named key down, up, and tap steps and millisecond delays. Keys resolve through the embedded keymap; there is no command execution or raw key code input. Bounded to 32 steps and 60000 ms total delay. Rejects unknown keys or fields and unbalanced presses. Uses the same preview, replace/preview_token, collision, locking, and validation rules as bind_hold.",
+        args: BIND_SEQUENCE_ARGS,
+    },
+    ToolSpec {
         name: "validate",
         description: "Load every profile in a directory the way macro-daemon --validate does. Fails when ProfileSet::load_dir fails, including duplicate internal profile names.",
         args: VALIDATE_ARGS,
@@ -297,6 +348,38 @@ fn tool_list() -> Value {
                         property.insert("type".to_string(), json!("integer"));
                         property.insert("minimum".to_string(), json!(min));
                         property.insert("maximum".to_string(), json!(max));
+                    }
+                    ArgKind::Steps => {
+                        property.insert("type".to_string(), json!("array"));
+                        property.insert("minItems".to_string(), json!(1));
+                        property.insert(
+                            "maxItems".to_string(),
+                            json!(tools::MAX_SEQUENCE_STEPS),
+                        );
+                        property.insert(
+                            "items".to_string(),
+                            json!({
+                                "oneOf": [
+                                    {
+                                        "type": "object",
+                                        "additionalProperties": false,
+                                        "required": ["key", "action"],
+                                        "properties": {
+                                            "key": {"type": "string", "description": "Key name resolved through the embedded keymap, such as E or LeftCtrl."},
+                                            "action": {"type": "string", "enum": ["down", "up", "tap"], "description": "Key action. `tap` expands to a press and release."}
+                                        }
+                                    },
+                                    {
+                                        "type": "object",
+                                        "additionalProperties": false,
+                                        "required": ["delay_ms"],
+                                        "properties": {
+                                            "delay_ms": {"type": "integer", "minimum": 0, "maximum": tools::MAX_HOLD_MS, "description": "Wait before the next step, in milliseconds."}
+                                        }
+                                    }
+                                ]
+                            }),
+                        );
                     }
                 }
                 if !arg.description.is_empty() {
@@ -345,6 +428,7 @@ fn dispatch_tool(name: &str, arguments: &Value) -> Result<Value> {
     match name {
         "resolve_key" => call_resolve(arguments),
         "bind_hold" => call_bind(arguments),
+        "bind_sequence" => call_bind_sequence(arguments),
         "validate" => call_validate(arguments),
         "hold_proof" => call_proof(arguments),
         "saved_hold_proof" => call_saved_proof(arguments),
@@ -398,6 +482,12 @@ fn validate_arg(tool: &str, arg: &ArgSpec, value: &Value) -> Result<()> {
                 );
             }
         }
+        ArgKind::Steps if !value.is_array() => {
+            bail!(
+                "{tool} argument `{}` must be an array of step objects",
+                arg.name
+            );
+        }
         _ => {}
     }
     Ok(())
@@ -420,6 +510,23 @@ fn call_bind(arguments: &Value) -> Result<Value> {
         trigger: required_string(arguments, "trigger")?,
         hold_key: required_string(arguments, "hold_key")?,
         hold_ms,
+        replace: optional_bool(arguments, "replace"),
+        preview: optional_bool(arguments, "preview"),
+        preview_token: arguments
+            .get("preview_token")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+    })
+}
+
+fn call_bind_sequence(arguments: &Value) -> Result<Value> {
+    let steps_value = arguments.get("steps").context("missing steps")?;
+    let steps = tools::parse_sequence_steps(steps_value)?;
+    tools::bind_sequence(tools::BindSequence {
+        profiles_dir: required_string(arguments, "profiles_dir")?.into(),
+        profile: required_string(arguments, "profile")?,
+        trigger: required_string(arguments, "trigger")?,
+        steps,
         replace: optional_bool(arguments, "replace"),
         preview: optional_bool(arguments, "preview"),
         preview_token: arguments

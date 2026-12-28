@@ -1,10 +1,13 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use macro_daemon::config::{EventType, ProfileFile};
+use macro_daemon::config::{EventType, Macro, MacroEvent, ProfileFile, TriggerData};
 use rune::TextEdit;
 
-use crate::schema::{effective_gap_ms, parse_interval_ms, set_interval_ms, IntervalError};
+use crate::schema::{
+    append_key_event, delete_event, effective_gap_ms, human_trigger, insert_delay_after, key_name,
+    move_event, new_macro_id, parse_interval_ms, set_interval_ms, IntervalError, DEFAULT_DELAY_MS,
+};
 
 pub struct ProfileDoc {
     pub file_name: String,
@@ -31,6 +34,40 @@ pub struct IntervalEdit {
     pub index: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PickerKind {
+    Trigger,
+    AddPress,
+    AddRelease,
+}
+
+pub struct MacroDraft {
+    pub id: String,
+    pub name: String,
+    pub trigger: Option<TriggerData>,
+    pub events: Vec<MacroEvent>,
+}
+
+impl MacroDraft {
+    pub fn is_complete(&self) -> bool {
+        self.trigger
+            .is_some_and(|trigger| trigger.hid_code != 0)
+            && !self.events.is_empty()
+    }
+
+    pub fn missing(&self) -> &'static str {
+        let has_trigger = self
+            .trigger
+            .is_some_and(|trigger| trigger.hid_code != 0);
+        match (has_trigger, self.events.is_empty()) {
+            (false, true) => "choose a trigger and add events",
+            (false, false) => "choose a trigger",
+            (true, true) => "add at least one event",
+            (true, false) => "",
+        }
+    }
+}
+
 pub struct Workspace {
     pub keymap: macro_daemon::keymap::Keymap,
     pub dir: PathBuf,
@@ -40,6 +77,9 @@ pub struct Workspace {
     pub selected_event: Option<usize>,
     pub interval_edit: Option<IntervalEdit>,
     pub interval_draft: TextEdit,
+    pub draft: Option<MacroDraft>,
+    pub picker: Option<PickerKind>,
+    pub picker_query: TextEdit,
     pub status: Status,
 }
 
@@ -54,6 +94,9 @@ impl Workspace {
             selected_event: None,
             interval_edit: None,
             interval_draft: TextEdit::default(),
+            draft: None,
+            picker: None,
+            picker_query: TextEdit::default(),
             status: Status::Idle,
         }
     }
@@ -62,6 +105,9 @@ impl Workspace {
         self.dir = dir.to_path_buf();
         self.interval_edit = None;
         self.interval_draft = TextEdit::default();
+        self.draft = None;
+        self.picker = None;
+        self.picker_query = TextEdit::default();
         let mut docs = Vec::new();
         let mut errors = Vec::new();
         let Ok(entries) = std::fs::read_dir(dir) else {
@@ -134,7 +180,7 @@ impl Workspace {
     }
 
     pub fn dirty(&self) -> bool {
-        self.profiles.iter().any(|p| p.dirty)
+        self.draft.is_some() || self.profiles.iter().any(|p| p.dirty)
     }
 
     pub fn open(&self) -> Option<&ProfileDoc> {
@@ -153,6 +199,34 @@ impl Workspace {
         doc.file.macro_by_id(id)
     }
 
+    pub fn selected_draft(&self) -> Option<&MacroDraft> {
+        self.draft.as_ref()
+    }
+
+    pub fn selected_name(&self) -> Option<&str> {
+        if let Some(draft) = &self.draft {
+            Some(draft.name.as_str())
+        } else {
+            self.selected().map(|macro_def| macro_def.name.as_str())
+        }
+    }
+
+    pub fn selected_events(&self) -> Option<&[MacroEvent]> {
+        if let Some(draft) = &self.draft {
+            Some(draft.events.as_slice())
+        } else {
+            self.selected().map(|macro_def| macro_def.events.as_slice())
+        }
+    }
+
+    pub fn selected_trigger(&self) -> Option<TriggerData> {
+        if let Some(draft) = &self.draft {
+            draft.trigger
+        } else {
+            self.selected_binding().map(|binding| binding.trigger_data)
+        }
+    }
+
     pub fn selected_binding(&self) -> Option<&macro_daemon::config::Binding> {
         let doc = self.open()?;
         let id = self.selected_macro.as_ref()?;
@@ -160,6 +234,23 @@ impl Workspace {
             b.macro_id.as_deref() == Some(id.as_str())
                 && b.binding_type == macro_daemon::config::binding_types::CUSTOM_ACTION
         })
+    }
+
+    fn events_for_macro(&self, macro_id: &str) -> Option<&[MacroEvent]> {
+        if let Some(draft) = &self.draft {
+            if draft.id == macro_id {
+                return Some(draft.events.as_slice());
+            }
+        }
+        self.open()?
+            .file
+            .macro_by_id(macro_id)
+            .map(|macro_def| macro_def.events.as_slice())
+    }
+
+    fn close_picker(&mut self) {
+        self.picker = None;
+        self.picker_query = TextEdit::default();
     }
 
     pub fn select_profile(&mut self, file_name: &str) {
@@ -172,6 +263,8 @@ impl Workspace {
         if !self.commit_interval_edit() {
             return;
         }
+        self.draft = None;
+        self.close_picker();
         self.open_profile = Some(file_name.to_string());
         self.clear_selection();
         self.status = Status::Idle;
@@ -190,13 +283,15 @@ impl Workspace {
         if !self.commit_interval_edit() {
             return;
         }
+        self.draft = None;
+        self.close_picker();
         self.selected_macro = Some(id.to_string());
         self.selected_event = None;
         self.status = Status::Idle;
     }
 
     pub fn select_event(&mut self, index: usize) {
-        let Some(count) = self.selected().map(|m| m.events.len()) else {
+        let Some(count) = self.selected_events().map(|events| events.len()) else {
             return;
         };
         if index >= count {
@@ -209,31 +304,421 @@ impl Workspace {
         self.selected_event = None;
     }
 
-    pub fn new_macro(&mut self, id: String, binding: macro_daemon::config::Binding) -> bool {
+    pub fn new_draft(&mut self) -> bool {
+        if self.open().is_none() {
+            self.status = Status::Error("no profile open".to_string());
+            return false;
+        }
         if !self.commit_interval_edit() {
             return false;
         }
-        let Some(doc) = self.open_mut() else {
-            return false;
-        };
-        if doc.file.macros.iter().any(|m| m.id == id) {
-            return false;
+        if let Some(draft) = &self.draft {
+            if draft.trigger.is_some() || !draft.events.is_empty() {
+                self.status = Status::Info(
+                    "draft has changes; finish it or use REVERT to discard it".to_string(),
+                );
+                return false;
+            }
         }
-        doc.dirty = true;
-        doc.file.macros.push(macro_daemon::config::Macro {
+        let base = new_macro_id();
+        let existing_draft = self.draft.as_ref().map(|draft| draft.id.clone());
+        let mut id = base.clone();
+        let mut suffix = 1u32;
+        while existing_draft.as_deref() == Some(id.as_str())
+            || self
+                .open()
+                .is_some_and(|doc| doc.file.macros.iter().any(|m| m.id == id))
+        {
+            id = format!("{base}-{suffix}");
+            suffix += 1;
+        }
+        self.draft = Some(MacroDraft {
             id: id.clone(),
             name: "new-macro".to_string(),
+            trigger: None,
             events: Vec::new(),
+        });
+        self.selected_macro = Some(id);
+        self.selected_event = None;
+        self.close_picker();
+        self.status = Status::Info("new macro draft: choose a trigger and add events".to_string());
+        true
+    }
+
+    fn materialize_draft(&mut self) -> bool {
+        let Some(draft) = self.draft.as_ref() else {
+            return false;
+        };
+        if !draft.is_complete() {
+            return false;
+        }
+        let Some(draft) = self.draft.take() else {
+            return false;
+        };
+        let Some(trigger) = draft.trigger else {
+            self.draft = Some(draft);
+            return false;
+        };
+        let Some(doc) = self.open_mut() else {
+            self.draft = Some(draft);
+            return false;
+        };
+        let mut binding = crate::schema::default_binding(&draft.id);
+        binding.trigger_data = trigger;
+        doc.file.macros.push(Macro {
+            id: draft.id.clone(),
+            name: draft.name,
+            events: draft.events,
             recording_options: None,
             cloud_last_updated_at: String::new(),
             is_deleted: 0,
             is_new: 0,
         });
         doc.file.bindings.push(binding);
-        self.selected_macro = Some(id);
-        self.selected_event = None;
-        self.status = Status::Idle;
+        doc.dirty = true;
+        self.selected_macro = Some(draft.id);
         true
+    }
+
+    pub fn begin_picker(&mut self, kind: PickerKind) -> bool {
+        if !self.commit_interval_edit() {
+            return false;
+        }
+        match kind {
+            PickerKind::Trigger => {
+                if self.selected_macro.is_none() {
+                    self.status = Status::Error("no macro selected".to_string());
+                    return false;
+                }
+                if self.draft.is_none() && self.selected_binding().is_none() {
+                    self.status = Status::Error("selected macro has no binding".to_string());
+                    return false;
+                }
+            }
+            PickerKind::AddPress | PickerKind::AddRelease => {
+                if self.selected_events().is_none() {
+                    self.status = Status::Error("no macro selected".to_string());
+                    return false;
+                }
+            }
+        }
+        self.picker = Some(kind);
+        let mut query = TextEdit::default();
+        query.focused = true;
+        self.picker_query = query;
+        self.status = Status::Info(
+            match kind {
+                PickerKind::Trigger => "choose a trigger key",
+                PickerKind::AddPress => "choose a key to press",
+                PickerKind::AddRelease => "choose a key to release",
+            }
+            .to_string(),
+        );
+        true
+    }
+
+    pub fn cancel_picker(&mut self) {
+        if self.picker.take().is_some() {
+            self.picker_query = TextEdit::default();
+            self.status = Status::Idle;
+        }
+    }
+
+    pub fn choose_key(&mut self, code: u16) -> bool {
+        let Some(kind) = self.picker.take() else {
+            return false;
+        };
+        self.picker_query = TextEdit::default();
+        match kind {
+            PickerKind::Trigger => self.choose_trigger(code),
+            PickerKind::AddPress => self.insert_key(code, true),
+            PickerKind::AddRelease => self.insert_key(code, false),
+        }
+    }
+
+    pub fn choose_trigger(&mut self, code: u16) -> bool {
+        if !self.commit_interval_edit() {
+            return false;
+        }
+        if self
+            .keymap
+            .lookup(macro_daemon::keymap::PAGE_KEYBOARD, code)
+            .is_none()
+        {
+            self.status = Status::Error(format!("unknown key usage {code}"));
+            return false;
+        }
+        let trigger = TriggerData::key(code);
+        let label = human_trigger(&trigger, &self.keymap);
+        if self.draft.is_some() {
+            self.draft.as_mut().unwrap().trigger = Some(trigger);
+            self.status = Status::Info(format!("trigger set to {label}"));
+            self.materialize_draft();
+            return true;
+        }
+        let Some(id) = self.selected_macro.clone() else {
+            self.status = Status::Error("no macro selected".to_string());
+            return false;
+        };
+        if self.selected_binding().is_none() {
+            self.status = Status::Error("selected macro has no binding".to_string());
+            return false;
+        }
+        self.set_trigger(&id, |trigger_data| {
+            *trigger_data = trigger;
+        });
+        let label = self
+            .selected_binding()
+            .map(|binding| human_trigger(&binding.trigger_data, &self.keymap))
+            .unwrap_or(label);
+        self.status = Status::Info(format!("trigger set to {label}"));
+        true
+    }
+
+    pub fn insert_key(&mut self, code: u16, pressed: bool) -> bool {
+        if self
+            .keymap
+            .lookup(macro_daemon::keymap::PAGE_KEYBOARD, code)
+            .is_none()
+        {
+            self.status = Status::Error(format!("unknown key usage {code}"));
+            return false;
+        }
+        let action = if pressed { "press" } else { "release" };
+        let key_label = key_name(macro_daemon::keymap::PAGE_KEYBOARD, code, &self.keymap);
+        if self.draft.is_some() {
+            let index = append_key_event(&mut self.draft.as_mut().unwrap().events, code, pressed);
+            self.selected_event = Some(index);
+            self.materialize_draft();
+            self.status = Status::Info(format!("inserted {key_label} {action}"));
+            return true;
+        }
+        let Some(id) = self.selected_macro.clone() else {
+            self.status = Status::Error("no macro selected".to_string());
+            return false;
+        };
+        let index = {
+            let Some(doc) = self.open_mut() else {
+                return false;
+            };
+            let Some(macro_def) = doc
+                .file
+                .macros
+                .iter_mut()
+                .find(|m| m.id == id && m.is_deleted == 0)
+            else {
+                self.status = Status::Error("no macro selected".to_string());
+                return false;
+            };
+            let index = append_key_event(&mut macro_def.events, code, pressed);
+            doc.dirty = true;
+            index
+        };
+        self.selected_event = Some(index);
+        self.status = Status::Info(format!("inserted {key_label} {action}"));
+        true
+    }
+
+    pub fn insert_delay(&mut self) -> bool {
+        if !self.commit_interval_edit() {
+            return false;
+        }
+        let Some(len) = self.selected_events().map(|events| events.len()) else {
+            self.status = Status::Error("no macro selected".to_string());
+            return false;
+        };
+        if self.selected_event.is_some_and(|index| index >= len) {
+            self.selected_event = None;
+        }
+        let after = self.selected_event;
+        if self.draft.is_some() {
+            let outcome = insert_delay_after(
+                &mut self.draft.as_mut().unwrap().events,
+                after,
+                DEFAULT_DELAY_MS,
+            );
+            return match outcome {
+                Ok(index) => {
+                    self.selected_event = Some(index);
+                    self.materialize_draft();
+                    self.status = Status::Info(format!("inserted {DEFAULT_DELAY_MS} ms delay"));
+                    true
+                }
+                Err(err) => {
+                    self.status = Status::Error(err.to_string());
+                    false
+                }
+            };
+        }
+        let Some(id) = self.selected_macro.clone() else {
+            self.status = Status::Error("no macro selected".to_string());
+            return false;
+        };
+        let outcome = {
+            let Some(doc) = self.open_mut() else {
+                return false;
+            };
+            let Some(macro_def) = doc
+                .file
+                .macros
+                .iter_mut()
+                .find(|m| m.id == id && m.is_deleted == 0)
+            else {
+                self.status = Status::Error("no macro selected".to_string());
+                return false;
+            };
+            let outcome = insert_delay_after(&mut macro_def.events, after, DEFAULT_DELAY_MS);
+            if outcome.is_ok() {
+                doc.dirty = true;
+            }
+            outcome
+        };
+        match outcome {
+            Ok(index) => {
+                self.selected_event = Some(index);
+                self.status = Status::Info(format!("inserted {DEFAULT_DELAY_MS} ms delay"));
+                true
+            }
+            Err(err) => {
+                self.status = Status::Error(err.to_string());
+                false
+            }
+        }
+    }
+
+    pub fn delete_selected_event(&mut self) -> bool {
+        if !self.commit_interval_edit() {
+            return false;
+        }
+        let Some(index) = self.selected_event else {
+            self.status = Status::Error("select an event first".to_string());
+            return false;
+        };
+        if let Some(draft) = self.draft.as_mut() {
+            let outcome = delete_event(&mut draft.events, index);
+            let len = draft.events.len();
+            return match outcome {
+                Ok(()) => {
+                    self.selected_event = if len == 0 {
+                        None
+                    } else {
+                        Some(index.min(len - 1))
+                    };
+                    self.status = Status::Info("deleted event".to_string());
+                    true
+                }
+                Err(err) => {
+                    self.status = Status::Error(err.to_string());
+                    false
+                }
+            };
+        }
+        let Some(id) = self.selected_macro.clone() else {
+            self.status = Status::Error("select an event first".to_string());
+            return false;
+        };
+        let outcome = {
+            let Some(doc) = self.open_mut() else {
+                return false;
+            };
+            let Some(macro_def) = doc
+                .file
+                .macros
+                .iter_mut()
+                .find(|m| m.id == id && m.is_deleted == 0)
+            else {
+                self.status = Status::Error("no macro selected".to_string());
+                return false;
+            };
+            let outcome = delete_event(&mut macro_def.events, index);
+            if outcome.is_ok() {
+                doc.dirty = true;
+            }
+            outcome
+        };
+        match outcome {
+            Ok(()) => {
+                let len = self.selected().map(|m| m.events.len()).unwrap_or(0);
+                self.selected_event = if len == 0 {
+                    None
+                } else {
+                    Some(index.min(len - 1))
+                };
+                self.status = Status::Info("deleted event".to_string());
+                true
+            }
+            Err(err) => {
+                self.status = Status::Error(err.to_string());
+                false
+            }
+        }
+    }
+
+    pub fn move_selected_event(&mut self, delta: i64) -> bool {
+        if !self.commit_interval_edit() {
+            return false;
+        }
+        let Some(index) = self.selected_event else {
+            self.status = Status::Error("select an event first".to_string());
+            return false;
+        };
+        let direction = if delta < 0 { "left" } else { "right" };
+        if let Some(draft) = self.draft.as_mut() {
+            let outcome = move_event(&mut draft.events, index, delta);
+            return match outcome {
+                Ok(Some(new_index)) => {
+                    self.selected_event = Some(new_index);
+                    self.status = Status::Info(format!("moved event {direction}"));
+                    true
+                }
+                Ok(None) => {
+                    self.status = Status::Info(format!("already at the {direction} end"));
+                    false
+                }
+                Err(err) => {
+                    self.status = Status::Error(err.to_string());
+                    false
+                }
+            };
+        }
+        let Some(id) = self.selected_macro.clone() else {
+            self.status = Status::Error("select an event first".to_string());
+            return false;
+        };
+        let outcome = {
+            let Some(doc) = self.open_mut() else {
+                return false;
+            };
+            let Some(macro_def) = doc
+                .file
+                .macros
+                .iter_mut()
+                .find(|m| m.id == id && m.is_deleted == 0)
+            else {
+                self.status = Status::Error("no macro selected".to_string());
+                return false;
+            };
+            let outcome = move_event(&mut macro_def.events, index, delta);
+            if matches!(outcome, Ok(Some(_))) {
+                doc.dirty = true;
+            }
+            outcome
+        };
+        match outcome {
+            Ok(Some(new_index)) => {
+                self.selected_event = Some(new_index);
+                self.status = Status::Info(format!("moved event {direction}"));
+                true
+            }
+            Ok(None) => {
+                self.status = Status::Info(format!("already at the {direction} end"));
+                false
+            }
+            Err(err) => {
+                self.status = Status::Error(err.to_string());
+                false
+            }
+        }
     }
 
     pub fn duplicate_macro(&mut self, id: &str, new_id: String) {
@@ -270,6 +755,8 @@ impl Workspace {
             doc.file.bindings.push(binding);
         }
         doc.dirty = true;
+        self.draft = None;
+        self.close_picker();
         self.selected_macro = Some(new_id);
         self.selected_event = None;
         self.status = Status::Idle;
@@ -277,6 +764,13 @@ impl Workspace {
 
     pub fn delete_macro(&mut self, id: &str) {
         if !self.commit_interval_edit() {
+            return;
+        }
+        if self.draft.as_ref().is_some_and(|draft| draft.id == id) {
+            self.draft = None;
+            self.close_picker();
+            self.clear_selection();
+            self.status = Status::Idle;
             return;
         }
         if let Some(doc) = self.open_mut() {
@@ -315,16 +809,17 @@ impl Workspace {
         let Some(doc) = self.open_mut() else {
             return;
         };
-        let Some(binding) = doc
-            .file
-            .bindings
-            .iter_mut()
-            .find(|b| b.macro_id.as_deref() == Some(id))
-        else {
+        let Some(binding) = doc.file.bindings.iter_mut().find(|b| {
+            b.macro_id.as_deref() == Some(id)
+                && b.binding_type == macro_daemon::config::binding_types::CUSTOM_ACTION
+        }) else {
             return;
         };
+        let before = binding.clone();
         apply(binding);
-        doc.dirty = true;
+        if *binding != before {
+            doc.dirty = true;
+        }
     }
 
     pub fn set_num_repeat(&mut self, id: &str, value: u8) {
@@ -406,6 +901,14 @@ impl Workspace {
         index: usize,
         ms: u32,
     ) -> Result<bool, IntervalError> {
+        if self
+            .draft
+            .as_ref()
+            .is_some_and(|draft| draft.id == macro_id)
+        {
+            let draft = self.draft.as_mut().unwrap();
+            return set_interval_ms(&mut draft.events, index, ms);
+        }
         let Some(doc) = self.open_mut() else {
             return Err(IntervalError::MissingMacro);
         };
@@ -439,11 +942,7 @@ impl Workspace {
         if !self.commit_interval_edit() {
             return false;
         }
-        let Some(events) = self.open().and_then(|doc| {
-            doc.file
-                .macro_by_id(&macro_id)
-                .map(|macro_def| &macro_def.events)
-        }) else {
+        let Some(events) = self.events_for_macro(&macro_id) else {
             return false;
         };
         if index >= events.len() {
@@ -498,8 +997,8 @@ impl Workspace {
     }
 
     fn current_interval_ms(&self, macro_id: &str, index: usize) -> Option<u64> {
-        let macro_def = self.open()?.file.macro_by_id(macro_id)?;
-        effective_gap_ms(&macro_def.events, index)
+        let events = self.events_for_macro(macro_id)?;
+        effective_gap_ms(events, index)
     }
 
     pub fn commit_interval_on_blur(&mut self) -> bool {
@@ -527,6 +1026,10 @@ impl Workspace {
     pub fn save_open_profile(&mut self) -> Result<()> {
         if !self.commit_interval_edit() {
             anyhow::bail!("interval is invalid");
+        }
+        self.close_picker();
+        if let Some(missing) = self.draft.as_ref().map(|draft| draft.missing()) {
+            anyhow::bail!("draft is incomplete: {missing}");
         }
         let Some(file_name) = self.open_profile.clone() else {
             anyhow::bail!("no profile open");
@@ -584,6 +1087,16 @@ impl Workspace {
         if !self.commit_interval_edit() {
             return;
         }
+        if let Some(draft) = self.draft.as_mut() {
+            if draft.events.is_empty() {
+                self.status = Status::Info("already clear".to_string());
+                return;
+            }
+            draft.events.clear();
+            self.selected_event = None;
+            self.status = Status::Info("cleared events".to_string());
+            return;
+        }
         let Some(id) = self.selected_macro.clone() else {
             self.status = Status::Error("no macro selected".to_string());
             return;
@@ -606,6 +1119,11 @@ impl Workspace {
 
     pub fn play_selected(&mut self) {
         if !self.commit_interval_edit() {
+            return;
+        }
+        self.close_picker();
+        if let Some(missing) = self.draft.as_ref().map(|draft| draft.missing()) {
+            self.status = Status::Error(format!("draft is incomplete: {missing}"));
             return;
         }
         let Some(events) = self.selected().map(|m| m.events.clone()) else {

@@ -16,7 +16,18 @@ The rail is a list of radios and names, flattened across profile files and sorte
 
 ![Event chips for double-tap-f5. The black chip is a 120 ms delay.](app/screenshots/delay-chip.png)
 
-The center is the macro name, then one strip of chips. A key chip is teal. A delay chip is black and shows its milliseconds. The rest of the canvas is empty.
+The center holds the trigger button, the event toolbar, and one strip of chips. A key chip is teal. A delay chip is black and shows its milliseconds. The trigger button shows the binding's trigger key in the keymap's own name, for example **Trigger: Keypad 4 (press)**.
+
+### Author a macro
+
+**+ NEW** starts a draft. The draft lives outside the profile files, so an incomplete macro or a `hidCode: 0` binding is never written. **SAVE** refuses an incomplete draft and leaves the files unchanged. Choosing another macro or **REVERT** discards the draft; **+ NEW** keeps a draft that already has changes and asks you to finish or **REVERT** it. A draft enters the profile as soon as it has a trigger and at least one event.
+
+1. Choose a trigger. Click the trigger button, search the keymap by name, and pick a key. **Keypad 4** is HID 92 and top-row **4** is HID 33; the picker lists them separately.
+2. Add events. **+ PRESS** and **+ RELEASE** append a key press or release after you pick its key. **+ DELAY** inserts a 100 ms delay after the selected event, or at the end when no event is selected.
+3. Edit timing. Click a delay or gap chip, type the milliseconds, and press Enter. The edit shifts later timestamps consistently.
+4. Select, reorder, and delete. Click a chip to select it, then use **MOVE LEFT**, **MOVE RIGHT**, or **DELETE**. Moving an event in a timestamped macro carries its preceding gap; deleting keeps the other events' times.
+
+To build the Numpad 4 to E 400 ms hold without editing JSON, start with **+ NEW**: set the trigger to **Keypad 4**, **+ PRESS** E, **+ DELAY**, click the delay chip and enter `400`, **+ RELEASE** E, **START**, then **SAVE**. Reopen the profile and **START** reports `2 injected, 400 planned ms`. A zero-gap press and release works the same way: select the press and use **+ DELAY** to open a gap between press and release, even after a timestamp-only hold collapses to zero.
 
 ![Bottom bar. Circle button, CLEAR, START, record, REVERT, SAVE.](app/screenshots/bottom-bar.png)
 
@@ -39,13 +50,15 @@ Cold-start numbers for this machine are in [docs/ui-cold-start.md](docs/ui-cold-
 
 `macro-mcp` is a stdio server. The command is the release binary `macro-mcp`. It takes no arguments. From this repo that file is `target/release/macro-mcp`. Capy runs a literal command, with no shell.
 
-An agent can resolve a key name, write a hold timing, and validate the profile through the daemon's existing types. It does not inject keys. It does not rewrite the daemon.
+An agent can resolve a key name, write a hold timing or an ordered key sequence, and validate the profile through the daemon's existing types. It does not inject keys. It does not rewrite the daemon.
 
 Numpad 4 holds E for 400 ms.
 
-The tools are `resolve_key`, `bind_hold`, `validate`, `hold_proof`, and `saved_hold_proof`. `hold_proof` reports a synthetic engine-level hold of `KEY_E`. `saved_hold_proof` loads a saved profile and measures the stored macro's real key and events through the same engine: pass `profiles_dir`, `profile`, `macro_id`, and `iters`. The macro must have a `playOnce` `customAction` binding (the first in file order is measured), and its stored events must hold exactly one keyboard key as `[key down, delay, key up]` or timestamped `[key down, key up]`; it rejects other shapes, profiles with no play-once binding, mixed timing, and calls over 60000 ms total. Neither proof opens `/dev/uinput`.
+The tools are `resolve_key`, `bind_hold`, `bind_sequence`, `validate`, `hold_proof`, and `saved_hold_proof`. `hold_proof` reports a synthetic engine-level hold of `KEY_E`. `saved_hold_proof` loads a saved profile and measures the stored macro's real key and events through the same engine: pass `profiles_dir`, `profile`, `macro_id`, and `iters`. The macro must have a `playOnce` `customAction` binding (the first in file order is measured), and its stored events must hold exactly one keyboard key as `[key down, delay, key up]` or timestamped `[key down, key up]`; it rejects other shapes, profiles with no play-once binding, mixed timing, and calls over 60000 ms total. Neither proof opens `/dev/uinput`.
 
-`bind_hold` rejects unknown arguments and wrong types. Add `preview:true` to see the proposed file, old binding, new events, affected macros, and a `preview_token` without writing. A conflicting binding without `replace:true` returns `requires_replace` and the replacement plan. Replacing a different binding on the same trigger requires `replace:true`, which removes the displaced binding and any macro left unreferenced; preview with `replace:true` returns a confirmable token. Passing `preview_token` back rejects the request as stale when the file or request changed since the preview. The profile loader rejects two files that declare the same internal profile name and names both files.
+`bind_hold` writes one key held for a duration. `bind_sequence` writes an ordered list of steps: `{"key":"E","action":"down"}` (also `up` and `tap`) or `{"delay_ms":400}`. Keys resolve through the embedded keymap; there is no command execution or raw code input. A sequence is bounded to 32 steps and 60000 ms of total delay, and every pressed key must be released, so invalid, oversized, and unbalanced sequences are rejected without writing. For example, trigger `Numpad 4` with steps `LeftCtrl down`, `C tap`, `LeftCtrl up` plays a copy chord; `E down`, `delay_ms: 400`, `E up` holds E for 400 ms.
+
+`bind_hold` and `bind_sequence` reject unknown arguments and wrong types, and share the same preview, replacement, stale-token, locking, and profile-collision checks. Add `preview:true` to see the proposed file, old binding, new events, affected macros, and a `preview_token` without writing. A conflicting binding without `replace:true` returns `requires_replace` and the replacement plan. Replacing a different binding on the same trigger requires `replace:true`, which removes the displaced binding and any macro left unreferenced; preview with `replace:true` returns a confirmable token. Passing `preview_token` back rejects the request as stale when the file or request changed since the preview. The profile loader rejects two files that declare the same internal profile name and names both files.
 
 `initialize` negotiates the MCP protocol version `2024-11-05`. The response returns `2024-11-05` when the client requests that version or an unsupported one. A client that needs another version should disconnect, as the MCP lifecycle specifies.
 
@@ -72,6 +85,8 @@ pass: yes (|median - 400| = 0.103 ms)
 
 The same binary is what `cargo run -p macro-e2e --release -- --hold-ms 400 --iters 30` runs. The median is 0.103 ms above 400, inside the 10 ms pass line. [docs/e2e-timing.md](docs/e2e-timing.md) explains that overshoot.
 
+The opt-in browser receiver example ([docs/browser-hold-example.md](docs/browser-hold-example.md)) sends the engine's KEY_E injector calls to headless Chromium and scores DOM keydown/keyup timestamps against the 400 ms hold: one cold attempt, then 30 warm holds. It needs Chromium or Chrome and is not part of CI.
+
 ## Behavior
 
 - **Recovered pacing.** Timestamp offsets and `type:4` delay events replay exactly as recorded. `jitter_ms` exists because a user may want it and ships at 0. The recovered format has no jitter field, and adding randomness makes replay less faithful.
@@ -79,13 +94,13 @@ The same binary is what `cargo run -p macro-e2e --release -- --hold-ms 400 --ite
 - **Hot-reload.** `SIGHUP` re-reads the profiles directory and swaps it in atomically. A parse error logs and keeps the previous set. The daemon does not exit on a bad edit.
 - **Prompt stop.** Disabling the daemon, a `SIGHUP` reload, a profile switch, and shutdown cancel every active run, including `playOnce` and `repeatNTimes`, during waits. Held keys release in reverse order, stopped runs emit no new presses, and releasing a held trigger stops its looping run. An unmatched press at normal completion remains an intentional hold. In the library, `Runner::with_cancel(CancelToken)` is the stop signal, separate from the loop gate, and `RunStats::cancelled` reports a stop.
 - **Self-exclusion.** The daemon's own virtual device is excluded from trigger discovery, so a macro that emits its own trigger key cannot retrigger itself.
-- **Tested without hardware.** 130 tests in the daemon package, including `macro-mcp`, run with no root and no input devices, so CI runs the suite anywhere. `cargo test --workspace` runs all 185.
+- **Tested without hardware.** 118 tests in the daemon package, including `macro-mcp`, run with no root and no input devices, so CI runs the suite anywhere. `cargo test --workspace` runs all 206.
 
 ## Build and install
 
 ```bash
 cargo build --release          # target/release/macro-daemon, macro-mcp, and macro-studio
-cargo test                     # 130 daemon-package tests, including macro-mcp, no root, no devices
+cargo test                     # 118 daemon-package tests, including macro-mcp, no root, no devices
 ```
 
 Rust 1.99 or newer for the workspace (`macro-e2e` sets `rust-version = "1.99"`). Building on Linux needs `libudev-dev`, `libxkbcommon-dev`, and `pkg-config`. Daemon dependencies are `evdev`, `uinput`, `serde`, `serde_json`, `clap`, `anyhow`, `tracing`, `tracing-subscriber`, and `signal-hook`. The `macro-studio` app adds Rune. A windowed run on Linux needs `libxkbcommon-x11-0`. A headless `--snap` run needs a Vulkan driver. On a machine with no GPU, install `mesa-vulkan-drivers` and point `VK_ICD_FILENAMES` at lavapipe. No network calls at run time. The Rune git pin is fetched at build time.
@@ -235,7 +250,7 @@ Both are modelled by one `#[repr(u8)]` enum whose discriminants are the wire val
 
 ## Testing
 
-`cargo test` runs 130 tests in the daemon package, including `macro-mcp`, with no root and no devices. The regression suite pins bugs found by running the daemon, not by reading the spec.
+`cargo test` runs 118 tests in the daemon package, including `macro-mcp`, with no root and no devices. The regression suite pins bugs found by running the daemon, not by reading the spec.
 
 - `readme_worked_example_binds_real_keys`. The README worked example parses and resolves through the keymap, so the F9 trigger is `KEY_F9` and not `KEY_SLASH`.
 - `hotkey_is_matched_in_hid_space_not_evdev_space`. The toggle hotkey resolves in HID usage space, like every other key reference.
@@ -244,7 +259,7 @@ Both are modelled by one `#[repr(u8)]` enum whose discriminants are the wire val
 - `gate_key_survives_a_profile_switch`. The toggle hotkey still resolves after a profile swap.
 - `cancel_mid_wait_interrupts_every_playback_mode_and_only_cleans_up`. A stop during a wait releases held keys and emits no later press in every playback mode. Daemon disable, reload, profile switch, shutdown, and trigger release use the same stop path.
 
-The harness package carries 13 more tests and the studio 42. `cargo test --workspace` runs all 185. The hold-timing command and this machine's table are in [Hold timing](#hold-timing).
+The harness package carries 19 more tests and the studio 69. `cargo test --workspace` runs all 206. The hold-timing command and this machine's table are in [Hold timing](#hold-timing).
 
 ### Continuous integration
 

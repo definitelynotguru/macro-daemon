@@ -1,0 +1,325 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>400 ms hold receiver</title>
+<style>
+  :root {
+    --ink: #171614;
+    --muted: #6b665c;
+    --paper: #f4f1ea;
+    --card: #fdfcf9;
+    --line: #d9d4c8;
+    --accent: #ff6a00;
+    --accent-ink: #ffffff;
+    --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+    font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--paper);
+    color: var(--ink);
+    font-variant-numeric: tabular-nums;
+  }
+  main {
+    max-width: 920px;
+    margin: 0 auto;
+    padding: 36px 32px 32px;
+  }
+  header {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 24px;
+    margin-bottom: 24px;
+  }
+  h1 {
+    font-size: 24px;
+    letter-spacing: -0.02em;
+    margin: 0;
+    font-weight: 650;
+  }
+  .subtitle {
+    color: var(--muted);
+    font-size: 13px;
+    line-height: 1.45;
+    max-width: 54ch;
+    margin: 6px 0 0;
+  }
+  code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.95em;
+  }
+  .target {
+    font-size: 13px;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .target strong { color: var(--ink); font-weight: 650; }
+  .grid {
+    display: grid;
+    grid-template-columns: 300px 1fr;
+    gap: 20px;
+    align-items: start;
+  }
+  .panel {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: 16px;
+    padding: 22px;
+  }
+  .key-panel {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 16px;
+  }
+  .key {
+    width: 168px;
+    height: 168px;
+    border-radius: 20px;
+    display: grid;
+    place-items: center;
+    background: #ffffff;
+    color: var(--ink);
+    border: 2px solid var(--ink);
+    box-shadow: 0 5px 0 rgba(23, 22, 20, 0.12);
+    font-size: 80px;
+    font-weight: 700;
+    line-height: 1;
+    transform: scale(1);
+    transition:
+      transform 140ms var(--ease-out),
+      background-color 140ms ease,
+      color 140ms ease,
+      box-shadow 140ms ease;
+    user-select: none;
+  }
+  body[data-down="true"] .key {
+    transform: scale(0.96);
+    background: var(--accent);
+    color: var(--accent-ink);
+    box-shadow: 0 2px 0 rgba(23, 22, 20, 0.16);
+  }
+  .status {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+    color: var(--muted);
+  }
+  .status::before {
+    content: "";
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--line);
+    transition: background-color 140ms ease;
+  }
+  body[data-down="true"] .status::before { background: var(--accent); }
+  .caption {
+    font-size: 12px;
+    color: var(--muted);
+    text-align: center;
+    line-height: 1.4;
+  }
+  .last-label {
+    font-size: 12px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--muted);
+    margin-bottom: 6px;
+  }
+  .last-value {
+    font-size: 42px;
+    font-weight: 650;
+    letter-spacing: -0.03em;
+    line-height: 1.05;
+  }
+  .last-sub {
+    color: var(--muted);
+    font-size: 12px;
+    margin-top: 6px;
+  }
+  .stats {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 12px;
+    margin-top: 22px;
+    padding-top: 18px;
+    border-top: 1px solid var(--line);
+  }
+  .stat-label {
+    font-size: 11px;
+    letter-spacing: 0.07em;
+    text-transform: uppercase;
+    color: var(--muted);
+  }
+  .stat-value {
+    font-size: 17px;
+    font-weight: 600;
+    margin-top: 4px;
+  }
+  .meta {
+    display: flex;
+    justify-content: space-between;
+    gap: 16px;
+    margin-top: 14px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .event-list { min-height: 132px; }
+  .events {
+    width: 100%;
+    border-collapse: collapse;
+    margin-top: 14px;
+    font-size: 12px;
+  }
+  .events th {
+    text-align: left;
+    font-weight: 500;
+    color: var(--muted);
+    padding: 0 8px 6px 0;
+  }
+  .events td {
+    padding: 5px 8px 5px 0;
+    border-top: 1px solid var(--line);
+    white-space: nowrap;
+  }
+  .events .empty { color: var(--muted); padding-top: 8px; }
+  @media (max-width: 760px) {
+    .grid { grid-template-columns: 1fr; }
+    .stats { grid-template-columns: repeat(2, 1fr); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .key { transition: background-color 100ms ease, color 100ms ease; }
+    body[data-down="true"] .key { transform: none; }
+    .status::before { transition: background-color 100ms ease; }
+  }
+</style>
+</head>
+<body data-down="false">
+<main>
+  <header>
+    <div>
+      <h1>Browser hold receiver</h1>
+      <p class="subtitle">Listens for <code>E</code> keydown and keyup events. Each hold is the difference between the two DOM event timestamps. This page schedules nothing.</p>
+    </div>
+    <div class="target">Target hold <strong id="target">400 ms</strong></div>
+  </header>
+  <div class="grid">
+    <section class="panel key-panel" aria-label="Key state">
+      <div class="key" id="key" aria-hidden="true">E</div>
+      <div class="status" id="status">waiting for E</div>
+      <div class="caption">Hold <strong>E</strong> here to observe a browser-side hold.</div>
+    </section>
+    <section class="panel" aria-label="Observed holds">
+      <div class="last-label">Last observed hold</div>
+      <div class="last-value" id="last-hold">—</div>
+      <div class="last-sub">keyup.timeStamp − keydown.timeStamp</div>
+      <div class="stats">
+        <div><div class="stat-label">Holds</div><div class="stat-value" id="count">0</div></div>
+        <div><div class="stat-label">Min</div><div class="stat-value" id="min">—</div></div>
+        <div><div class="stat-label">Median</div><div class="stat-value" id="median">—</div></div>
+        <div><div class="stat-label">Max</div><div class="stat-value" id="max">—</div></div>
+      </div>
+      <div class="meta">
+        <span>Within ±10 ms of target: <strong id="within">0 / 0</strong></span>
+        <span id="last-error"></span>
+      </div>
+      <div class="event-list">
+        <table class="events">
+          <thead><tr><th>DOM event</th><th>key</th><th>code</th><th>event.timeStamp</th><th>trusted</th></tr></thead>
+          <tbody id="events"></tbody>
+        </table>
+      </div>
+    </section>
+  </div>
+</main>
+<script>
+(() => {
+  const params = new URLSearchParams(location.search);
+  const holdValue = params.get("hold");
+  const holdParam = holdValue === null ? NaN : Number(holdValue);
+  const requested = holdValue !== null && holdValue.trim() !== "" && Number.isFinite(holdParam) && holdParam >= 0 ? holdParam : 400;
+  const tolerance = 10;
+  const events = [];
+  const holds = [];
+  let pendingDown = null;
+  const byId = (id) => document.getElementById(id);
+  byId("target").textContent = requested + " ms";
+  const fmt = (value) => value === null ? "—" : value.toFixed(1) + " ms";
+  const median = (values) => {
+    const sorted = [...values].sort((a, b) => a - b);
+    const mid = Math.floor(sorted.length / 2);
+    return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+  };
+  const render = () => {
+    byId("count").textContent = String(holds.length);
+    byId("min").textContent = holds.length ? fmt(Math.min(...holds)) : "—";
+    byId("median").textContent = holds.length ? fmt(median(holds)) : "—";
+    byId("max").textContent = holds.length ? fmt(Math.max(...holds)) : "—";
+    const within = holds.filter((hold) => Math.abs(hold - requested) <= tolerance).length;
+    byId("within").textContent = within + " / " + holds.length;
+    const tbody = byId("events");
+    tbody.textContent = "";
+    const recent = events.slice(-6);
+    if (!recent.length) {
+      const row = document.createElement("tr");
+      const cell = document.createElement("td");
+      cell.colSpan = 5;
+      cell.className = "empty";
+      cell.textContent = "No KeyE events yet.";
+      row.appendChild(cell);
+      tbody.appendChild(row);
+      return;
+    }
+    for (const event of recent) {
+      const row = document.createElement("tr");
+      for (const value of [event.type, event.key, event.code, event.timeStamp.toFixed(1) + " ms", event.isTrusted ? "yes" : "no"]) {
+        const cell = document.createElement("td");
+        cell.textContent = value;
+        row.appendChild(cell);
+      }
+      tbody.appendChild(row);
+    }
+  };
+  const record = (type, event) => ({
+    type,
+    key: event.key,
+    code: event.code,
+    repeat: event.repeat,
+    isTrusted: event.isTrusted,
+    timeStamp: event.timeStamp,
+  });
+  window.addEventListener("keydown", (event) => {
+    if (event.code !== "KeyE" || event.repeat) return;
+    events.push(record("keydown", event));
+    pendingDown = event.timeStamp;
+    document.body.dataset.down = "true";
+    byId("status").textContent = "E down";
+    render();
+  });
+  window.addEventListener("keyup", (event) => {
+    if (event.code !== "KeyE") return;
+    events.push(record("keyup", event));
+    document.body.dataset.down = "false";
+    byId("status").textContent = pendingDown === null ? "release without press" : "waiting for E";
+    if (pendingDown !== null) {
+      const hold = event.timeStamp - pendingDown;
+      holds.push(hold);
+      byId("last-hold").textContent = hold.toFixed(1) + " ms";
+      const error = hold - requested;
+      byId("last-error").textContent = "error " + (error >= 0 ? "+" : "") + error.toFixed(1) + " ms";
+    }
+    pendingDown = null;
+    render();
+  });
+  window.__browserHold = { events, holds, requested };
+  render();
+})();
+</script>
+</body>
+</html>

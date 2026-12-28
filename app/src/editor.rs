@@ -3,8 +3,9 @@ use macro_daemon::engine::plan_offsets;
 use rune::tok::{motion, TextStyle};
 use rune::{color, Color, Cx, El, Key, KeyEvent, ScrollSpec, Shape, Tx, col, el, row, text, text_input};
 
-use crate::schema::{default_binding, event_label, key_name, new_macro_id};
-use crate::workspace::{MacroEntry, Status, Workspace};
+use crate::keymenu::key_choices;
+use crate::schema::{event_label, human_trigger, key_name};
+use crate::workspace::{MacroEntry, PickerKind, Status, Workspace};
 
 fn srgb(r: u8, g: u8, b: u8) -> Color {
     Color {
@@ -163,24 +164,58 @@ fn stage(ws: &Workspace) -> El {
         .padding(16.0)
         .gap(10.0)
         .child(heading(ws))
-        .child(
-            col()
-                .key("canvas")
-                .grow(1.0)
-                .min_h(0.0)
-                .radius(4.0)
-                .fill(canvas_bg())
-                .child(chip_strip(ws)),
-        )
+        .child(canvas(ws))
         .child(bottom_bar(ws))
+}
+
+fn canvas(ws: &Workspace) -> El {
+    let content = if ws.picker.is_some() {
+        picker_panel(ws)
+    } else {
+        col()
+            .key("timeline")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .child(event_tools(ws))
+            .child(chip_strip(ws))
+    };
+    col()
+        .key("canvas")
+        .grow(1.0)
+        .min_h(0.0)
+        .radius(4.0)
+        .fill(canvas_bg())
+        .child(content)
 }
 
 fn heading(ws: &Workspace) -> El {
     let name = ws
-        .selected()
-        .map(|macro_def| macro_def.name.to_uppercase())
+        .selected_name()
+        .map(|name| name.to_uppercase())
         .unwrap_or_else(|| "NO MACRO".to_string());
-    let mut block = col().gap(4.0).child(text(name).font(TITLE).color(text_color()));
+    let has_macro = ws.selected_draft().is_some() || ws.selected().is_some();
+    let trigger_label = if has_macro {
+        match ws.selected_trigger() {
+            Some(trigger) => format!("Trigger: {}", human_trigger(&trigger, &ws.keymap)),
+            None if ws.selected_draft().is_some() => "Trigger: not set".to_string(),
+            None => "Trigger: no binding".to_string(),
+        }
+    } else {
+        "Trigger: none".to_string()
+    };
+    let trigger_enabled = ws.selected_draft().is_some() || ws.selected_binding().is_some();
+    let mut top = row()
+        .key("heading")
+        .w_full()
+        .gap(10.0)
+        .items_center()
+        .child(text(name).font(TITLE).color(text_color()))
+        .child(trigger_button(&trigger_label, trigger_enabled));
+    if ws.selected_draft().is_some() {
+        top = top.child(text("DRAFT").font(LABEL).color(orange()));
+    }
+    let mut block = col().gap(4.0).child(top);
     let note = match &ws.status {
         Status::Idle => None,
         Status::Info(text) | Status::Error(text) => Some(text.clone()),
@@ -191,6 +226,202 @@ fn heading(ws: &Workspace) -> El {
     block
 }
 
+fn trigger_button(label: &str, enabled: bool) -> El {
+    let mut button = row()
+        .key("trigger")
+        .h(26.0)
+        .px(9.0)
+        .radius(4.0)
+        .fill(button_bg())
+        .items_center()
+        .role("button")
+        .label(label.to_string())
+        .focusable(enabled)
+        .disabled(!enabled)
+        .opacity(if enabled { 1.0 } else { 0.45 })
+        .motion(motion::SNAPPY);
+    if enabled {
+        button = button.on_press_tx(|ws: &mut Workspace, tx: &mut Tx| {
+            if ws.begin_picker(PickerKind::Trigger) {
+                tx.focus("picker-input", false);
+            }
+        });
+    }
+    button.child(text(label.to_string()).font(BTN).color(if enabled { text_color() } else { muted() }))
+}
+
+fn event_tools(ws: &Workspace) -> El {
+    let events = ws.selected_events();
+    let has_macro = events.is_some();
+    let count = events.map_or(0, |events| events.len());
+    let selected = ws.selected_event.filter(|index| *index < count);
+    row()
+        .key("event-tools")
+        .w_full()
+        .px(12.0)
+        .pt(12.0)
+        .pb(4.0)
+        .gap(8.0)
+        .items_center()
+        .child(tool("add-press", "+  PRESS", has_macro, |ws, tx| {
+            if ws.begin_picker(PickerKind::AddPress) {
+                tx.focus("picker-input", false);
+            }
+        }))
+        .child(tool("add-delay", "+  DELAY", has_macro, |ws, _| {
+            ws.insert_delay();
+        }))
+        .child(tool("add-release", "+  RELEASE", has_macro, |ws, tx| {
+            if ws.begin_picker(PickerKind::AddRelease) {
+                tx.focus("picker-input", false);
+            }
+        }))
+        .child(el().grow(1.0))
+        .child(tool(
+            "move-left",
+            "MOVE LEFT",
+            selected.is_some_and(|index| index > 0),
+            |ws, _| {
+                ws.move_selected_event(-1);
+            },
+        ))
+        .child(tool(
+            "move-right",
+            "MOVE RIGHT",
+            selected.is_some_and(|index| index + 1 < count),
+            |ws, _| {
+                ws.move_selected_event(1);
+            },
+        ))
+        .child(tool(
+            "delete-event",
+            "DELETE",
+            selected.is_some(),
+            |ws, _| {
+                ws.delete_selected_event();
+            },
+        ))
+}
+
+fn tool(
+    key: &'static str,
+    label: &'static str,
+    enabled: bool,
+    press: impl Fn(&mut Workspace, &mut Tx) + 'static,
+) -> El {
+    let mut button = el()
+        .key(key)
+        .h(28.0)
+        .px(10.0)
+        .radius(4.0)
+        .fill(button_bg())
+        .center()
+        .role("button")
+        .label(label)
+        .focusable(enabled)
+        .disabled(!enabled)
+        .opacity(if enabled { 1.0 } else { 0.45 })
+        .motion(motion::SNAPPY);
+    if enabled {
+        button = button.on_press_tx(press);
+    }
+    button.child(text(label).font(BTN).color(if enabled { text_color() } else { muted() }))
+}
+
+fn picker_panel(ws: &Workspace) -> El {
+    let kind = ws.picker.unwrap_or(PickerKind::Trigger);
+    let title = match kind {
+        PickerKind::Trigger => "CHOOSE TRIGGER",
+        PickerKind::AddPress => "CHOOSE KEY TO PRESS",
+        PickerKind::AddRelease => "CHOOSE KEY TO RELEASE",
+    };
+    let choices = key_choices(&ws.keymap, &ws.picker_query.text);
+    let mut list = col()
+        .key("key-list")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(4.0)
+        .scroll(ScrollSpec { stick_bottom: false });
+    if choices.is_empty() {
+        list = list.child(text("No keys match").font(CAPTION).color(muted()));
+    } else {
+        for choice in choices {
+            let code = choice.code;
+            let choice_key = choice.key();
+            let label = choice.label;
+            list = list.child(
+                row()
+                    .key(choice_key)
+                    .w_full()
+                    .h(28.0)
+                    .px(10.0)
+                    .gap(8.0)
+                    .items_center()
+                    .radius(3.0)
+                    .fill(button_bg())
+                    .motion(motion::SNAPPY)
+                    .role("button")
+                    .label(label.clone())
+                    .focusable(true)
+                    .on_press(move |ws: &mut Workspace| {
+                        ws.choose_key(code);
+                    })
+                    .child(text(label).font(ROW).color(text_color()))
+                    .child(el().grow(1.0))
+                    .child(text(format!("HID {code}")).font(CAPTION).color(muted())),
+            );
+        }
+    }
+    col()
+        .key("key-picker")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .padding(14.0)
+        .gap(10.0)
+        .child(
+            row()
+                .key("picker-head")
+                .w_full()
+                .gap(10.0)
+                .items_center()
+                .child(text(title).font(TITLE).color(text_color()))
+                .child(
+                    text_input(&ws.picker_query, CHIP)
+                        .key("picker-input")
+                        .label("Search keys")
+                        .single_line()
+                        .w(320.0)
+                        .h(28.0)
+                        .px(8.0)
+                        .radius(3.0)
+                        .fill(edit_bg())
+                        .color(Color::WHITE)
+                        .caret(Color::WHITE, orange())
+                        .placeholder("Search keys", muted())
+                        .on_edit(|ws: &mut Workspace| &mut ws.picker_query)
+                        .on_input_key(|ws: &mut Workspace, ev: &KeyEvent, tx: &mut Tx| {
+                            if ev.key == Key::Escape {
+                                ws.cancel_picker();
+                                tx.blur();
+                                true
+                            } else {
+                                false
+                            }
+                        }),
+                )
+                .child(action(
+                    "picker-cancel",
+                    "CANCEL",
+                    button_bg(),
+                    text_color(),
+                    Workspace::cancel_picker,
+                )),
+        )
+        .child(list)
+}
+
 fn chip_strip(ws: &Workspace) -> El {
     let mut strip = row()
         .key("strip")
@@ -198,18 +429,25 @@ fn chip_strip(ws: &Workspace) -> El {
         .gap(8.0)
         .items_center()
         .scroll_x();
-    let Some(macro_def) = ws.selected() else {
+    let Some(events) = ws.selected_events() else {
         return strip;
     };
-    let offsets = plan_offsets(&macro_def.events);
-    let absolute = macro_def.events.iter().any(|event| event.timestamp > 0);
+    if events.is_empty() {
+        return strip.child(
+            text("No events yet. Use +  PRESS, +  DELAY, or +  RELEASE.")
+                .font(CAPTION)
+                .color(muted()),
+        );
+    }
+    let offsets = plan_offsets(events);
+    let absolute = events.iter().any(|event| event.timestamp > 0);
     let mut previous = 0i64;
     let mut first = true;
-    for (index, event) in macro_def.events.iter().enumerate() {
+    for (index, event) in events.iter().enumerate() {
         let gap = (offsets[index] as i64 - previous).max(0) as u64;
         previous = offsets[index] as i64;
-        let implicit = index == 0
-            || macro_def.events[index - 1].event_type != EventType::Delay;
+        let implicit = index == 0 || events[index - 1].event_type != EventType::Delay;
+        let selected = ws.selected_event == Some(index);
         if event.event_type != EventType::Delay && (gap > 0 || (absolute && implicit)) {
             if !first {
                 strip = strip.child(connector());
@@ -221,44 +459,65 @@ fn chip_strip(ws: &Workspace) -> El {
             strip = strip.child(connector());
         }
         first = false;
-        strip = strip.child(chip(ws, index, event, gap));
+        strip = strip.child(chip(ws, index, event, gap, selected));
     }
     strip
 }
 
-fn chip(ws: &Workspace, index: usize, event: &MacroEvent, gap: u64) -> El {
+fn chip(ws: &Workspace, index: usize, event: &MacroEvent, gap: u64, selected: bool) -> El {
     match event.event_type {
         EventType::Delay => interval_chip(ws, index, true, gap),
         EventType::KeyboardKey => {
             let label = key_name(event.page, event.code, &ws.keymap);
-            key_chip(index, &label, event.extra_data != 0)
+            key_chip(index, &label, event.extra_data != 0, selected)
         }
         _ => {
             let label = event_label(event, &ws.keymap);
-            row()
+            let mut chip = row()
                 .key(format!("event-{index}"))
                 .h(28.0)
                 .px(8.0)
                 .radius(3.0)
                 .fill(teal())
+                .motion(motion::SNAPPY)
                 .items_center()
-                .child(text(label).font(CHIP).color(Color::WHITE))
+                .role("button")
+                .label(format!("Select event {index}: {label}"))
+                .focusable(true)
+                .on_press(move |ws: &mut Workspace| ws.select_event(index))
+                .child(text(label).font(CHIP).color(Color::WHITE));
+            if selected {
+                chip = chip.border(2.0, orange());
+            }
+            chip
         }
     }
 }
 
-fn key_chip(index: usize, label: &str, down: bool) -> El {
-    row()
+fn key_chip(index: usize, label: &str, down: bool, selected: bool) -> El {
+    let mut chip = row()
         .key(format!("key-{index}"))
         .h(28.0)
         .px(6.0)
         .gap(5.0)
         .radius(3.0)
         .fill(teal())
+        .motion(motion::SNAPPY)
         .items_center()
+        .role("button")
+        .label(format!(
+            "Select event {index}: {label} {}",
+            if down { "press" } else { "release" }
+        ))
+        .focusable(true)
+        .on_press(move |ws: &mut Workspace| ws.select_event(index))
         .child(key_glyph())
         .child(text(label.to_string()).font(CHIP).color(Color::WHITE))
-        .child(arrow(down))
+        .child(arrow(down));
+    if selected {
+        chip = chip.border(2.0, orange());
+    }
+    chip
 }
 
 fn interval_key(index: usize, is_delay: bool) -> String {
@@ -316,7 +575,8 @@ fn interval_chip(ws: &Workspace, index: usize, is_delay: bool, gap: u64) -> El {
             .child(text("ms").font(CHIP).color(muted()))
     } else {
         let focus_key = key.clone();
-        row()
+        let selected = ws.selected_event == Some(index);
+        let mut button = row()
             .key(key)
             .h(28.0)
             .px(8.0)
@@ -327,13 +587,19 @@ fn interval_chip(ws: &Workspace, index: usize, is_delay: bool, gap: u64) -> El {
             .items_center()
             .role("button")
             .label(format!("Edit interval {gap} ms"))
+            .focusable(true)
             .on_press_tx(move |ws: &mut Workspace, tx: &mut Tx| {
+                ws.select_event(index);
                 if ws.begin_interval_edit(index) {
                     tx.focus(focus_key.clone(), false);
                 }
             })
             .child(clock_glyph())
-            .child(text(format!("{gap} ms")).font(CHIP).color(Color::WHITE))
+            .child(text(format!("{gap} ms")).font(CHIP).color(Color::WHITE));
+        if selected {
+            button = button.border(2.0, orange());
+        }
+        button
     }
 }
 
@@ -422,10 +688,8 @@ fn record() -> El {
 }
 
 fn revert(dirty: bool) -> El {
-    let fill = revert_bg();
-    let fg = muted();
-    let button = action("revert", "REVERT", fill, fg, revert_edits).opacity(if dirty { 1.0 } else { 0.45 });
-    button
+    action("revert", "REVERT", revert_bg(), muted(), revert_edits)
+        .opacity(if dirty { 1.0 } else { 0.45 })
 }
 
 fn action(
@@ -447,20 +711,7 @@ fn action(
 }
 
 fn new_macro(ws: &mut Workspace) {
-    if ws.open().is_none() {
-        ws.status = Status::Error("no profile open".to_string());
-        return;
-    }
-    if !ws.commit_interval_edit() {
-        return;
-    }
-    let id = new_macro_id();
-    let binding = default_binding(&id);
-    if ws.new_macro(id, binding) {
-        ws.status = Status::Info("new macro".to_string());
-    } else {
-        ws.status = Status::Error("could not add macro".to_string());
-    }
+    ws.new_draft();
 }
 
 fn save_profile(ws: &mut Workspace) {
@@ -475,15 +726,34 @@ fn save_profile(ws: &mut Workspace) {
 
 fn revert_edits(ws: &mut Workspace) {
     ws.cancel_interval_edit();
+    ws.cancel_picker();
     if !ws.dirty() {
         return;
     }
     let selected = ws.selected_macro.clone();
     let open = ws.open_profile.clone();
+    let had_draft = ws.draft.is_some();
     ws.reload();
     let error = load_error(ws);
-    if let (Some(file_name), Some(id)) = (open, selected) {
-        ws.select_entry(&file_name, &id);
+    let target_exists = !had_draft
+        && selected.as_ref().is_some_and(|id| {
+            ws.open()
+                .is_some_and(|doc| doc.file.macro_by_id(id).is_some())
+        });
+    if had_draft {
+        if let Some(file_name) = open {
+            if let Some(entry) = ws
+                .entries()
+                .into_iter()
+                .find(|entry| entry.file_name == file_name)
+            {
+                ws.select_entry(&entry.file_name, &entry.id);
+            }
+        }
+    } else if target_exists {
+        if let (Some(file_name), Some(id)) = (open, selected) {
+            ws.select_entry(&file_name, &id);
+        }
     } else {
         select_opening(ws);
     }
