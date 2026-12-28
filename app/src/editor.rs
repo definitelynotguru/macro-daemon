@@ -740,7 +740,17 @@ fn revert_edits(ws: &mut Workspace) {
             ws.open()
                 .is_some_and(|doc| doc.file.macro_by_id(id).is_some())
         });
-    if target_exists {
+    if had_draft {
+        if let Some(file_name) = open {
+            if let Some(entry) = ws
+                .entries()
+                .into_iter()
+                .find(|entry| entry.file_name == file_name)
+            {
+                ws.select_entry(&entry.file_name, &entry.id);
+            }
+        }
+    } else if target_exists {
         if let (Some(file_name), Some(id)) = (open, selected) {
             ws.select_entry(&file_name, &id);
         }

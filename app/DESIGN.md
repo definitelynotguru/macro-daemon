@@ -23,7 +23,9 @@ Three layers, one direction of flow:
    - `draft: Option<MacroDraft>` — a new macro's trigger and events while either is missing.
      Drafts are not entries in `ProfileDoc`, so they never reach saving, validation, `START`,
      or the rail. A draft materializes into a macro plus binding once it has a trigger and at
-     least one event, so no incomplete binding or `hidCode: 0` trigger is written.
+     least one event, so no incomplete binding or `hidCode: 0` trigger is written. Starting a
+     second draft keeps one that already has a trigger or events; selecting another macro,
+     deleting the draft, or REVERT discards it.
    - `picker: Option<PickerKind>` and `picker_query: TextEdit` — the key picker's target
      (trigger, new press, or new release) and search text. The key list is filtered from the
      embedded keymap, keeping Keypad 4 (HID 92) and top-row 4 (HID 33) distinct.

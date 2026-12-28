@@ -312,6 +312,14 @@ impl Workspace {
         if !self.commit_interval_edit() {
             return false;
         }
+        if let Some(draft) = &self.draft {
+            if draft.trigger.is_some() || !draft.events.is_empty() {
+                self.status = Status::Info(
+                    "draft has changes; finish it or use REVERT to discard it".to_string(),
+                );
+                return false;
+            }
+        }
         let base = new_macro_id();
         let existing_draft = self.draft.as_ref().map(|draft| draft.id.clone());
         let mut id = base.clone();
@@ -457,10 +465,12 @@ impl Workspace {
             return false;
         }
         self.set_trigger(&id, |trigger_data| {
-            trigger_data.hid_code = code;
-            trigger_data.page = macro_daemon::keymap::PAGE_KEYBOARD;
-            trigger_data.trigger_type = 2;
+            *trigger_data = trigger;
         });
+        let label = self
+            .selected_binding()
+            .map(|binding| human_trigger(&binding.trigger_data, &self.keymap))
+            .unwrap_or(label);
         self.status = Status::Info(format!("trigger set to {label}"));
         true
     }

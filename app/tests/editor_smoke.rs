@@ -822,6 +822,44 @@ fn select_move_and_delete_events_in_rune() {
 }
 
 #[test]
+fn revert_with_draft_keeps_open_profile_and_file_unchanged() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("profiles");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.json"), hold_profile(SEQ_EVENTS)).unwrap();
+    let b_profile = hold_profile(ZERO_GAP_EVENTS)
+        .replace("m-hold", "m-b")
+        .replace("b-hold", "b-b")
+        .replace("hold-e-numpad4", "b-macro");
+    std::fs::write(dir.join("b.json"), b_profile).unwrap();
+    let before_a = std::fs::read_to_string(dir.join("a.json")).unwrap();
+    let before_b = std::fs::read_to_string(dir.join("b.json")).unwrap();
+
+    let mut rt = runtime_for(&dir);
+    assert_eq!(rt.state.open_profile.as_deref(), Some("a.json"));
+    rt.state.select_profile("b.json");
+    rt.state.select_macro("m-b");
+    rt.frame(0.05);
+    click(&mut rt, "new");
+    let draft_id = rt.state.selected_draft().unwrap().id.clone();
+    pick_key(&mut rt, "add-press", "e", 8);
+    click(&mut rt, "new");
+    assert_eq!(
+        rt.state.selected_draft().unwrap().id,
+        draft_id,
+        "a second NEW keeps a draft that already has events"
+    );
+    assert!(status_text(&rt).contains("draft has changes"));
+
+    click(&mut rt, "revert");
+    assert!(rt.state.draft.is_none());
+    assert_eq!(rt.state.open_profile.as_deref(), Some("b.json"));
+    assert_eq!(rt.state.selected_macro.as_deref(), Some("m-b"));
+    assert_eq!(std::fs::read_to_string(dir.join("a.json")).unwrap(), before_a);
+    assert_eq!(std::fs::read_to_string(dir.join("b.json")).unwrap(), before_b);
+}
+
+#[test]
 fn timestamped_hold_delay_insert_keeps_original_gap_in_rune() {
     let (_tmp, dir) = temp_profiles(TIMESTAMP_HOLD_EVENTS);
     let mut rt = runtime_for(&dir);

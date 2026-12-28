@@ -248,6 +248,37 @@ fn draft_with_events_needs_trigger_and_does_not_save() {
 }
 
 #[test]
+fn draft_is_discarded_by_selection_delete_and_new_draft() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("profiles");
+    write_profile(&dir, "sample.json", &sample_file());
+    let mut ws = Workspace::new();
+    ws.load_dir(&dir);
+    ws.select_profile("sample.json");
+
+    assert!(ws.new_draft());
+    assert!(ws.insert_key(8, true));
+    ws.select_macro("m-1");
+    assert!(ws.draft.is_none());
+    assert_eq!(ws.selected_macro.as_deref(), Some("m-1"));
+
+    assert!(ws.new_draft());
+    let id = ws.selected_draft().unwrap().id.clone();
+    assert!(ws.insert_key(8, false));
+    ws.delete_macro(&id);
+    assert!(ws.draft.is_none());
+    assert_eq!(ws.selected_macro, None);
+
+    assert!(ws.new_draft());
+    let id = ws.selected_draft().unwrap().id.clone();
+    assert!(ws.insert_key(8, true));
+    assert!(!ws.new_draft(), "a draft with events is not silently replaced");
+    assert_eq!(ws.selected_draft().unwrap().id, id);
+    assert_eq!(ws.selected_draft().unwrap().events, vec![MacroEvent::key(8, true)]);
+    assert!(status_text(&ws).contains("draft has changes"));
+}
+
+#[test]
 fn clearing_a_draft_event_keeps_draft_out_of_profile() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("profiles");
@@ -1353,6 +1384,32 @@ fn move_event_reorders_sequential_and_timestamped_events() {
 }
 
 #[test]
+fn move_event_reorders_timestamped_delay_rows() {
+    let mut events = vec![
+        stamped(MacroEvent::key(8, true), 0),
+        stamped(MacroEvent::delay(100), 100),
+        stamped(MacroEvent::key(8, false), 100),
+    ];
+    assert_eq!(plan_offsets(&events), vec![0, 100, 100]);
+
+    let mut left = events.clone();
+    assert_eq!(move_event(&mut left, 1, -1), Ok(Some(0)));
+    assert_eq!(left[0], stamped(MacroEvent::delay(100), 100));
+    assert_eq!(left[1], stamped(MacroEvent::key(8, true), 100));
+    assert_eq!(left[2], stamped(MacroEvent::key(8, false), 100));
+    assert_eq!(plan_offsets(&left), vec![100, 100, 100]);
+
+    assert_eq!(move_event(&mut events, 1, 1), Ok(Some(2)));
+    assert_eq!(events[0], MacroEvent::key(8, true));
+    assert_eq!(events[0].timestamp, 0);
+    assert_eq!(events[1], MacroEvent::key(8, false));
+    assert_eq!(events[1].timestamp, 0);
+    assert_eq!(events[2], stamped(MacroEvent::delay(100), 100));
+    assert_eq!(plan_offsets(&events), vec![0, 0, 100]);
+    assert_eq!(plan_offsets(&events)[2], plan_offsets(&left)[0]);
+}
+
+#[test]
 fn delete_event_preserves_other_timestamps_and_collapses_cleanly() {
     let mut events = vec![
         stamped(MacroEvent::key(4, true), 0),
@@ -1388,6 +1445,37 @@ fn append_key_event_places_timestamped_events_at_the_end() {
     assert_eq!(append_key_event(&mut sequential, 4, false), 3);
     assert_eq!(sequential[3], MacroEvent::key(4, false));
     assert_eq!(sequential[3].timestamp, 0);
+}
+
+#[test]
+fn append_key_event_after_trailing_delay_uses_end_offset() {
+    let mut events = vec![
+        stamped(MacroEvent::key(8, true), 0),
+        stamped(MacroEvent::delay(100), 100),
+    ];
+    assert_eq!(plan_offsets(&events), vec![0, 100]);
+    assert_eq!(append_key_event(&mut events, 4, true), 2);
+    assert_eq!(events[2], stamped(MacroEvent::key(4, true), 100));
+    assert_eq!(plan_offsets(&events), vec![0, 100, 100]);
+}
+
+#[test]
+fn trigger_picker_resets_direction_when_reassigning_a_binding() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("profiles");
+    let mut file = sample_file();
+    file.bindings[0].trigger_data.direction = -1;
+    write_profile(&dir, "sample.json", &file);
+    let mut ws = Workspace::new();
+    ws.load_dir(&dir);
+    ws.select_profile("sample.json");
+    ws.select_macro("m-1");
+
+    assert!(ws.choose_trigger(92));
+    let binding = ws.selected_binding().unwrap();
+    assert_eq!(binding.trigger_data, TriggerData::key(92));
+    assert_eq!(binding.trigger_data.direction, 1);
+    assert!(status_text(&ws).contains("Keypad 4 (press)"));
 }
 
 #[test]
