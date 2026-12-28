@@ -45,10 +45,32 @@ cargo run -p macro-e2e -- --hold-ms 400 --iters 30 --json
 
 Pass condition: the median hold stays within 10 ms of the target
 (`|median - 400| <= 10`). The `pass` JSON field and the table both carry it.
-Add `--device` to also run a device-level probe; the probe needs a real
-`/dev/uinput` and is skipped with a one-line note when the node is absent.
-`--json` keeps stdout to one JSON object in every mode; device and preflight
-messages go to stderr.
+Add `--device` to also run a device-level probe. The probe needs a real
+`/dev/uinput` and is skipped with a one-line note when the node is absent; the
+engine-level result still prints and exits 0.
+
+`--json` keeps stdout to one JSON object in every mode: device and preflight
+notes go to stderr. The object carries `"ok": true` on success. When the device
+node is present but cannot be opened or created, `--device` writes one error
+object to stdout and exits 1:
+
+```json
+{
+  "binary": "macro-e2e",
+  "ok": false,
+  "error": {
+    "code": "device_open_failed",
+    "message": "creating uinput device (device-level probe): opening /dev/uinput: No such device (os error 19)"
+  }
+}
+```
+
+`error.code` is `device_open_failed` when the virtual device cannot be created
+and `device_probe_failed` when playback through it fails. Without `--json`, the
+error prints on stderr and the exit status is still 1. To test the device-open
+failure deterministically without `/dev/uinput`, set
+`MACRO_E2E_TEST_DEVICE_OPEN_ERROR` to the OS error text; the probe then treats
+the node as present and fails to open it with that message.
 
 The device probe announces itself, waits 5 s, then plays `--iters` hold macros
 through the live virtual device, so a reader attached in that window captures
@@ -97,9 +119,10 @@ the 10 ms tolerance.
 The container runs no `/dev/uinput` node, so the `uinput` crate cannot create
 the virtual keyboard that real injection needs. Device-level timing therefore
 cannot run here, and no device-level numbers are claimed. The `--device` path
-compiles and is wired into the binary; it exits with a clear message when the
-node is missing. Reading injected events back also needs an input node under
-`/dev/input`, which this environment does not expose either.
+compiles and is wired into the binary; it skips the probe with a note when the
+node is missing and exits 1 with a structured error when the node is present
+but cannot be opened. Reading injected events back also needs an input node
+under `/dev/input`, which this environment does not expose either.
 
 ## Proving device level on a real Linux box
 

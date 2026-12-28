@@ -1,5 +1,7 @@
 //! End-to-end hold-timing proof harness.
 
+use std::process::ExitCode;
+
 use macro_e2e::stats;
 
 use anyhow::{Context, Result};
@@ -12,6 +14,8 @@ use macro_daemon::inject::{MockInjector, UinputInjector};
 use macro_daemon::keymap::Keymap;
 
 use macro_e2e::measure::{hold_ms_of, TimestampingInjector};
+
+const TEST_DEVICE_OPEN_ERROR_ENV: &str = "MACRO_E2E_TEST_DEVICE_OPEN_ERROR";
 
 /// Author the hold macro exactly as a user would: press A, hold, release.
 ///
@@ -52,7 +56,19 @@ fn run_iteration(hold_ms: u32) -> Result<f64> {
     })
 }
 
+fn simulated_device_open_error() -> Option<String> {
+    std::env::var_os(TEST_DEVICE_OPEN_ERROR_ENV).map(|v| v.to_string_lossy().into_owned())
+}
+
 fn describe_device(json: bool) -> bool {
+    if simulated_device_open_error().is_some() {
+        if json {
+            eprintln!("device preflight: /dev/uinput present, writable: false");
+        } else {
+            println!("device preflight: /dev/uinput present but not writable");
+        }
+        return true;
+    }
     let path = std::path::Path::new("/dev/uinput");
     if !path.exists() {
         // Human modes get the plain one-liner; json mode keeps stdout to the one object.
@@ -75,11 +91,28 @@ fn describe_device(json: bool) -> bool {
     true
 }
 
+fn open_device() -> Result<UinputInjector> {
+    if let Some(detail) = simulated_device_open_error() {
+        let detail = if detail.is_empty() {
+            "No such device (os error 19)".to_string()
+        } else {
+            detail
+        };
+        return Err(anyhow::Error::msg(format!("opening /dev/uinput: {detail}"))
+            .context("creating uinput device (device-level probe)"));
+    }
+    UinputInjector::create("macro-e2e-probe").context("creating uinput device (device-level probe)")
+}
+
+enum DeviceLevelError {
+    Open(anyhow::Error),
+    Playback(anyhow::Error),
+}
+
 /// Device-level probe: inject through the real uinput node.
-fn device_level(hold_ms: u32, iters: usize, json: bool) -> Result<()> {
-    let keymap = Keymap::load_embedded()?;
-    let mut injector = UinputInjector::create("macro-e2e-probe")
-        .context("creating uinput device (device-level probe)")?;
+fn device_level(hold_ms: u32, iters: usize, json: bool) -> Result<(), DeviceLevelError> {
+    let keymap = Keymap::load_embedded().map_err(DeviceLevelError::Playback)?;
+    let mut injector = open_device().map_err(DeviceLevelError::Open)?;
     let note = |msg: &str| {
         if json {
             eprintln!("{msg}");
@@ -95,7 +128,9 @@ fn device_level(hold_ms: u32, iters: usize, json: bool) -> Result<()> {
     let mut wait = RealWait;
     let mut runner = Runner::new(&mut injector, &keymap, &mut wait);
     for _ in 0..iters {
-        runner.execute(&hold_macro(hold_ms).events, &play_once(), &mut |_| true)?;
+        runner
+            .execute(&hold_macro(hold_ms).events, &play_once(), &mut |_| true)
+            .map_err(DeviceLevelError::Playback)?;
     }
     note(&format!(
         "device level: injected {iters} hold-{hold_ms}ms macros through /dev/uinput \
@@ -128,17 +163,41 @@ struct Cli {
     device: bool,
 }
 
-fn main() -> Result<()> {
-    let cli = Cli::parse();
+struct Failure {
+    code: &'static str,
+    error: anyhow::Error,
+}
+
+impl Failure {
+    fn new(code: &'static str, error: anyhow::Error) -> Self {
+        Self { code, error }
+    }
+}
+
+impl From<DeviceLevelError> for Failure {
+    fn from(err: DeviceLevelError) -> Self {
+        match err {
+            DeviceLevelError::Open(error) => Failure::new("device_open_failed", error),
+            DeviceLevelError::Playback(error) => Failure::new("device_probe_failed", error),
+        }
+    }
+}
+
+fn run(cli: &Cli) -> Result<(), Failure> {
     let target = f64::from(cli.hold_ms);
     let tolerance = 10.0;
 
     let iters = cli.iters.unwrap_or(30);
-    anyhow::ensure!(iters > 0, "--iters must be at least 1");
+    if iters == 0 {
+        return Err(Failure::new(
+            "invalid_arguments",
+            anyhow::anyhow!("--iters must be at least 1"),
+        ));
+    }
 
-    let device_available = describe_device(cli.json);
+    let device_present = describe_device(cli.json);
     if cli.device {
-        if device_available {
+        if device_present {
             device_level(cli.hold_ms, iters, cli.json)?;
         } else if cli.json {
             eprintln!("--device given but /dev/uinput does not exist; device-level run skipped");
@@ -149,7 +208,9 @@ fn main() -> Result<()> {
 
     let mut holds = Vec::with_capacity(iters);
     for _ in 0..iters {
-        holds.push(run_iteration(cli.hold_ms)?);
+        holds.push(
+            run_iteration(cli.hold_ms).map_err(|err| Failure::new("measurement_failed", err))?,
+        );
     }
 
     let s = stats::Stats::new(&holds);
@@ -159,6 +220,7 @@ fn main() -> Result<()> {
             "{}",
             serde_json::json!({
                 "binary": "macro-e2e",
+                "ok": true,
                 "hold_ms_target": cli.hold_ms,
                 "iters": holds.len(),
                 "injector": "engine-level: MockInjector behind TimestampingInjector",
@@ -201,6 +263,31 @@ fn main() -> Result<()> {
         print_engine_sleep(cli.hold_ms);
     }
     Ok(())
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(&cli) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(failure) => {
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "binary": "macro-e2e",
+                        "ok": false,
+                        "error": {
+                            "code": failure.code,
+                            "message": format!("{:#}", failure.error),
+                        },
+                    })
+                );
+            } else {
+                eprintln!("Error: {:?}", failure.error);
+            }
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn print_engine_sleep(hold_ms: u32) {
