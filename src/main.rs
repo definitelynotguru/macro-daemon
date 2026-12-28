@@ -504,8 +504,9 @@ fn daemon(
 
     // Focus watcher: per-application profile switching (MACRO_SPEC.md §D.4).
     let (focus_tx, focus_rx) = std::sync::mpsc::channel();
+    let (focus_wake_tx, focus_wake_rx) = std::sync::mpsc::channel::<()>();
     let focus_poll_ms = Arc::new(AtomicU64::new(runtime.cfg.focus_poll_ms));
-    apprule::spawn_watcher(focus_poll_ms.clone(), focus_tx, stop.clone());
+    apprule::spawn_watcher(focus_poll_ms.clone(), focus_wake_rx, focus_tx, stop.clone());
 
     // Trigger readers.
     let (tx, rx) = std::sync::mpsc::channel::<InputSample>();
@@ -548,6 +549,7 @@ fn daemon(
                     }
                     runtime = outcome.state;
                     focus_poll_ms.store(runtime.cfg.focus_poll_ms, Ordering::Relaxed);
+                    let _ = focus_wake_tx.send(());
                     stop_active_macros(&held, &toggles, &injector);
                 }
                 Err(e) => {

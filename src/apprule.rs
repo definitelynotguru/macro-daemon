@@ -13,7 +13,7 @@
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -161,8 +161,13 @@ fn xprop_active() -> Option<PathBuf> {
 }
 
 /// Poll focus in a background thread, emitting only on change. `poll_ms` is read each
-/// cycle so a SIGHUP reload can apply a new interval without restarting the watcher.
-pub fn spawn_watcher(poll_ms: Arc<AtomicU64>, tx: Sender<Option<PathBuf>>, stop: Arc<AtomicBool>) {
+/// cycle and a wake signal interrupts the sleep when SIGHUP reloads config or profiles.
+pub fn spawn_watcher(
+    poll_ms: Arc<AtomicU64>,
+    wake: Receiver<()>,
+    tx: Sender<Option<PathBuf>>,
+    stop: Arc<AtomicBool>,
+) {
     thread::Builder::new()
         .name("focus-watcher".into())
         .spawn(move || {
@@ -175,7 +180,10 @@ pub fn spawn_watcher(poll_ms: Arc<AtomicU64>, tx: Sender<Option<PathBuf>>, stop:
                     last = Some(current);
                 }
                 let ms = poll_ms.load(Ordering::Relaxed);
-                thread::sleep(Duration::from_millis(ms.max(50)));
+                match wake.recv_timeout(Duration::from_millis(ms.max(50))) {
+                    Ok(()) | Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
             }
         })
         .ok();
