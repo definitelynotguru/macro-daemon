@@ -8,7 +8,9 @@ use rune::{
 
 use crate::keymenu::key_choices;
 use crate::schema::{event_label, human_trigger, key_name};
-use crate::workspace::{MacroEntry, PickerKind, SaveConflict, Status, Workspace};
+use crate::workspace::{
+    filter_entries, MacroEntry, PickerKind, SaveConflict, Status, Workspace,
+};
 
 fn srgb(r: u8, g: u8, b: u8) -> Color {
     Color {
@@ -53,9 +55,28 @@ pub fn view(ws: &Workspace, _: &mut Cx<Workspace>) -> El {
         .child(stage(ws))
 }
 
-pub fn handle_shortcut(ws: &mut Workspace, ev: &KeyEvent, _: &mut Tx) -> bool {
+pub fn handle_shortcut(ws: &mut Workspace, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if ws.interval_edit.is_some() || ws.picker.is_some() || ws.recording.is_some() {
         return false;
+    }
+    if ev.is_command('f') {
+        tx.focus("macro-search", true);
+        return true;
+    }
+    if ev.key == Key::Escape && !ws.macro_filter.text.is_empty() {
+        ws.macro_filter.clear();
+        return true;
+    }
+    if tx.focused() == Some("macro-search") {
+        return false;
+    }
+    if matches!(&ev.key, Key::Text(text) if text == "/")
+        && !ev.mods.cmd
+        && !ev.mods.ctrl
+        && !ev.mods.alt
+    {
+        tx.focus("macro-search", true);
+        return true;
     }
     if ev.is_command('z') {
         if ev.mods.shift {
@@ -113,31 +134,58 @@ fn entry_has_delay(ws: &Workspace, entry: &MacroEntry) -> bool {
 }
 
 fn rail(ws: &Workspace) -> El {
-    let entries = ws.entries();
-    let rows = entries.iter().map(|entry| {
-        let selected = ws.open_profile.as_deref() == Some(entry.file_name.as_str())
-            && ws.selected_macro.as_deref() == Some(entry.id.as_str());
-        macro_row(entry, selected)
-    });
+    let all_entries = ws.entries();
+    let total = all_entries.len();
+    let entries = filter_entries(&all_entries, &ws.macro_filter.text);
+    let filtering = !ws.macro_filter.text.trim().is_empty();
+    let count_label = if filtering {
+        format!("{} of {total}", entries.len())
+    } else {
+        total.to_string()
+    };
+    let rows: Vec<El> = entries
+        .iter()
+        .map(|entry| {
+            let selected = ws.open_profile.as_deref() == Some(entry.file_name.as_str())
+                && ws.selected_macro.as_deref() == Some(entry.id.as_str());
+            macro_row(entry, selected)
+        })
+        .collect();
+    let list = col()
+        .key("macro-list")
+        .grow(1.0)
+        .min_h(0.0)
+        .instant_changes()
+        .scroll(ScrollSpec { stick_bottom: false });
+    let list = if entries.is_empty() {
+        list.child(empty_macro_list(ws, total))
+    } else {
+        list.children(rows)
+    };
     col()
         .key("rail")
         .w(248.0)
         .h_full()
         .fill(rail_bg())
         .child(
-            el().px(14.0)
+            row()
+                .w_full()
+                .px(14.0)
                 .pt(14.0)
                 .pb(8.0)
-                .child(text("MACROS").font(LABEL).color(muted())),
+                .gap(8.0)
+                .items_center()
+                .child(text("MACROS").font(LABEL).color(muted()))
+                .child(el().grow(1.0))
+                .child(
+                    text(count_label)
+                        .key("macro-count")
+                        .font(CAPTION)
+                        .color(muted()),
+                ),
         )
-        .child(
-            col()
-                .key("macro-list")
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec { stick_bottom: false })
-                .children(rows),
-        )
+        .child(el().px(10.0).pb(8.0).child(macro_search_box(ws)))
+        .child(list)
         .child(
             el().px(10.0)
                 .py(10.0)
@@ -145,26 +193,192 @@ fn rail(ws: &Workspace) -> El {
         )
 }
 
+fn search_glyph(color: Color) -> El {
+    let mut circle = Vec::new();
+    for step in 0..=12 {
+        let angle = step as f32 / 12.0 * std::f32::consts::TAU;
+        circle.push([5.0 + 4.0 * angle.cos(), 5.0 + 4.0 * angle.sin()]);
+    }
+    el().size(14.0, 14.0).shape(
+        Shape::new()
+            .stroke(circle, 1.4, color)
+            .stroke(vec![[8.2, 8.2], [12.0, 12.0]], 1.4, color),
+    )
+}
+
+fn clear_glyph(color: Color) -> El {
+    el().size(14.0, 14.0).shape(
+        Shape::new()
+            .stroke(vec![[3.5, 3.5], [10.5, 10.5]], 1.4, color)
+            .stroke(vec![[10.5, 3.5], [3.5, 10.5]], 1.4, color),
+    )
+}
+
+fn macro_search_box(ws: &Workspace) -> El {
+    let field = text_input(&ws.macro_filter, CHIP)
+        .key("macro-search")
+        .label("Search macros by name or profile")
+        .single_line()
+        .grow(1.0)
+        .min_w(0.0)
+        .h(20.0)
+        .color(Color::WHITE)
+        .caret(Color::WHITE, orange())
+        .placeholder("Search macros", muted())
+        .on_edit(|ws: &mut Workspace| &mut ws.macro_filter)
+        .on_input_key(|ws: &mut Workspace, ev: &KeyEvent, tx: &mut Tx| {
+            if ev.key == Key::Escape {
+                if ws.macro_filter.text.is_empty() {
+                    tx.blur();
+                } else {
+                    ws.macro_filter.clear();
+                }
+                true
+            } else {
+                false
+            }
+        });
+    let trailing = if !ws.macro_filter.text.is_empty() {
+        Some(
+            el().key("macro-search-clear")
+                .size(20.0, 20.0)
+                .radius(10.0)
+                .center()
+                .role("button")
+                .label("Clear search")
+                .focusable(false)
+                .preserve_focus_on_press(true)
+                .on_press_tx(|ws: &mut Workspace, tx: &mut Tx| {
+                    ws.macro_filter.clear();
+                    tx.focus("macro-search", false);
+                })
+                .child(clear_glyph(muted())),
+        )
+    } else if !ws.macro_filter.focused {
+        Some(
+            el().key("macro-search-hint")
+                .h(18.0)
+                .px(5.0)
+                .radius(3.0)
+                .border(1.0, muted())
+                .center()
+                .child(text("/").font(CAPTION).color(muted())),
+        )
+    } else {
+        None
+    };
+    let mut search = row()
+        .key("macro-search-box")
+        .w_full()
+        .h(30.0)
+        .px(8.0)
+        .gap(6.0)
+        .items_center()
+        .radius(4.0)
+        .fill(edit_bg())
+        .border(1.0, button_bg())
+        .focus_within_ring(1.0, 0.0, orange())
+        .preserve_focus_on_press(true)
+        .on_press_tx(|_: &mut Workspace, tx: &mut Tx| tx.focus("macro-search", false))
+        .child(search_glyph(muted()))
+        .child(field);
+    if let Some(trailing) = trailing {
+        search = search.child(trailing);
+    }
+    search
+}
+
+fn empty_macro_list(ws: &Workspace, total: usize) -> El {
+    if total == 0 {
+        return col()
+            .key("macro-empty")
+            .w_full()
+            .px(14.0)
+            .pt(12.0)
+            .gap(3.0)
+            .child(
+                text("No macros yet")
+                    .key("macro-empty-title")
+                    .font(ROW)
+                    .color(text_color()),
+            )
+            .child(
+                text("Use + NEW to create one.")
+                    .key("macro-empty-hint")
+                    .font(CAPTION)
+                    .color(muted()),
+            );
+    }
+    let query = ws.macro_filter.text.trim().to_string();
+    col()
+        .key("macro-empty")
+        .w_full()
+        .px(14.0)
+        .pt(12.0)
+        .gap(3.0)
+        .child(
+            text("No macros match")
+                .key("macro-empty-title")
+                .font(ROW)
+                .color(text_color()),
+        )
+        .child(
+            text(format!("\"{query}\""))
+                .key("macro-empty-query")
+                .font(CHIP)
+                .color(row_text())
+                .truncate(),
+        )
+        .child(
+            text("Try another name or profile, or press Esc.")
+                .key("macro-empty-hint")
+                .font(CAPTION)
+                .color(muted()),
+        )
+}
+
 fn macro_row(entry: &MacroEntry, selected: bool) -> El {
     let file_name = entry.file_name.clone();
     let id = entry.id.clone();
     let name = entry.name.clone();
+    let profile = entry.profile_name.clone();
     row()
         .key(format!("row/{file_name}/{id}"))
         .w_full()
-        .h(30.0)
+        .h(42.0)
         .px(12.0)
         .gap(8.0)
         .items_center()
         .fill(if selected { orange() } else { rail_bg() })
         .motion(motion::SNAPPY)
         .role("radio")
-        .label(name.clone())
+        .label(format!("{name}, profile {profile}"))
         .checked(selected)
         .focusable(true)
         .on_press(move |ws: &mut Workspace| ws.select_entry(&file_name, &id))
         .child(radio(selected))
-        .child(text(name).font(ROW).color(if selected { Color::WHITE } else { row_text() }))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(1.0)
+                .child(
+                    text(name)
+                        .font(ROW)
+                        .color(if selected { Color::WHITE } else { row_text() })
+                        .truncate(),
+                )
+                .child(
+                    text(profile)
+                        .font(CAPTION)
+                        .color(if selected {
+                            Color::WHITE.alpha(0.82)
+                        } else {
+                            muted()
+                        })
+                        .truncate(),
+                ),
+        )
 }
 
 fn radio(on: bool) -> El {

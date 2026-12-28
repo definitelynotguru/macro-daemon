@@ -8,11 +8,11 @@ A vendor-neutral macro daemon for Linux. It replays macro semantics recovered fr
 
 `macro-studio` is the Rune editor. The window title is `Macro Editor`. It is a separate workspace member. The `macro_daemon` config types are the single source of truth, so a file it saves is a file the daemon reads.
 
-The shot above is a headless render of the shipped `profiles/` directory. **double-tap-f5** is selected. The selected row is orange. The black chip in the strip reads **120 ms**. **+ NEW** sits at the bottom of the rail.
+The shot above is a headless render of the shipped `profiles/` directory. **double-tap-f5** is selected. The selected row is orange. The black chip in the strip reads **120 ms**. **+ NEW** sits at the bottom of the rail, and the search field sits at the top.
 
-![MACROS rail. double-tap-f5 is the orange selected row.](app/screenshots/macros.png)
+![MACROS rail. The search field and 5 count head the list, and double-tap-f5 is the orange selected row with its default profile name beneath.](app/screenshots/macros.png)
 
-The rail is a list of radios and names, flattened across profile files and sorted by name. The other rows are **paste-workflow**, **save-all**, **two-event-repeat**, and **wheel-burst**.
+The rail is a list of radios, macro names, and profile names, flattened across profile files and sorted by name. The other rows are **paste-workflow**, **save-all**, **two-event-repeat**, and **wheel-burst**.
 
 ![Event chips for double-tap-f5. The black chip is a 120 ms delay.](app/screenshots/delay-chip.png)
 
@@ -29,6 +29,16 @@ The center holds the trigger button, the event toolbar, and one strip of chips. 
 5. Undo and redo. **UNDO** and **REDO** in the event toolbar step backward and forward through manual timeline edits for the selected macro: inserting, deleting, moving, **TRIM**, **CLEAR**, interval edits, and a kept recorded take. History is scoped per macro and per profile while the editor stays open, so switching macros keeps each macro's own stack. A new edit after an undo drops the redo branch, and **UNDO** or **REDO** dims when nothing is available. Ctrl+Z (Cmd+Z on macOS), Ctrl+Shift+Z (Cmd+Shift+Z), and Ctrl+Y or Cmd+Y redo outside text fields. Dirty state follows the saved version: undoing back to it dims **REVERT**, while undoing below it or redoing past it keeps **REVERT** active. **SAVE** and **OVERWRITE** keep history; **RELOAD**, **REVERT**, and a conflict **RELOAD** clear the loaded profile's history.
 
 To build the Numpad 4 to E 400 ms hold without editing JSON, start with **+ NEW**: set the trigger to **Keypad 4**, **+ PRESS** E, **+ DELAY**, click the delay chip and enter `400`, **+ RELEASE** E, **START**, then **SAVE**. Reopen the profile and **START** reports `2 injected, 400 planned ms`. That readout is labeled a simulated preview: it runs through `MockInjector` and `FakeWait`, so it carries no engine or receiver timing. A zero-gap press and release works the same way: select the press and use **+ DELAY** to open a gap between press and release, even after a timestamp-only hold collapses to zero.
+
+### Find a macro
+
+The search field at the top of the rail filters the macro list by macro name, profile name, or profile file name, with or without the `.json` extension, ignoring case. Multiple words must all appear in the same field: `wheel burst` finds `wheel-burst`, `default` lists the `default` profile's macros, and for a profile named Design Suite, `design suite` lists only that profile's macros. The header shows the visible count, for example `3 of 300`.
+
+Click the field or press Ctrl+F (Cmd+F on macOS) to focus it. `/` also focuses it when no text field or recording take has keyboard focus; the `/` hint shows only while the field is empty and unfocused. Escape clears the query and keeps focus while the field is focused; a second Escape blurs the field. Escape also clears an active query after focus leaves the field. The clear button clears the query and returns focus to the field. A focused field has an orange outline.
+
+An empty result shows **No macros match**, the query, and a reminder that Escape clears it. An empty library shows **No macros yet**. Filtering is only a view: it never changes the open profile, selected macro, draft, dirty state, or undo and redo history. If the selected macro is filtered out, it stays open in the center and comes back selected with the orange row when the query clears.
+
+Recording and timeline shortcuts keep their existing ownership. Ctrl/Cmd+F does nothing while a take runs, while the key picker is open, or while an interval field is being edited. Clicking the search field during a take ends focused-window recording and keeps the captured keys, and typing in the search field never changes the macro or its history. While the search field has focus, Ctrl/Cmd+Z and Ctrl/Cmd+Y stay with its text instead of undoing the timeline; **UNDO** and **REDO** in the toolbar still work with a filter active, and the timeline shortcuts resume after the field blurs.
 
 ### Record and trim
 
@@ -108,7 +118,7 @@ The opt-in browser receiver example ([docs/browser-hold-example.md](docs/browser
 - **Prompt stop.** Disabling the daemon, a `SIGHUP` reload, a profile switch, and shutdown cancel every active run, including `playOnce` and `repeatNTimes`, during waits. Held keys release in reverse order, stopped runs emit no new presses, and releasing a held trigger stops a while-pressed loop, while toggle loops finish the current pass before the gate closes. An unmatched press at normal completion remains an intentional hold. In the library, `Runner::with_cancel(CancelToken)` is the stop signal, separate from the loop gate, and `RunStats::cancelled` reports a stop.
 - **Playback diagnostics.** Each timing value names its source: authored `plan`, `simulated_preview` from editor START, `observed_engine` at the injector call boundary, and `observed_receiver` from a receiver's own clock. Engine and receiver values stay separate, and a missing receiver reports `unavailable` with a null verdict instead of a pass. `--trace --execute` adds observed engine timestamps to the plan, `--status-file` tracks live active runs and held keys with ownership, and the daemon log carries observed milliseconds, holds, and held keys. The stop barrier clears released held entries and keeps failed releases visible; a bounded background writer updates the status file without blocking injection. Observations retain up to 512 events and 512 holds with exact totals. No device-level timing is claimed on this machine.
 - **Self-exclusion.** The daemon's own virtual device is excluded from trigger discovery, so a macro that emits its own trigger key cannot retrigger itself.
-- **Tested without hardware.** 258 tests in the daemon package, including `macro-mcp`, run with no root and no input devices, so CI runs the suite anywhere. `cargo test --workspace` runs all 411.
+- **Tested without hardware.** 258 tests in the daemon package, including `macro-mcp`, run with no root and no input devices, so CI runs the suite anywhere. `cargo test --workspace` runs all 420.
 
 ## Build and install
 
@@ -382,7 +392,7 @@ Both are modelled by one `#[repr(u8)]` enum whose discriminants are the wire val
 - `chord_fires_in_both_key_orders_without_firing_the_single_key_binding`. Ctrl then V and V then Ctrl each fire the chord once, suppress the lone-key binding, and respect the inclusive window and release cancellation.
 - `tap_hold_boundaries_399_taps_and_400_or_401_holds`. A 400 ms threshold taps at 399 ms and holds at 400 or 401 ms, with repeated cycles leaving no held state; hold targets release on trigger release and on lifecycle reset.
 
-The harness package carries 21 more tests and the studio 132, including Rune-driven recording, focus-loss, trim, and undo/redo tests. `cargo test --workspace` runs all 411. The hold-timing command and this machine's table are in [Hold timing](#hold-timing).
+The harness package carries 21 more tests and the studio 141, including Rune-driven recording, focus-loss, trim, undo/redo, and macro search tests. `cargo test --workspace` runs all 420. The hold-timing command and this machine's table are in [Hold timing](#hold-timing).
 
 ### Continuous integration
 
