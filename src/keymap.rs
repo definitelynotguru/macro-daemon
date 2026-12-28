@@ -123,6 +123,11 @@ impl Keymap {
         self.forward.get(&(page, code))
     }
 
+    /// Every resolved key in the table, across usage pages.
+    pub fn keys(&self) -> impl Iterator<Item = &Key> {
+        self.forward.values()
+    }
+
     /// evdev key → HID (page, code), used to turn a physical press into a trigger match.
     pub fn reverse(&self, evdev: i32) -> Option<(u8, u16)> {
         self.reverse.get(&evdev).copied()
@@ -236,6 +241,15 @@ mod tests {
         let km = Keymap::load_embedded().unwrap();
         assert_eq!(km.reverse(30), Some((1, 0x04)));
         assert_eq!(km.reverse(29), Some((1, 0xe0)));
+    }
+
+    #[test]
+    fn keys_lists_keyboard_usages_for_pickers() {
+        let km = Keymap::load_embedded().unwrap();
+        let codes: Vec<u16> = km.keys().filter(|k| k.page == 1).map(|k| k.code).collect();
+        assert!(codes.contains(&92), "Keypad 4 is exposed");
+        assert!(codes.contains(&33), "top-row 4 is exposed separately");
+        assert!(codes.contains(&8), "E is exposed");
     }
 
     #[test]
