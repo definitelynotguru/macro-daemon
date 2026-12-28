@@ -11,7 +11,7 @@ use macro_studio::schema::{
     insert_delay_after, key_name, macro_total_ms, move_event, new_macro_id, parse_interval_ms,
     IntervalError, DEFAULT_DELAY_MS, MAX_INTERVAL_MS, PLAYBACK_TABLE,
 };
-use macro_studio::workspace::{PickerKind, Status, Workspace};
+use macro_studio::workspace::{PickerKind, SaveConflictKind, Status, Workspace};
 
 fn status_text(ws: &Workspace) -> String {
     match &ws.status {
@@ -1632,4 +1632,493 @@ fn trigger_picker_only_mutates_the_displayed_custom_action_binding() {
         serde_json::from_str(&std::fs::read_to_string(dir.join("sample.json")).unwrap()).unwrap();
     assert_eq!(saved.bindings[0].trigger_data.hid_code, 30);
     assert_eq!(saved.bindings[1].trigger_data.hid_code, 92);
+}
+
+fn external_add_hold(dir: &Path, file_name: &str, trigger_hid: u16, macro_id: &str) {
+    let path = dir.join(file_name);
+    let lock_path = dir.join(format!(".{file_name}.lock"));
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&lock_path)
+        .unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    let mut file: ProfileFile = serde_json::from_str(&text).unwrap();
+    file.macros.push(Macro {
+        id: macro_id.to_string(),
+        name: format!("hold {macro_id}"),
+        events: vec![
+            MacroEvent::key(8, true),
+            MacroEvent::delay(400),
+            MacroEvent::key(8, false),
+        ],
+        recording_options: None,
+        cloud_last_updated_at: String::new(),
+        is_deleted: 0,
+        is_new: 0,
+    });
+    file.bindings.push(Binding {
+        binding_type: binding_types::CUSTOM_ACTION.to_string(),
+        id: Some(format!("trig-{macro_id}")),
+        config_id: None,
+        macro_id: Some(macro_id.to_string()),
+        trigger_data: TriggerData::key(trigger_hid),
+        playback_options_data: PlaybackOptions::default(),
+        os_macro_type: String::new(),
+        transparent_macro_data: None,
+        is_passthrough: false,
+    });
+    file.validate().unwrap();
+    let tmp = dir.join(format!(".{file_name}.{}.part", std::process::id()));
+    std::fs::write(&tmp, serde_json::to_string_pretty(&file).unwrap()).unwrap();
+    std::fs::rename(&tmp, &path).unwrap();
+    drop(lock);
+    let _ = std::fs::remove_file(&lock_path);
+}
+
+fn open_sample() -> (tempfile::TempDir, std::path::PathBuf, Workspace) {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("profiles");
+    write_profile(&dir, "sample.json", &sample_file());
+    let mut ws = Workspace::new();
+    ws.load_dir(&dir);
+    ws.select_profile("sample.json");
+    ws.select_macro("m-1");
+    (tmp, dir, ws)
+}
+
+#[test]
+fn stale_save_is_blocked_preserving_dirty_edits_and_external_update() {
+    let (_tmp, dir, mut ws) = open_sample();
+    assert_eq!(ws.set_interval_ms("m-1", 2, 250), Ok(true));
+    assert!(ws.dirty());
+
+    external_add_hold(&dir, "sample.json", 64, "hold-KEY_F5");
+    let disk_after_external = std::fs::read(dir.join("sample.json")).unwrap();
+
+    let err = ws.save_open_profile().unwrap_err();
+    assert!(err.to_string().contains("changed on disk"), "{err:#}");
+    assert_eq!(
+        std::fs::read(dir.join("sample.json")).unwrap(),
+        disk_after_external,
+        "failed save must leave the external update untouched"
+    );
+    assert!(ws.dirty(), "local edits stay dirty after a conflict");
+    assert_eq!(
+        ws.selected().unwrap().events[2].extra_data,
+        250,
+        "local edit stays in memory"
+    );
+    let conflict = ws.save_conflict().expect("conflict shown for the open profile");
+    assert_eq!(conflict.kind, SaveConflictKind::ChangedOnDisk);
+    assert_eq!(conflict.file_name, "sample.json");
+    assert!(status_text(&ws).contains("changed on disk"));
+    let disk: ProfileFile =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("sample.json")).unwrap()).unwrap();
+    assert!(disk.macro_by_id("hold-KEY_F5").is_some());
+    assert_eq!(disk.macro_by_id("m-1").unwrap().events[2].extra_data, 120);
+}
+
+#[test]
+fn clean_save_blocks_when_disk_changed_so_external_update_is_not_clobbered() {
+    let (_tmp, dir, mut ws) = open_sample();
+    assert!(!ws.dirty());
+    external_add_hold(&dir, "sample.json", 64, "hold-KEY_F5");
+    let disk_after_external = std::fs::read(dir.join("sample.json")).unwrap();
+
+    let err = ws.save_open_profile().unwrap_err();
+    assert!(err.to_string().contains("changed on disk"), "{err:#}");
+    assert_eq!(
+        std::fs::read(dir.join("sample.json")).unwrap(),
+        disk_after_external
+    );
+    assert_eq!(
+        ws.save_conflict().map(|conflict| conflict.kind),
+        Some(SaveConflictKind::ChangedOnDisk)
+    );
+    assert!(!ws.dirty());
+}
+
+#[test]
+fn reload_open_profile_accepts_disk_version_and_clears_conflict() {
+    let (_tmp, dir, mut ws) = open_sample();
+    assert_eq!(ws.set_interval_ms("m-1", 2, 250), Ok(true));
+    external_add_hold(&dir, "sample.json", 64, "hold-KEY_F5");
+    assert!(ws.save_open_profile().is_err());
+
+    assert!(ws.reload_open_profile());
+    assert_eq!(ws.save_conflict(), None);
+    assert!(!ws.dirty());
+    assert!(status_text(&ws).contains("Reloaded"));
+    assert_eq!(
+        ws.selected().unwrap().events[2].extra_data,
+        120,
+        "reload brings back the disk version"
+    );
+    assert!(ws.open().unwrap().file.macro_by_id("hold-KEY_F5").is_some());
+    assert_eq!(ws.selected_macro.as_deref(), Some("m-1"));
+
+    assert_eq!(ws.set_interval_ms("m-1", 2, 250), Ok(true));
+    ws.save_open_profile().unwrap();
+    let saved: ProfileFile =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("sample.json")).unwrap()).unwrap();
+    assert!(saved.macro_by_id("hold-KEY_F5").is_some());
+    assert_eq!(saved.macro_by_id("m-1").unwrap().events[2].extra_data, 250);
+}
+
+#[test]
+fn overwrite_open_profile_writes_local_edits_then_continues_cleanly() {
+    let (_tmp, dir, mut ws) = open_sample();
+    assert_eq!(ws.set_interval_ms("m-1", 2, 250), Ok(true));
+    external_add_hold(&dir, "sample.json", 64, "hold-KEY_F5");
+    assert!(ws.save_open_profile().is_err());
+
+    ws.overwrite_open_profile().unwrap();
+    assert_eq!(ws.save_conflict(), None);
+    assert!(!ws.dirty());
+    assert!(status_text(&ws).contains("Saved"));
+    let saved: ProfileFile =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("sample.json")).unwrap()).unwrap();
+    saved.validate().unwrap();
+    assert_eq!(saved.macro_by_id("m-1").unwrap().events[2].extra_data, 250);
+    assert!(saved.macro_by_id("hold-KEY_F5").is_none());
+
+    assert_eq!(ws.set_interval_ms("m-1", 2, 300), Ok(true));
+    ws.save_open_profile().unwrap();
+    let saved: ProfileFile =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("sample.json")).unwrap()).unwrap();
+    assert_eq!(saved.macro_by_id("m-1").unwrap().events[2].extra_data, 300);
+}
+
+#[test]
+fn removed_profile_file_is_a_conflict_that_reload_handles() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("profiles");
+    write_profile(&dir, "a.json", &sample_file());
+    let mut other = sample_file();
+    other.profile.name = "other".to_string();
+    write_profile(&dir, "b.json", &other);
+    let mut ws = Workspace::new();
+    ws.load_dir(&dir);
+    ws.select_profile("a.json");
+    ws.select_macro("m-1");
+    assert_eq!(ws.set_interval_ms("m-1", 2, 250), Ok(true));
+    std::fs::remove_file(dir.join("a.json")).unwrap();
+
+    let err = ws.save_open_profile().unwrap_err();
+    assert!(err.to_string().contains("removed from disk"), "{err:#}");
+    assert_eq!(
+        ws.save_conflict().map(|conflict| conflict.kind),
+        Some(SaveConflictKind::RemovedFromDisk)
+    );
+    assert!(!dir.join("a.json").exists());
+    assert!(ws.dirty());
+
+    assert!(ws.reload_open_profile());
+    assert_eq!(ws.save_conflict(), None);
+    assert!(!ws.dirty());
+    assert_eq!(
+        ws.profiles
+            .iter()
+            .map(|doc| doc.file_name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["b.json"]
+    );
+    assert_eq!(ws.open_profile.as_deref(), Some("b.json"));
+}
+
+#[test]
+fn removed_profile_overwrite_recreates_the_file() {
+    let (_tmp, dir, mut ws) = open_sample();
+    assert_eq!(ws.set_interval_ms("m-1", 2, 250), Ok(true));
+    std::fs::remove_file(dir.join("sample.json")).unwrap();
+    assert!(ws.save_open_profile().is_err());
+    assert_eq!(
+        ws.save_conflict().map(|conflict| conflict.kind),
+        Some(SaveConflictKind::RemovedFromDisk)
+    );
+
+    ws.overwrite_open_profile().unwrap();
+    let saved: ProfileFile =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("sample.json")).unwrap()).unwrap();
+    saved.validate().unwrap();
+    assert_eq!(saved.macro_by_id("m-1").unwrap().events[2].extra_data, 250);
+    assert_eq!(ws.save_conflict(), None);
+    assert!(!ws.dirty());
+}
+
+#[test]
+fn two_workspace_sessions_block_each_others_stale_writes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("profiles");
+    write_profile(&dir, "sample.json", &sample_file());
+    let mut first = Workspace::new();
+    first.load_dir(&dir);
+    first.select_profile("sample.json");
+    first.select_macro("m-1");
+    let mut second = Workspace::new();
+    second.load_dir(&dir);
+    second.select_profile("sample.json");
+    second.select_macro("m-1");
+
+    assert_eq!(first.set_interval_ms("m-1", 2, 250), Ok(true));
+    second.add_app_rule("/usr/bin/bar".to_string());
+    second.save_open_profile().unwrap();
+    let second_bytes = std::fs::read(dir.join("sample.json")).unwrap();
+
+    assert!(first.save_open_profile().is_err());
+    assert_eq!(std::fs::read(dir.join("sample.json")).unwrap(), second_bytes);
+    assert!(first.dirty());
+    assert_eq!(first.selected().unwrap().events[2].extra_data, 250);
+
+    first.overwrite_open_profile().unwrap();
+    let first_bytes = std::fs::read(dir.join("sample.json")).unwrap();
+    let first_version: ProfileFile = serde_json::from_slice(&first_bytes).unwrap();
+    assert_eq!(first_version.macro_by_id("m-1").unwrap().events[2].extra_data, 250);
+
+    second.add_app_rule("/usr/bin/baz".to_string());
+    assert!(second.save_open_profile().is_err());
+    assert_eq!(
+        std::fs::read(dir.join("sample.json")).unwrap(),
+        first_bytes,
+        "the second session cannot overwrite the first session's saved version"
+    );
+    assert!(second.dirty());
+    assert!(second.open().unwrap().file.profile.apps.contains(&"/usr/bin/baz".to_string()));
+}
+
+#[test]
+fn save_waits_for_the_cooperating_profile_lock() {
+    let (_tmp, dir, mut ws) = open_sample();
+    assert_eq!(ws.set_interval_ms("m-1", 2, 250), Ok(true));
+    let lock_path = dir.join(".sample.json.lock");
+    let held = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&lock_path)
+        .unwrap();
+
+    let handle = std::thread::spawn(move || {
+        let result = ws.save_open_profile();
+        (result, ws)
+    });
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    let before_release: ProfileFile =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("sample.json")).unwrap()).unwrap();
+    assert_eq!(
+        before_release.macro_by_id("m-1").unwrap().events[2].extra_data,
+        120,
+        "save must wait while another writer holds the profile lock"
+    );
+
+    drop(held);
+    let _ = std::fs::remove_file(&lock_path);
+    let (result, ws) = handle.join().unwrap();
+    result.unwrap();
+    let saved: ProfileFile =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("sample.json")).unwrap()).unwrap();
+    assert_eq!(saved.macro_by_id("m-1").unwrap().events[2].extra_data, 250);
+    assert!(!ws.dirty());
+    assert!(!lock_path.exists(), "save removes its lock after writing");
+}
+
+#[test]
+fn semantic_rewrite_without_content_changes_does_not_trigger_conflict() {
+    let (_tmp, dir, mut ws) = open_sample();
+    assert_eq!(ws.set_interval_ms("m-1", 2, 250), Ok(true));
+    let text = std::fs::read_to_string(dir.join("sample.json")).unwrap();
+    let parsed: ProfileFile = serde_json::from_str(&text).unwrap();
+    std::fs::write(
+        dir.join("sample.json"),
+        format!("{}\n", serde_json::to_string_pretty(&parsed).unwrap()),
+    )
+    .unwrap();
+
+    ws.save_open_profile().unwrap();
+    assert_eq!(ws.save_conflict(), None);
+    let saved: ProfileFile =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("sample.json")).unwrap()).unwrap();
+    assert_eq!(saved.macro_by_id("m-1").unwrap().events[2].extra_data, 250);
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_profile_saves_target_and_preserves_link_and_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("profiles");
+    let target_dir = tmp.path().join("dotfiles");
+    std::fs::create_dir_all(&dir).unwrap();
+    write_profile(&target_dir, "sample.json", &sample_file());
+    let target = target_dir.join("sample.json");
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::os::unix::fs::symlink(&target, dir.join("sample.json")).unwrap();
+
+    let mut ws = Workspace::new();
+    ws.load_dir(&dir);
+    ws.select_profile("sample.json");
+    ws.select_macro("m-1");
+    assert_eq!(ws.set_interval_ms("m-1", 2, 250), Ok(true));
+    ws.save_open_profile().unwrap();
+
+    let link = dir.join("sample.json");
+    assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+    assert_eq!(std::fs::read_link(&link).unwrap(), target);
+    let saved: ProfileFile =
+        serde_json::from_str(&std::fs::read_to_string(&target).unwrap()).unwrap();
+    assert_eq!(saved.macro_by_id("m-1").unwrap().events[2].extra_data, 250);
+    assert_eq!(
+        std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(!target_dir.join(".sample.json.lock").exists());
+    assert!(!dir.join(".sample.json.lock").exists());
+
+    external_add_hold(&target_dir, "sample.json", 64, "hold-KEY_F5");
+    let external_bytes = std::fs::read(&target).unwrap();
+    assert!(ws.save_open_profile().is_err());
+    assert_eq!(std::fs::read(&target).unwrap(), external_bytes);
+    assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_profile_save_locks_the_profile_path_macro_mcp_uses() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("profiles");
+    let target_dir = tmp.path().join("dotfiles");
+    std::fs::create_dir_all(&dir).unwrap();
+    write_profile(&target_dir, "sample.json", &sample_file());
+    let target = target_dir.join("sample.json");
+    std::os::unix::fs::symlink(&target, dir.join("sample.json")).unwrap();
+
+    let mut ws = Workspace::new();
+    ws.load_dir(&dir);
+    ws.select_profile("sample.json");
+    ws.select_macro("m-1");
+    assert_eq!(ws.set_interval_ms("m-1", 2, 250), Ok(true));
+
+    let lock_path = dir.join(".sample.json.lock");
+    let held = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&lock_path)
+        .unwrap();
+    let handle = std::thread::spawn(move || {
+        let result = ws.save_open_profile();
+        (result, ws)
+    });
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    let before: ProfileFile =
+        serde_json::from_str(&std::fs::read_to_string(&target).unwrap()).unwrap();
+    assert_eq!(
+        before.macro_by_id("m-1").unwrap().events[2].extra_data,
+        120,
+        "save must wait on the profile-path lock that macro-mcp uses"
+    );
+
+    drop(held);
+    let _ = std::fs::remove_file(&lock_path);
+    let (result, ws) = handle.join().unwrap();
+    result.unwrap();
+    let saved: ProfileFile =
+        serde_json::from_str(&std::fs::read_to_string(&target).unwrap()).unwrap();
+    assert_eq!(saved.macro_by_id("m-1").unwrap().events[2].extra_data, 250);
+    assert!(!ws.dirty());
+    assert!(!dir.join(".sample.json.lock").exists());
+    assert!(!target_dir.join(".sample.json.lock").exists());
+    assert!(std::fs::symlink_metadata(dir.join("sample.json"))
+        .unwrap()
+        .file_type()
+        .is_symlink());
+}
+
+#[cfg(unix)]
+#[test]
+fn save_preserves_existing_profile_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_tmp, dir, mut ws) = open_sample();
+    let path = dir.join("sample.json");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+    assert_eq!(ws.set_interval_ms("m-1", 2, 250), Ok(true));
+    ws.save_open_profile().unwrap();
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    assert_eq!(ws.set_interval_ms("m-1", 2, 300), Ok(true));
+    ws.save_open_profile().unwrap();
+    assert_eq!(
+        std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+}
+
+#[test]
+fn reload_open_profile_keeps_edits_and_conflict_when_disk_json_is_invalid() {
+    let (_tmp, dir, mut ws) = open_sample();
+    assert_eq!(ws.set_interval_ms("m-1", 2, 250), Ok(true));
+    external_add_hold(&dir, "sample.json", 64, "hold-KEY_F5");
+    assert!(ws.save_open_profile().is_err());
+    std::fs::write(dir.join("sample.json"), "{not json").unwrap();
+
+    assert!(!ws.reload_open_profile());
+    assert!(ws.save_conflict().is_some());
+    assert!(ws.dirty());
+    assert_eq!(ws.selected().unwrap().events[2].extra_data, 250);
+    assert!(status_text(&ws).contains("cannot reload"), "{}", status_text(&ws));
+
+    ws.overwrite_open_profile().unwrap();
+    let saved: ProfileFile =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("sample.json")).unwrap()).unwrap();
+    saved.validate().unwrap();
+    assert_eq!(saved.macro_by_id("m-1").unwrap().events[2].extra_data, 250);
+}
+
+#[cfg(unix)]
+#[test]
+fn reload_open_profile_reports_inaccessible_directory_without_dropping_doc() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (_tmp, dir, mut ws) = open_sample();
+    assert_eq!(ws.set_interval_ms("m-1", 2, 250), Ok(true));
+    external_add_hold(&dir, "sample.json", 64, "hold-KEY_F5");
+    assert!(ws.save_open_profile().is_err());
+    let permissions = std::fs::metadata(&dir).unwrap().permissions();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_to_string(dir.join("sample.json")).is_ok() {
+        std::fs::set_permissions(&dir, permissions).unwrap();
+        return;
+    }
+
+    let reloaded = ws.reload_open_profile();
+    std::fs::set_permissions(&dir, permissions).unwrap();
+    assert!(!reloaded);
+    assert!(ws.save_conflict().is_some());
+    assert!(ws.dirty());
+    assert_eq!(ws.selected().unwrap().events[2].extra_data, 250);
+    assert!(status_text(&ws).contains("cannot reload"), "{}", status_text(&ws));
+}
+
+#[test]
+fn save_breaks_a_stale_profile_lock() {
+    let (_tmp, dir, mut ws) = open_sample();
+    assert_eq!(ws.set_interval_ms("m-1", 2, 250), Ok(true));
+    let lock_path = dir.join(".sample.json.lock");
+    std::fs::write(&lock_path, "").unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+    std::fs::File::options()
+        .write(true)
+        .open(&lock_path)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+
+    ws.save_open_profile().unwrap();
+    let saved: ProfileFile =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("sample.json")).unwrap()).unwrap();
+    assert_eq!(saved.macro_by_id("m-1").unwrap().events[2].extra_data, 250);
+    assert!(!lock_path.exists());
 }

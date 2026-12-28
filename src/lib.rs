@@ -20,15 +20,18 @@ pub mod inject;
 pub mod keymap;
 pub mod preflight;
 pub mod readiness;
+pub mod runtime;
 pub mod trigger;
 
+pub use clock::CancelToken;
 pub use config::{
     Binding, DaemonConfig, EventType, Macro, MacroEvent, PlaybackOptions, PlaybackType,
     ProfileFile, ProfileSet, RecordingOptions, TransparentMacroData, TriggerData,
 };
 pub use engine::{plan_offsets, unmatched_presses, PressKind, RunStats, Runner, UnmatchedPress};
 pub use inject::{
-    Injector, LockedInjector, MockInjector, RunInjector, SharedInjector, UinputInjector, WheelAxis,
+    Injector, LockedInjector, MockInjector, RunClosed, RunInjector, SharedInjector, UinputInjector,
+    WheelAxis,
 };
 pub use keymap::Keymap;
 pub use preflight::Finding;
@@ -60,5 +63,8 @@ pub const SPEC_COVERAGE: &[(&str, &str)] = &[
         "D profile/binding model",
         "config::ProfileFile, trigger::InputSample::matches",
     ),
-    ("D.4 per-application rules", "apprule::FocusWatcher"),
+    (
+        "D.4 per-application rules",
+        "config::ProfileSet::explain_app, runtime::RuntimeState, apprule::FocusWatcher",
+    ),
 ];

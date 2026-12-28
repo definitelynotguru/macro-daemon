@@ -511,7 +511,7 @@ pub struct ProfileMeta {
 }
 
 /// One `profiles/<name>.json`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProfileFile {
     #[serde(default = "default_version")]
@@ -610,11 +610,89 @@ impl DaemonConfig {
 // Profile set
 // ---------------------------------------------------------------------------
 
-/// All profiles on disk plus which one is currently active.
+/// All profiles on disk.
 #[derive(Debug, Clone, Default)]
 pub struct ProfileSet {
     pub profiles: BTreeMap<String, ProfileFile>,
-    pub active: String,
+}
+
+/// How an app rule matched the focused executable path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MatchKind {
+    ExactPath,
+    Basename,
+}
+
+impl MatchKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            MatchKind::ExactPath => "exact path",
+            MatchKind::Basename => "basename",
+        }
+    }
+
+    fn precedence(self) -> u8 {
+        match self {
+            MatchKind::ExactPath => 0,
+            MatchKind::Basename => 1,
+        }
+    }
+}
+
+/// One profile's app rule that matched the focused executable path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleMatch {
+    pub profile: String,
+    pub rule: String,
+    pub kind: MatchKind,
+}
+
+/// Why a profile was selected when no app rule matched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FallbackReason {
+    /// The configured default profile was used.
+    DefaultProfile,
+    /// `default_profile` was empty, so the first profile by name was used.
+    FirstProfile,
+    /// The configured `default_profile` does not exist; the first profile by name was used.
+    MissingDefaultProfile {
+        configured: String,
+    },
+    NoProfiles,
+}
+
+/// Selected profile plus the winning rule or fallback reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Selection {
+    pub profile: String,
+    /// Set when an app rule won; `rule.profile == profile`.
+    pub rule: Option<RuleMatch>,
+    /// Set when no app rule matched.
+    pub fallback: Option<FallbackReason>,
+}
+
+impl Selection {
+    /// One-line explanation of the winning rule or fallback for logs and diagnostics.
+    pub fn rule_label(&self) -> String {
+        if let Some(rule) = &self.rule {
+            return format!("{} ({})", rule.rule, rule.kind.label());
+        }
+        match &self.fallback {
+            Some(FallbackReason::DefaultProfile) => "default profile".into(),
+            Some(FallbackReason::FirstProfile) => "first profile (default_profile is empty)".into(),
+            Some(FallbackReason::MissingDefaultProfile { configured }) => {
+                format!("first profile (default_profile `{configured}` not found)")
+            }
+            Some(FallbackReason::NoProfiles) | None => "no profiles".into(),
+        }
+    }
+}
+
+/// Selection and every matching app rule in precedence order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppExplanation {
+    pub selection: Selection,
+    pub matches: Vec<RuleMatch>,
 }
 
 fn read_profile(path: &std::path::Path) -> Result<ProfileFile> {
@@ -653,10 +731,7 @@ impl ProfileSet {
         if profiles.is_empty() {
             bail!("no profiles found in {}", dir.display());
         }
-        Ok(Self {
-            active: String::new(),
-            profiles,
-        })
+        Ok(Self { profiles })
     }
 
     /// Load every profile in `dir`, sorted by path so duplicate-name errors name the same
@@ -751,32 +826,69 @@ impl ProfileSet {
         Ok(())
     }
 
-    /// Pick the profile for an active application path: the first profile whose `apps`
-    /// list matches wins; otherwise the configured default (MACRO_SPEC.md §D.4).
-    pub fn select_for(&self, app: Option<&std::path::Path>, default: &str) -> String {
+    /// Pick the profile for an active application path (MACRO_SPEC.md §D.4).
+    ///
+    /// Exact executable-path rules outrank basename rules. Ties within a kind break by
+    /// profile name, then rule order in the profile, so file order never decides a match.
+    /// With no focused app or no matching rule, the default profile applies.
+    pub fn explain_app(&self, app: Option<&std::path::Path>, default: &str) -> AppExplanation {
+        let mut matches = Vec::new();
         if let Some(app) = app {
             let app_str = app.to_string_lossy();
             for (name, prof) in &self.profiles {
                 for rule in &prof.profile.apps {
-                    if path_matches(rule, &app_str) {
-                        return name.clone();
+                    if let Some(kind) = match_rule(rule, &app_str) {
+                        matches.push(RuleMatch {
+                            profile: name.clone(),
+                            rule: rule.clone(),
+                            kind,
+                        });
                     }
                 }
             }
         }
-        if self.profiles.contains_key(default) {
-            default.to_string()
+        matches.sort_by(|a, b| {
+            a.kind
+                .precedence()
+                .cmp(&b.kind.precedence())
+                .then_with(|| a.profile.cmp(&b.profile))
+        });
+        let selection = if let Some(rule) = matches.first().cloned() {
+            Selection {
+                profile: rule.profile.clone(),
+                rule: Some(rule),
+                fallback: None,
+            }
         } else {
-            self.profiles
-                .keys()
-                .next()
-                .cloned()
-                .unwrap_or_else(|| default.to_string())
-        }
+            let (profile, fallback) = if self.profiles.is_empty() {
+                (default.to_string(), FallbackReason::NoProfiles)
+            } else if default.is_empty() {
+                (
+                    self.profiles.keys().next().cloned().unwrap_or_default(),
+                    FallbackReason::FirstProfile,
+                )
+            } else if self.profiles.contains_key(default) {
+                (default.to_string(), FallbackReason::DefaultProfile)
+            } else {
+                (
+                    self.profiles.keys().next().cloned().unwrap_or_default(),
+                    FallbackReason::MissingDefaultProfile {
+                        configured: default.to_string(),
+                    },
+                )
+            };
+            Selection {
+                profile,
+                rule: None,
+                fallback: Some(fallback),
+            }
+        };
+        AppExplanation { selection, matches }
     }
 
-    pub fn active_profile(&self) -> Option<&ProfileFile> {
-        self.profiles.get(&self.active)
+    /// Selected profile name for an active application path.
+    pub fn select_for(&self, app: Option<&std::path::Path>, default: &str) -> String {
+        self.explain_app(app, default).selection.profile
     }
 
     /// True when a binding promises the physical key still reaches the application while the
@@ -788,19 +900,25 @@ impl ProfileSet {
     }
 }
 
-/// Exact match or "basename ends with rule" — application scanner stores full paths
-/// (`applications.path`, MACRO_SPEC.md §D.3), so suffix matching keeps the rule portable
-/// across distributions while still being path-based, never title-based.
-pub fn path_matches(rule: &str, app: &str) -> bool {
+/// Classify how an app rule matches an executable path.
+///
+/// Application scanner stores full paths (`applications.path`, MACRO_SPEC.md §D.3), so rules
+/// match either the exact path or the basename, never a window title.
+pub fn match_rule(rule: &str, app: &str) -> Option<MatchKind> {
     if rule.is_empty() {
-        return false;
+        return None;
     }
-    if app == rule {
-        return true;
+    if app == rule && rule.contains('/') {
+        return Some(MatchKind::ExactPath);
     }
     let app_base = app.rsplit('/').next().unwrap_or(app);
     let rule_base = rule.rsplit('/').next().unwrap_or(rule);
-    !rule_base.is_empty() && app_base == rule_base
+    (!rule_base.is_empty() && app_base == rule_base).then_some(MatchKind::Basename)
+}
+
+/// True when an app rule matches the executable path by exact path or basename.
+pub fn path_matches(rule: &str, app: &str) -> bool {
+    match_rule(rule, app).is_some()
 }
 
 #[cfg(test)]

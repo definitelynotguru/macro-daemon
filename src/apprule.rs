@@ -12,8 +12,8 @@
 //! current profile, because the trigger loop must never block on focus detection.
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -160,8 +160,14 @@ fn xprop_active() -> Option<PathBuf> {
     pid_to_exe(pid)
 }
 
-/// Poll focus in a background thread, emitting only on change.
-pub fn spawn_watcher(poll_ms: u64, tx: Sender<Option<PathBuf>>, stop: Arc<AtomicBool>) {
+/// Poll focus in a background thread, emitting only on change. `poll_ms` is read each
+/// cycle and a wake signal interrupts the sleep when SIGHUP reloads config or profiles.
+pub fn spawn_watcher(
+    poll_ms: Arc<AtomicU64>,
+    wake: Receiver<()>,
+    tx: Sender<Option<PathBuf>>,
+    stop: Arc<AtomicBool>,
+) {
     thread::Builder::new()
         .name("focus-watcher".into())
         .spawn(move || {
@@ -173,7 +179,11 @@ pub fn spawn_watcher(poll_ms: u64, tx: Sender<Option<PathBuf>>, stop: Arc<Atomic
                     let _ = tx.send(current.clone());
                     last = Some(current);
                 }
-                thread::sleep(Duration::from_millis(poll_ms.max(50)));
+                let ms = poll_ms.load(Ordering::Relaxed);
+                match wake.recv_timeout(Duration::from_millis(ms.max(50))) {
+                    Ok(()) | Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
             }
         })
         .ok();

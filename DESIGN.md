@@ -67,16 +67,3 @@ blocks on focus, which is the failure mode that actually hurts.
 **One `EV_SYN` per logical step.** Injection is batched per key/button/notch transition rather
 than per macro, so a consumer sees discrete steps and partial macros cannot leave a modifier stuck
 in a half-applied state.
-
-**Recording is focused-window capture, not a global hook.** Recording is opt-in and visible. The
-editor mounts `on_physical_input` only on the focused recording panel inside the Rune window, so
-Rune delivers keys only while that window and panel have focus; when recording is off there is no
-handler and no capture. The panel shows recording state, scope, elapsed time, chips, held keys, and
-ignored keys. Switching windows or focus, **STOP**, **CANCEL**, a 2 minute limit, and a 256
-transition cap all end the take. Captured input lives only in memory during the take, is never
-logged, and **CANCEL** drops it without touching the profile. Key times use Rune's input arrival
-time when the host provides it and fall back to the frame clock rounded to milliseconds. A kept
-take converts to the existing sequential key/delay event shape with zero timestamps, dropping dead
-air at both ends and synthesizing releases for keys still held at take end. That reuses interval
-chips, **START** planning, **TRIM**, validation, and the save path, and leaves persistence to the
-existing profile code.

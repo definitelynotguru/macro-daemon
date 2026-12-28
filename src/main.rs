@@ -1,7 +1,7 @@
 //! CLI + daemon lifecycle.
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -10,7 +10,7 @@ use anyhow::{bail, Context, Result};
 use clap::Parser;
 
 use macro_daemon::apprule;
-use macro_daemon::clock::Jitter;
+use macro_daemon::clock::{CancelToken, Jitter};
 use macro_daemon::config::{
     binding_types, Binding, DaemonConfig, MacroEvent, PlaybackOptions, PlaybackType, ProfileSet,
     TriggerData,
@@ -20,6 +20,7 @@ use macro_daemon::inject::{Injector, MockInjector, SharedInjector, UinputInjecto
 use macro_daemon::keymap::Keymap;
 use macro_daemon::preflight;
 use macro_daemon::readiness;
+use macro_daemon::runtime::{ConfigSource, RuntimeState};
 use macro_daemon::trigger::{self, InputSample};
 
 const MAX_CONCURRENT_MACROS: usize = 4;
@@ -63,6 +64,10 @@ struct Cli {
     #[arg(long, value_name = "PROFILE:MACRO")]
     trace: Option<String>,
 
+    /// Explain which profile and app rule win for an executable path, then exit.
+    #[arg(long, value_name = "PATH")]
+    explain_app: Option<PathBuf>,
+
     /// Log filter (tracing EnvFilter syntax).
     #[arg(long, default_value = "info")]
     log: String,
@@ -79,7 +84,8 @@ fn main() -> Result<()> {
         .with_target(false)
         .init();
 
-    let cfg = load_config(&cli)?;
+    let source = config_source(&cli);
+    let (cfg, implicit_config_loaded) = source.load_startup()?;
 
     if cli.list_devices {
         list_devices();
@@ -93,6 +99,10 @@ fn main() -> Result<()> {
     let profiles = ProfileSet::load_dir(&cfg.profiles_dir)
         .with_context(|| format!("loading profiles from {}", cfg.profiles_dir.display()))?;
 
+    if let Some(app) = &cli.explain_app {
+        return explain_app(&cfg, &profiles, app);
+    }
+
     if let Some(spec) = cli.trace {
         return trace_macro(&cfg, &profiles, &spec);
     }
@@ -101,28 +111,36 @@ fn main() -> Result<()> {
         return validate_report(&cfg, &profiles);
     }
 
-    daemon(cfg, profiles, cli.dry_run)
+    daemon(cfg, profiles, cli.dry_run, source, implicit_config_loaded)
 }
 
-fn load_config(cli: &Cli) -> Result<DaemonConfig> {
-    let mut cfg = match &cli.config {
-        Some(path) => DaemonConfig::load(path)?,
-        None => {
-            let default = PathBuf::from("daemon.json");
-            if default.exists() {
-                DaemonConfig::load(&default)?
-            } else {
-                DaemonConfig::default()
-            }
+fn config_source(cli: &Cli) -> ConfigSource {
+    ConfigSource::new(
+        cli.config.clone(),
+        cli.profiles.clone(),
+        cli.devices.clone(),
+    )
+}
+
+fn explain_app(cfg: &DaemonConfig, profiles: &ProfileSet, app: &std::path::Path) -> Result<()> {
+    let keymap = Keymap::load_embedded()?;
+    let check = preflight::check_daemon(cfg, profiles, &keymap)?;
+    for warning in &check.warnings {
+        eprintln!("warning: {warning}");
+    }
+    let explanation = profiles.explain_app(Some(app), &cfg.default_profile);
+    println!("app: {}", app.display());
+    println!("selected profile: {}", explanation.selection.profile);
+    println!("winning rule: {}", explanation.selection.rule_label());
+    if explanation.matches.is_empty() {
+        println!("matching rules: none");
+    } else {
+        println!("matching rules (highest precedence first):");
+        for rule in &explanation.matches {
+            println!("  {}: {} ({})", rule.profile, rule.rule, rule.kind.label());
         }
-    };
-    if let Some(dir) = &cli.profiles {
-        cfg.profiles_dir = dir.clone();
     }
-    if !cli.devices.is_empty() {
-        cfg.devices = cli.devices.clone();
-    }
-    Ok(cfg)
+    Ok(())
 }
 
 fn list_devices() {
@@ -409,14 +427,30 @@ fn signed_tiny(v: u32) -> i32 {
 // Daemon
 // ---------------------------------------------------------------------------
 
-fn daemon(cfg: DaemonConfig, mut profiles: ProfileSet, dry_run: bool) -> Result<()> {
+fn daemon(
+    cfg: DaemonConfig,
+    profiles: ProfileSet,
+    dry_run: bool,
+    config_source: ConfigSource,
+    implicit_config_loaded: bool,
+) -> Result<()> {
     let keymap = Arc::new(Keymap::load_embedded()?);
     tracing::info!(keys = keymap.len(), "keymap loaded");
 
-    let check = preflight::check_daemon(&cfg, &profiles, &keymap)?;
-    for warning in &check.warnings {
+    let mut runtime =
+        RuntimeState::from_loaded(cfg, profiles, &keymap, None, implicit_config_loaded)?;
+    for warning in &runtime.warnings {
         tracing::warn!(warning = %warning, "configuration warning");
     }
+    tracing::info!(
+        profile = %runtime.selection.profile,
+        winning_rule = %runtime.selection.rule_label(),
+        "active profile"
+    );
+    tracing::info!(
+        "SIGHUP reloads profiles_dir, default_profile, jitter_ms, toggle_hotkey, \
+         focus_poll_ms and debounce_ms; devices and grab require a restart"
+    );
 
     let injector: Arc<SharedInjector> = if dry_run {
         tracing::warn!("dry-run: no events will be injected");
@@ -427,7 +461,7 @@ fn daemon(cfg: DaemonConfig, mut profiles: ProfileSet, dry_run: bool) -> Result<
         Arc::new(SharedInjector::new(Box::new(dev)))
     };
 
-    let mut devices = cfg.devices.clone();
+    let mut devices = runtime.cfg.devices.clone();
     if devices.is_empty() {
         devices = trigger::discover_devices(Some(trigger::VIRTUAL_DEVICE_NAME));
         if devices.is_empty() && !dry_run {
@@ -456,19 +490,11 @@ fn daemon(cfg: DaemonConfig, mut profiles: ProfileSet, dry_run: bool) -> Result<
         }
     }
 
-    let default_profile = if cfg.default_profile.is_empty() {
-        profiles.profiles.keys().next().cloned().unwrap_or_default()
-    } else {
-        cfg.default_profile.clone()
-    };
-    profiles.active = profiles.select_for(None, &default_profile);
-    tracing::info!(profile = %profiles.active, "active profile");
-
-    let hotkey = check.hotkey;
-
     // Shared runtime state.
     let held: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>> = Arc::new(Mutex::new(HashMap::new()));
     let toggles: Arc<Mutex<HashMap<String, bool>>> = Arc::new(Mutex::new(HashMap::new()));
+    let runs: RunRegistry = Arc::new(Mutex::new(HashMap::new()));
+    let next_run = Arc::new(AtomicU64::new(1));
     let last_fire: Arc<Mutex<HashMap<String, Instant>>> = Arc::new(Mutex::new(HashMap::new()));
     let inflight = Arc::new(AtomicUsize::new(0));
     let enabled = Arc::new(AtomicBool::new(true));
@@ -480,12 +506,14 @@ fn daemon(cfg: DaemonConfig, mut profiles: ProfileSet, dry_run: bool) -> Result<
 
     // Focus watcher: per-application profile switching (MACRO_SPEC.md §D.4).
     let (focus_tx, focus_rx) = std::sync::mpsc::channel();
-    apprule::spawn_watcher(cfg.focus_poll_ms, focus_tx, stop.clone());
+    let (focus_wake_tx, focus_wake_rx) = std::sync::mpsc::channel::<()>();
+    let focus_poll_ms = Arc::new(AtomicU64::new(runtime.cfg.focus_poll_ms));
+    apprule::spawn_watcher(focus_poll_ms.clone(), focus_wake_rx, focus_tx, stop.clone());
 
     // Trigger readers.
     let (tx, rx) = std::sync::mpsc::channel::<InputSample>();
     for dev in &devices {
-        trigger::spawn_reader(dev.clone(), cfg.grab, (*keymap).clone(), tx.clone())?;
+        trigger::spawn_reader(dev.clone(), runtime.cfg.grab, (*keymap).clone(), tx.clone())?;
     }
     drop(tx);
 
@@ -497,42 +525,60 @@ fn daemon(cfg: DaemonConfig, mut profiles: ProfileSet, dry_run: bool) -> Result<
         }
 
         if reload.swap(false, Ordering::SeqCst) {
-            match ProfileSet::load_dir(&cfg.profiles_dir) {
-                Ok(mut fresh) => {
-                    let name = profiles.active.clone();
-                    fresh.active = if fresh.profiles.contains_key(&name) {
-                        name
-                    } else {
-                        fresh.select_for(current_app.as_deref(), &default_profile)
-                    };
-                    profiles = fresh;
-                    stop_active_macros(&held, &toggles, &injector);
-                    tracing::info!(profile = %profiles.active, "profiles reloaded (SIGHUP)");
+            match runtime.reload(&config_source, &keymap, current_app.as_deref()) {
+                Ok(outcome) => {
+                    tracing::info!(
+                        from = %outcome.previous_profile,
+                        profile = %outcome.state.selection.profile,
+                        app = %display_app(current_app.as_deref()),
+                        winning_rule = %outcome.state.selection.rule_label(),
+                        "profiles reloaded (SIGHUP)"
+                    );
+                    for warning in &outcome.state.warnings {
+                        tracing::warn!(warning = %warning, "configuration warning");
+                    }
+                    if !outcome.restart_only.is_empty() {
+                        let fields = outcome
+                            .restart_only
+                            .iter()
+                            .map(|setting| setting.field())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        tracing::warn!(
+                            fields = %fields,
+                            "restart-only settings changed; keeping running values until restart"
+                        );
+                    }
+                    runtime = outcome.state;
+                    focus_poll_ms.store(runtime.cfg.focus_poll_ms, Ordering::Relaxed);
+                    let _ = focus_wake_tx.send(());
+                    stop_active_macros(&held, &toggles, &runs, &injector);
                 }
                 Err(e) => {
                     let error = format!("{e:#}");
-                    tracing::error!(error = %error, "reload failed; keeping previous profiles");
+                    tracing::error!(
+                        error = %error,
+                        "reload failed; keeping previous config and profiles"
+                    );
                 }
             }
         }
 
         while let Ok(app) = focus_rx.try_recv() {
             current_app = app;
-            let next = profiles.select_for(current_app.as_deref(), &default_profile);
-            if next != profiles.active {
-                tracing::info!(
-                    from = %profiles.active,
-                    to = %next,
-                    app = %current_app
-                        .as_ref()
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_default(),
-                    "profile switch"
-                );
-                profiles.active = next;
-                // Bindings from the profile we left are gone; close their loops now or they
-                // keep running until the iteration cap.
-                stop_active_macros(&held, &toggles, &injector);
+            if let Some(change) = runtime.apply_focus(current_app.as_deref()) {
+                if change.profile_changed() {
+                    tracing::info!(
+                        from = %change.previous.profile,
+                        to = %change.current.profile,
+                        app = %display_app(current_app.as_deref()),
+                        winning_rule = %change.current.rule_label(),
+                        "profile switch"
+                    );
+                    // Bindings from the profile we left are gone; close their loops now or they
+                    // keep running until the iteration cap.
+                    stop_active_macros(&held, &toggles, &runs, &injector);
+                }
             }
         }
 
@@ -542,13 +588,13 @@ fn daemon(cfg: DaemonConfig, mut profiles: ProfileSet, dry_run: bool) -> Result<
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
         };
 
-        if let Some((page, hid)) = hotkey {
+        if let Some((page, hid)) = runtime.hotkey {
             if sample.is_hotkey(page, hid) {
                 let was = enabled.fetch_xor(true, Ordering::SeqCst);
                 let now_enabled = !was;
                 tracing::warn!(enabled = now_enabled, "daemon toggled by hotkey");
                 if !now_enabled {
-                    stop_active_macros(&held, &toggles, &injector);
+                    stop_active_macros(&held, &toggles, &runs, &injector);
                 }
                 continue;
             }
@@ -558,25 +604,17 @@ fn daemon(cfg: DaemonConfig, mut profiles: ProfileSet, dry_run: bool) -> Result<
             continue;
         }
 
-        let Some(profile) = profiles.active_profile().cloned() else {
+        let Some(profile) = runtime.active_profile().cloned() else {
             continue;
         };
 
-        for (idx, binding) in profile.bindings.iter().enumerate() {
-            if !sample.matches(&binding.trigger_data) {
-                continue;
-            }
-            // Stable across profile switches, so a release can still find the gate it opened.
-            let key = macro_daemon::config::gate_key(
-                binding.id.as_deref(),
-                idx,
-                binding.trigger_data.hid_code,
-            );
+        for matched in runtime.matching_bindings(&sample) {
+            let idx = matched.index;
+            let binding = matched.binding;
+            let key = matched.gate_key;
 
             if !sample.pressed {
-                if let Some(flag) = held.lock().unwrap().get(&key) {
-                    flag.store(false, Ordering::SeqCst);
-                }
+                release_binding(&held, &runs, &key);
                 continue;
             }
 
@@ -585,7 +623,7 @@ fn daemon(cfg: DaemonConfig, mut profiles: ProfileSet, dry_run: bool) -> Result<
                 let mut lf = last_fire.lock().unwrap();
                 let now = Instant::now();
                 if let Some(prev) = lf.get(&key) {
-                    if now.duration_since(*prev) < Duration::from_millis(cfg.debounce_ms) {
+                    if now.duration_since(*prev) < Duration::from_millis(runtime.cfg.debounce_ms) {
                         continue;
                     }
                 }
@@ -604,12 +642,14 @@ fn daemon(cfg: DaemonConfig, mut profiles: ProfileSet, dry_run: bool) -> Result<
                         continue;
                     };
                     fire(
-                        &cfg,
+                        &runtime.cfg,
                         &keymap,
                         &injector,
                         &inflight,
                         &held,
                         &toggles,
+                        &runs,
+                        &next_run,
                         key,
                         mac.events,
                         binding.playback_options_data,
@@ -641,12 +681,14 @@ fn daemon(cfg: DaemonConfig, mut profiles: ProfileSet, dry_run: bool) -> Result<
                         ..pressed
                     };
                     fire(
-                        &cfg,
+                        &runtime.cfg,
                         &keymap,
                         &injector,
                         &inflight,
                         &held,
                         &toggles,
+                        &runs,
+                        &next_run,
                         key,
                         vec![pressed, release],
                         PlaybackOptions {
@@ -674,20 +716,83 @@ fn daemon(cfg: DaemonConfig, mut profiles: ProfileSet, dry_run: bool) -> Result<
     }
 
     tracing::info!("shutting down");
-    stop_active_macros(&held, &toggles, &injector);
+    stop_active_macros(&held, &toggles, &runs, &injector);
     Ok(())
+}
+
+#[derive(Clone)]
+struct ActiveRun {
+    key: String,
+    gate: Option<Arc<AtomicBool>>,
+    interrupt_on_release: bool,
+    cancel: CancelToken,
+}
+
+type RunRegistry = Arc<Mutex<HashMap<u64, ActiveRun>>>;
+
+fn display_app(app: Option<&std::path::Path>) -> String {
+    app.map(|path| path.display().to_string())
+        .unwrap_or_default()
 }
 
 fn stop_active_macros(
     held: &Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     toggles: &Arc<Mutex<HashMap<String, bool>>>,
+    runs: &RunRegistry,
     injector: &SharedInjector,
 ) {
     for (_, flag) in held.lock().unwrap().drain() {
         flag.store(false, Ordering::SeqCst);
     }
+    let active: Vec<ActiveRun> = {
+        let mut registry = runs.lock().unwrap();
+        registry.drain().map(|(_, run)| run).collect()
+    };
+    for run in &active {
+        if let Some(flag) = &run.gate {
+            flag.store(false, Ordering::SeqCst);
+        }
+        run.cancel.cancel();
+    }
     toggles.lock().unwrap().clear();
     injector.release_all();
+}
+
+fn cancel_runs_for_key(runs: &RunRegistry, key: &str) {
+    let registry = runs.lock().unwrap();
+    for run in registry.values() {
+        if run.key == key && run.gate.is_some() {
+            if let Some(flag) = &run.gate {
+                flag.store(false, Ordering::SeqCst);
+            }
+            run.cancel.cancel();
+        }
+    }
+}
+
+fn release_binding(
+    held: &Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    runs: &RunRegistry,
+    key: &str,
+) {
+    if let Some(flag) = held.lock().unwrap().get(key) {
+        flag.store(false, Ordering::SeqCst);
+    }
+    let registry = runs.lock().unwrap();
+    for run in registry.values() {
+        if run.key == key && run.gate.is_some() {
+            if let Some(flag) = &run.gate {
+                flag.store(false, Ordering::SeqCst);
+            }
+            if run.interrupt_on_release {
+                run.cancel.cancel();
+            }
+        }
+    }
+}
+
+fn remove_own_run(runs: &RunRegistry, run_id: u64) {
+    runs.lock().unwrap().remove(&run_id);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -698,6 +803,8 @@ fn fire(
     inflight: &Arc<AtomicUsize>,
     held: &Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     toggles: &Arc<Mutex<HashMap<String, bool>>>,
+    runs: &RunRegistry,
+    next_run: &Arc<AtomicU64>,
     key: String,
     events: Vec<MacroEvent>,
     opts: PlaybackOptions,
@@ -726,10 +833,11 @@ fn fire(
             let on = *entry;
             tracing::info!(macro = %label, on, "toggleRepeat");
             if !on {
-                // Second press: clear the gate the running loop is watching.
+                // Second press: clear the gate and stop the running loop now.
                 if let Some(flag) = held.lock().unwrap().get(&key) {
                     flag.store(false, Ordering::SeqCst);
                 }
+                cancel_runs_for_key(runs, &key);
                 inflight.fetch_sub(1, Ordering::SeqCst);
                 return;
             }
@@ -739,9 +847,26 @@ fn fire(
         }
     };
 
+    let run_id = next_run.fetch_add(1, Ordering::Relaxed);
+    let cancel = CancelToken::new();
+    let interrupt_on_release = matches!(
+        opts.playback_type,
+        PlaybackType::RepeatWhilePressed | PlaybackType::HoldWhilePressed
+    );
+    runs.lock().unwrap().insert(
+        run_id,
+        ActiveRun {
+            key: key.clone(),
+            gate: gate_flag.clone(),
+            interrupt_on_release,
+            cancel: cancel.clone(),
+        },
+    );
+
     let keymap = keymap.clone();
     let inflight = inflight.clone();
     let held_worker = held.clone();
+    let runs_worker = runs.clone();
     let jitter = Jitter {
         max_ms: cfg.jitter_ms,
     };
@@ -759,7 +884,9 @@ fn fire(
             // Claim ownership per emission, not per run: a looping macro sleeps between
             // events and must not hold the device for its whole lifetime.
             let mut wait = macro_daemon::clock::RealWait;
-            let mut runner = Runner::new(&mut injection, &keymap, &mut wait).with_jitter(jitter);
+            let mut runner = Runner::new(&mut injection, &keymap, &mut wait)
+                .with_jitter(jitter)
+                .with_cancel(cancel);
 
             let worker_gate = gate_flag.clone();
             let mut gate = move |_iteration: u32| -> bool {
@@ -776,16 +903,19 @@ fn fire(
                     injected = stats.injected,
                     skipped = stats.skipped,
                     planned_ms = stats.planned_ms,
+                    cancelled = stats.cancelled,
                     "macro finished"
                 ),
                 Err(e) => tracing::error!(macro = %label_worker, error = %e, "macro failed"),
             }
 
             remove_own_gate(&held_worker, &run_key, worker_gate.as_ref());
+            remove_own_run(&runs_worker, run_id);
             inflight_worker.fetch_sub(1, Ordering::SeqCst);
         });
 
     if let Err(e) = spawn {
+        remove_own_run(runs, run_id);
         inflight.fetch_sub(1, Ordering::SeqCst);
         tracing::error!(macro = %label, error = %e, "could not spawn macro thread");
     }
@@ -830,15 +960,28 @@ mod tests {
         let held: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let toggles: Arc<Mutex<HashMap<String, bool>>> = Arc::new(Mutex::new(HashMap::new()));
+        let runs: RunRegistry = Arc::new(Mutex::new(HashMap::new()));
         let flag = Arc::new(AtomicBool::new(true));
+        let cancel = CancelToken::new();
         held.lock().unwrap().insert("b1".into(), flag.clone());
         toggles.lock().unwrap().insert("b1".into(), true);
+        runs.lock().unwrap().insert(
+            1,
+            ActiveRun {
+                key: "b1".into(),
+                gate: Some(flag.clone()),
+                interrupt_on_release: true,
+                cancel: cancel.clone(),
+            },
+        );
         let injector = SharedInjector::new(Box::new(MockInjector::new()));
 
-        stop_active_macros(&held, &toggles, &injector);
+        stop_active_macros(&held, &toggles, &runs, &injector);
 
         assert!(!flag.load(Ordering::SeqCst), "loop gates must close");
+        assert!(cancel.is_cancelled(), "active runs must be cancelled");
         assert!(held.lock().unwrap().is_empty());
+        assert!(runs.lock().unwrap().is_empty());
         assert!(
             toggles.lock().unwrap().is_empty(),
             "toggleRepeat must reset"
@@ -864,5 +1007,525 @@ mod tests {
 
         remove_own_gate(&held, "b1", Some(&new));
         assert!(held.lock().unwrap().is_empty());
+    }
+
+    use std::collections::BTreeSet;
+    use std::sync::Condvar;
+
+    use macro_daemon::inject::{MockEvent, WheelAxis};
+
+    #[derive(Default)]
+    struct RecordingState {
+        events: Vec<(Instant, MockEvent)>,
+        down_keys: BTreeSet<i32>,
+    }
+
+    #[derive(Clone)]
+    struct ThreadRecorder {
+        state: Arc<Mutex<RecordingState>>,
+        changed: Arc<Condvar>,
+    }
+
+    impl ThreadRecorder {
+        fn new() -> Self {
+            Self {
+                state: Arc::new(Mutex::new(RecordingState::default())),
+                changed: Arc::new(Condvar::new()),
+            }
+        }
+
+        fn events(&self) -> Vec<(Instant, MockEvent)> {
+            self.state.lock().unwrap().events.clone()
+        }
+
+        fn down_keys(&self) -> Vec<i32> {
+            self.state
+                .lock()
+                .unwrap()
+                .down_keys
+                .iter()
+                .copied()
+                .collect()
+        }
+
+        fn wait_for_down(&self, code: i32, timeout: Duration) {
+            let deadline = Instant::now() + timeout;
+            let mut state = self.state.lock().unwrap();
+            while !state.down_keys.contains(&code) {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    panic!("timed out waiting for key {code} down: {:?}", state.events);
+                };
+                let (next, _) = self.changed.wait_timeout(state, remaining).unwrap();
+                state = next;
+            }
+        }
+
+        fn wait_for_up(&self, code: i32, after: Instant, timeout: Duration) {
+            let deadline = Instant::now() + timeout;
+            let mut state = self.state.lock().unwrap();
+            let released = |state: &RecordingState| {
+                state.events.iter().any(|(at, event)| {
+                    *at >= after
+                        && matches!(
+                            event,
+                            MockEvent::Key {
+                                code: event_code,
+                                pressed: false
+                            } if *event_code == code
+                        )
+                })
+            };
+            while !released(&state) {
+                let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                    panic!("timed out waiting for key {code} up: {:?}", state.events);
+                };
+                let (next, _) = self.changed.wait_timeout(state, remaining).unwrap();
+                state = next;
+            }
+        }
+    }
+
+    impl Injector for ThreadRecorder {
+        fn key(&mut self, evdev_code: i32, pressed: bool) -> Result<()> {
+            let at = Instant::now();
+            let mut state = self.state.lock().unwrap();
+            state.events.push((
+                at,
+                MockEvent::Key {
+                    code: evdev_code,
+                    pressed,
+                },
+            ));
+            if pressed {
+                state.down_keys.insert(evdev_code);
+            } else {
+                state.down_keys.remove(&evdev_code);
+            }
+            self.changed.notify_all();
+            Ok(())
+        }
+
+        fn button(&mut self, evdev_code: i32, pressed: bool) -> Result<()> {
+            let at = Instant::now();
+            let mut state = self.state.lock().unwrap();
+            state.events.push((
+                at,
+                MockEvent::Button {
+                    code: evdev_code,
+                    pressed,
+                },
+            ));
+            self.changed.notify_all();
+            Ok(())
+        }
+
+        fn wheel(&mut self, axis: WheelAxis, delta: i32) -> Result<()> {
+            let at = Instant::now();
+            let mut state = self.state.lock().unwrap();
+            state.events.push((at, MockEvent::Wheel { axis, delta }));
+            self.changed.notify_all();
+            Ok(())
+        }
+
+        fn sync(&mut self) -> Result<()> {
+            let at = Instant::now();
+            let mut state = self.state.lock().unwrap();
+            state.events.push((at, MockEvent::Sync));
+            self.changed.notify_all();
+            Ok(())
+        }
+
+        fn describe(&self) -> &str {
+            "thread-recorder"
+        }
+    }
+
+    struct FireFixture {
+        cfg: DaemonConfig,
+        keymap: Arc<Keymap>,
+        injector: Arc<SharedInjector>,
+        inflight: Arc<AtomicUsize>,
+        held: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+        toggles: Arc<Mutex<HashMap<String, bool>>>,
+        runs: RunRegistry,
+        next_run: Arc<AtomicU64>,
+        recorder: ThreadRecorder,
+    }
+
+    impl FireFixture {
+        fn new() -> Self {
+            let recorder = ThreadRecorder::new();
+            let injector = Arc::new(SharedInjector::new(Box::new(recorder.clone())));
+            Self {
+                cfg: DaemonConfig::default(),
+                keymap: Arc::new(Keymap::load_embedded().unwrap()),
+                injector,
+                inflight: Arc::new(AtomicUsize::new(0)),
+                held: Arc::new(Mutex::new(HashMap::new())),
+                toggles: Arc::new(Mutex::new(HashMap::new())),
+                runs: Arc::new(Mutex::new(HashMap::new())),
+                next_run: Arc::new(AtomicU64::new(1)),
+                recorder,
+            }
+        }
+
+        fn fire(&self, key: &str, events: Vec<MacroEvent>, opts: PlaybackOptions, label: &str) {
+            fire(
+                &self.cfg,
+                &self.keymap,
+                &self.injector,
+                &self.inflight,
+                &self.held,
+                &self.toggles,
+                &self.runs,
+                &self.next_run,
+                key.to_string(),
+                events,
+                opts,
+                label.to_string(),
+            );
+        }
+
+        fn wait_for_idle(&self, timeout: Duration) -> Instant {
+            let deadline = Instant::now() + timeout;
+            while self.inflight.load(Ordering::SeqCst) != 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "worker did not exit within {timeout:?}; inflight={} held={:?} runs={}",
+                    self.inflight.load(Ordering::SeqCst),
+                    self.held.lock().unwrap().keys().collect::<Vec<_>>(),
+                    self.runs.lock().unwrap().len()
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
+            Instant::now()
+        }
+    }
+
+    fn key_a_wait_events() -> Vec<MacroEvent> {
+        vec![
+            MacroEvent::key(4, true),
+            MacroEvent::delay(2000),
+            MacroEvent::key(4, false),
+        ]
+    }
+
+    #[test]
+    fn stop_active_macros_stops_play_once_during_wait_before_worker_exit() {
+        let fixture = FireFixture::new();
+        fixture.fire(
+            "b-play",
+            key_a_wait_events(),
+            PlaybackOptions {
+                playback_type: PlaybackType::PlayOnce,
+                ..Default::default()
+            },
+            "play-once",
+        );
+        fixture.recorder.wait_for_down(30, Duration::from_secs(2));
+        thread::sleep(Duration::from_millis(20));
+        let cancel_at = Instant::now();
+        stop_active_macros(
+            &fixture.held,
+            &fixture.toggles,
+            &fixture.runs,
+            &fixture.injector,
+        );
+        let stop_returned = Instant::now();
+        fixture
+            .recorder
+            .wait_for_up(30, cancel_at, Duration::from_millis(100));
+        let release_at = fixture
+            .recorder
+            .events()
+            .into_iter()
+            .find_map(|(at, event)| {
+                (at >= cancel_at
+                    && matches!(
+                        event,
+                        MockEvent::Key {
+                            code: 30,
+                            pressed: false
+                        }
+                    ))
+                .then_some(at)
+            })
+            .expect("release event present");
+        assert!(
+            release_at <= stop_returned + Duration::from_millis(5),
+            "stop barrier releases synchronously: release {release_at:?} vs barrier return {stop_returned:?}"
+        );
+        assert!(fixture.recorder.down_keys().is_empty());
+        assert!(fixture.held.lock().unwrap().is_empty());
+        assert!(fixture.runs.lock().unwrap().is_empty());
+
+        let exit_at = fixture.wait_for_idle(Duration::from_millis(500));
+        assert!(
+            exit_at >= release_at,
+            "worker exit ({exit_at:?}) is separate from release ({release_at:?})"
+        );
+        let after: Vec<_> = fixture
+            .recorder
+            .events()
+            .into_iter()
+            .filter(|(at, _)| *at > cancel_at)
+            .filter_map(|(_, event)| match event {
+                MockEvent::Key { .. } | MockEvent::Button { .. } | MockEvent::Wheel { .. } => {
+                    Some(event)
+                }
+                MockEvent::Sync => None,
+            })
+            .collect();
+        assert_eq!(
+            after,
+            vec![MockEvent::Key {
+                code: 30,
+                pressed: false
+            }],
+            "a stopped playOnce run emits no new presses"
+        );
+    }
+
+    #[test]
+    fn stop_active_macros_stops_loop_mode_during_wait_without_later_press() {
+        let fixture = FireFixture::new();
+        let events = vec![
+            MacroEvent::key(4, true),
+            MacroEvent::delay(2000),
+            MacroEvent::key(4, false),
+            MacroEvent::key(5, true),
+            MacroEvent::key(5, false),
+        ];
+        fixture.fire(
+            "b-loop",
+            events,
+            PlaybackOptions {
+                playback_type: PlaybackType::RepeatWhilePressed,
+                num_repeat: 1,
+                repeat_delay: 0,
+                direction: 1,
+            },
+            "while-held",
+        );
+        fixture.recorder.wait_for_down(30, Duration::from_secs(2));
+        thread::sleep(Duration::from_millis(20));
+        let cancel_at = Instant::now();
+        stop_active_macros(
+            &fixture.held,
+            &fixture.toggles,
+            &fixture.runs,
+            &fixture.injector,
+        );
+        fixture
+            .recorder
+            .wait_for_up(30, cancel_at, Duration::from_millis(100));
+        fixture.wait_for_idle(Duration::from_millis(500));
+        assert!(fixture.recorder.down_keys().is_empty());
+        assert!(
+            fixture
+                .recorder
+                .events()
+                .iter()
+                .all(|(_, event)| !matches!(event, MockEvent::Key { code: 48, .. })),
+            "the rest of the macro must never run after a stop"
+        );
+    }
+
+    #[test]
+    fn toggle_repeat_second_press_stops_running_loop() {
+        let fixture = FireFixture::new();
+        let opts = PlaybackOptions {
+            playback_type: PlaybackType::ToggleRepeat,
+            num_repeat: 1,
+            repeat_delay: 0,
+            direction: 1,
+        };
+        fixture.fire("b-toggle", key_a_wait_events(), opts, "toggle");
+        fixture.recorder.wait_for_down(30, Duration::from_secs(2));
+        thread::sleep(Duration::from_millis(20));
+        let off_at = Instant::now();
+        fixture.fire("b-toggle", key_a_wait_events(), opts, "toggle");
+        fixture
+            .recorder
+            .wait_for_up(30, off_at, Duration::from_millis(100));
+        fixture.wait_for_idle(Duration::from_millis(500));
+        assert!(fixture.recorder.down_keys().is_empty());
+        assert_eq!(
+            fixture.toggles.lock().unwrap().get("b-toggle"),
+            Some(&false)
+        );
+        assert!(fixture.held.lock().unwrap().is_empty());
+        assert!(fixture.runs.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn stale_worker_only_removes_its_own_run() {
+        let runs: RunRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let keep = CancelToken::new();
+        runs.lock().unwrap().insert(
+            1,
+            ActiveRun {
+                key: "b1".into(),
+                gate: None,
+                interrupt_on_release: false,
+                cancel: CancelToken::new(),
+            },
+        );
+        runs.lock().unwrap().insert(
+            2,
+            ActiveRun {
+                key: "b1".into(),
+                gate: None,
+                interrupt_on_release: false,
+                cancel: keep.clone(),
+            },
+        );
+        remove_own_run(&runs, 1);
+        let registry = runs.lock().unwrap();
+        assert!(!registry.contains_key(&1));
+        assert!(registry.contains_key(&2));
+        assert!(!keep.is_cancelled());
+    }
+
+    #[test]
+    fn release_binding_stops_looping_run_but_not_fixed_run() {
+        let fixture = FireFixture::new();
+        fixture.fire(
+            "b-loop",
+            key_a_wait_events(),
+            PlaybackOptions {
+                playback_type: PlaybackType::RepeatWhilePressed,
+                num_repeat: 1,
+                repeat_delay: 0,
+                direction: 1,
+            },
+            "loop",
+        );
+        fixture.recorder.wait_for_down(30, Duration::from_secs(2));
+        thread::sleep(Duration::from_millis(20));
+        let release_at = Instant::now();
+        release_binding(&fixture.held, &fixture.runs, "b-loop");
+        fixture
+            .recorder
+            .wait_for_up(30, release_at, Duration::from_millis(100));
+        fixture.wait_for_idle(Duration::from_millis(500));
+        assert!(fixture.recorder.down_keys().is_empty());
+
+        let fixture = FireFixture::new();
+        fixture.fire(
+            "b-fixed",
+            key_a_wait_events(),
+            PlaybackOptions {
+                playback_type: PlaybackType::PlayOnce,
+                ..Default::default()
+            },
+            "fixed",
+        );
+        fixture.recorder.wait_for_down(30, Duration::from_secs(2));
+        thread::sleep(Duration::from_millis(20));
+        release_binding(&fixture.held, &fixture.runs, "b-fixed");
+        thread::sleep(Duration::from_millis(30));
+        assert_eq!(
+            fixture.recorder.down_keys(),
+            vec![30],
+            "releasing a trigger must not cancel a fixed-count run"
+        );
+        assert_eq!(fixture.runs.lock().unwrap().len(), 1);
+        stop_active_macros(
+            &fixture.held,
+            &fixture.toggles,
+            &fixture.runs,
+            &fixture.injector,
+        );
+        fixture.wait_for_idle(Duration::from_millis(500));
+        assert!(fixture.recorder.down_keys().is_empty());
+    }
+
+    #[test]
+    fn releasing_toggle_repeat_trigger_finishes_current_pass_before_stopping() {
+        let fixture = FireFixture::new();
+        let events = vec![
+            MacroEvent::key(4, true),
+            MacroEvent::delay(200),
+            MacroEvent::key(4, false),
+        ];
+        fixture.fire(
+            "b-toggle-release",
+            events,
+            PlaybackOptions {
+                playback_type: PlaybackType::ToggleRepeat,
+                num_repeat: 1,
+                repeat_delay: 0,
+                direction: 1,
+            },
+            "toggle-release",
+        );
+        fixture.recorder.wait_for_down(30, Duration::from_secs(2));
+        thread::sleep(Duration::from_millis(20));
+        release_binding(&fixture.held, &fixture.runs, "b-toggle-release");
+        thread::sleep(Duration::from_millis(30));
+        assert_eq!(
+            fixture.recorder.down_keys(),
+            vec![30],
+            "releasing a toggleRepeat trigger must not cut the active pass short"
+        );
+        assert_eq!(fixture.inflight.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            fixture.toggles.lock().unwrap().get("b-toggle-release"),
+            Some(&true),
+            "release leaves the toggle on for the next press"
+        );
+        fixture
+            .recorder
+            .wait_for_up(30, Instant::now(), Duration::from_millis(300));
+        fixture.wait_for_idle(Duration::from_millis(500));
+        assert!(fixture.recorder.down_keys().is_empty());
+    }
+
+    #[test]
+    fn cancel_runs_for_key_only_stops_looping_runs() {
+        let runs: RunRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let loop_flag = Arc::new(AtomicBool::new(true));
+        let loop_cancel = CancelToken::new();
+        let fixed_cancel = CancelToken::new();
+        let other_cancel = CancelToken::new();
+        runs.lock().unwrap().insert(
+            1,
+            ActiveRun {
+                key: "b1".into(),
+                gate: Some(loop_flag.clone()),
+                interrupt_on_release: true,
+                cancel: loop_cancel.clone(),
+            },
+        );
+        runs.lock().unwrap().insert(
+            2,
+            ActiveRun {
+                key: "b1".into(),
+                gate: None,
+                interrupt_on_release: false,
+                cancel: fixed_cancel.clone(),
+            },
+        );
+        runs.lock().unwrap().insert(
+            3,
+            ActiveRun {
+                key: "b2".into(),
+                gate: Some(Arc::new(AtomicBool::new(true))),
+                interrupt_on_release: false,
+                cancel: other_cancel.clone(),
+            },
+        );
+
+        cancel_runs_for_key(&runs, "b1");
+
+        assert!(!loop_flag.load(Ordering::SeqCst));
+        assert!(loop_cancel.is_cancelled(), "looping run stops on release");
+        assert!(
+            !fixed_cancel.is_cancelled(),
+            "releasing a trigger must not stop a fixed-count run"
+        );
+        assert!(!other_cancel.is_cancelled(), "other bindings keep running");
+        assert_eq!(runs.lock().unwrap().len(), 3);
     }
 }

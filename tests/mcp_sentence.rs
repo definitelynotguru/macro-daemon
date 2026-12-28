@@ -110,6 +110,7 @@ fn sentence_authors_a_numpad4_hold_of_e_through_stdio() {
         [
             "resolve_key",
             "bind_hold",
+            "bind_sequence",
             "validate",
             "hold_proof",
             "saved_hold_proof"
