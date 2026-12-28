@@ -588,6 +588,45 @@ fn sequence_hold_and_multi_key_chord_validate_trace_and_reload() {
 }
 
 #[test]
+fn sequence_accepts_exact_step_and_delay_limits() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rpc = Rpc::spawn();
+    let mut steps: Vec<Value> = (0..29)
+        .map(|_| json!({"key": "A", "action": "tap"}))
+        .collect();
+    steps.push(json!({"key": "E", "action": "down"}));
+    steps.push(json!({"delay_ms": 60000}));
+    steps.push(json!({"key": "E", "action": "up"}));
+    assert_eq!(steps.len(), 32);
+
+    let written = rpc.tool_json(
+        "bind_sequence",
+        json!({
+            "profiles_dir": dir.path().display().to_string(),
+            "profile": "limits",
+            "trigger": "F6",
+            "steps": steps
+        }),
+    );
+    assert_eq!(written["written"], true);
+    assert_eq!(written["event_count"], 61);
+    assert_eq!(written["total_delay_ms"], 60000);
+    let events = written["new_events"].as_array().unwrap();
+    assert_eq!(events.len(), 61);
+    assert_eq!(events[58]["code"], 8);
+    assert_eq!(events[58]["extraData"], 1);
+    assert_eq!(events[59]["type"], 4);
+    assert_eq!(events[59]["extraData"], 60000);
+    assert_eq!(events[60]["code"], 8);
+    assert_eq!(events[60]["extraData"], 0);
+    let validated = rpc.tool_json(
+        "validate",
+        json!({"profiles_dir": dir.path().display().to_string()}),
+    );
+    assert_eq!(validated["ok"], true, "{validated}");
+}
+
+#[test]
 fn invalid_and_unbalanced_sequences_never_write() {
     let dir = tempfile::tempdir().unwrap();
     copy_default(dir.path());
