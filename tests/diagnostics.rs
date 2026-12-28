@@ -816,3 +816,72 @@ fn new_run_cleanup_release_after_failed_barrier_clears_held_key() {
     assert_eq!(observation.events_total, 2);
     assert!(monitor.snapshot().held_inputs.is_empty());
 }
+
+
+#[test]
+fn stale_cleanup_from_stopping_run_cannot_drop_failed_shared_hold() {
+    let monitor = RunMonitor::new();
+    let now = Instant::now();
+    let first = monitor.start_run(run_meta("first", PlaybackType::PlayOnce, 0));
+    let second = monitor.start_run(run_meta("second", PlaybackType::PlayOnce, 0));
+    first.begin_iteration(1);
+    second.begin_iteration(1);
+    for tracker in [&first, &second] {
+        tracker.record_event(
+            1,
+            0,
+            0,
+            now,
+            InputAction::Key {
+                evdev: 18,
+                pressed: true,
+            },
+        );
+    }
+    monitor.settle_held(&[HeldInput::Key { evdev: 18 }]);
+
+    first.record_cleanup_release(1, now, HeldInput::Key { evdev: 18 });
+    let live = monitor.snapshot();
+    assert!(live.active_runs.is_empty(), "{live:?}");
+    assert_eq!(live.held_inputs.len(), 1, "{live:?}");
+    assert_eq!(live.held_inputs[0].input, HeldInput::Key { evdev: 18 });
+    assert!(live.held_inputs[0].intentional);
+
+    let second_observation = second
+        .finish(
+            RunFinish {
+                iterations: 1,
+                injected: 1,
+                skipped: 0,
+                cancelled: true,
+            },
+            None,
+        )
+        .expect("second finishes");
+    assert_eq!(
+        second_observation.held_at_end,
+        vec![HeldInput::Key { evdev: 18 }]
+    );
+    let first_observation = first
+        .finish(
+            RunFinish {
+                iterations: 1,
+                injected: 1,
+                skipped: 0,
+                cancelled: true,
+            },
+            None,
+        )
+        .expect("first finishes");
+    assert_eq!(
+        first_observation.held_at_end,
+        vec![HeldInput::Key { evdev: 18 }]
+    );
+    assert_eq!(first_observation.events_total, 1);
+    assert_eq!(second_observation.events_total, 1);
+
+    let after = monitor.snapshot();
+    assert_eq!(after.held_inputs.len(), 1, "{after:?}");
+    assert_eq!(after.held_inputs[0].input, HeldInput::Key { evdev: 18 });
+    assert!(after.held_inputs[0].intentional);
+}
