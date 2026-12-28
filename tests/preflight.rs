@@ -549,3 +549,119 @@ fn mcp_validate_and_bind_hold_use_shared_preflight() {
     assert_eq!(existing.os_macro_type, "none");
     assert!(existing.is_passthrough);
 }
+
+#[test]
+fn focus_readiness_does_not_gate_daemon_start() {
+    use macro_daemon::readiness::{Component, Readiness};
+    let ready = Readiness {
+        uinput: Component::ready("ok"),
+        triggers: Component::ready("ok"),
+        focus: Component::not_ready("no probe"),
+    };
+    assert!(ready.daemon_can_start());
+    let no_uinput = Readiness {
+        uinput: Component::not_ready("missing"),
+        triggers: Component::ready("ok"),
+        focus: Component::ready("ok"),
+    };
+    assert!(!no_uinput.daemon_can_start());
+    let no_triggers = Readiness {
+        uinput: Component::ready("ok"),
+        triggers: Component::not_ready("none"),
+        focus: Component::ready("ok"),
+    };
+    assert!(!no_triggers.daemon_can_start());
+}
+
+#[test]
+fn doctor_reports_config_fail_when_profile_is_invalid() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut chord = base_profile();
+    chord["bindings"][0]["chord"] = json!({"keys": [224, 25]});
+    let case = write_case(&tmp.path().join("bad"), &chord, &base_daemon());
+    let out = daemon_cmd(&case, &["--doctor"]);
+    assert!(!out.status.success());
+    let text = stdout(&out);
+    assert!(text.contains("config: FAIL"), "{text}");
+    assert!(text.contains("bindings[0].chord"), "{text}");
+}
+
+#[test]
+fn bind_hold_previews_and_repairs_dangling_target_without_weakening_neighbours() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut dangling = base_profile();
+    dangling["macros"] = json!([]);
+    let case = write_case(&tmp.path().join("dangling"), &dangling, &base_daemon());
+    let profiles = case.join("profiles");
+    let path = profiles.join("default.json");
+    let before = std::fs::read(&path).unwrap();
+
+    let preview = mcp_call(
+        "bind_hold",
+        json!({
+            "profiles_dir": profiles.display().to_string(),
+            "profile": "default",
+            "trigger": "Numpad 4",
+            "hold_key": "E",
+            "hold_ms": 400,
+            "replace": true,
+            "preview": true
+        }),
+    );
+    assert_eq!(preview["isError"], false, "{}", tool_text(&preview));
+    let body: Value = serde_json::from_str(&tool_text(&preview)).unwrap();
+    assert_eq!(body["preview"], true, "{body}");
+    assert_eq!(body["written"], false, "{body}");
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        before,
+        "preview leaves file byte-identical"
+    );
+
+    let written = mcp_call(
+        "bind_hold",
+        json!({
+            "profiles_dir": profiles.display().to_string(),
+            "profile": "default",
+            "trigger": "Numpad 4",
+            "hold_key": "E",
+            "hold_ms": 400,
+            "replace": true
+        }),
+    );
+    assert_eq!(written["isError"], false, "{}", tool_text(&written));
+    let repaired = preflight::parse_profile(&std::fs::read_to_string(&path).unwrap())
+        .expect("repaired profile validates");
+    assert!(repaired.macros.iter().any(|m| m.id == "hold-KEY_KP4"));
+    assert!(repaired
+        .bindings
+        .iter()
+        .any(|b| b.id.as_deref() == Some("trig-KEY_KP4")));
+
+    let broken = write_case(
+        &tmp.path().join("broken-neighbour"),
+        &dangling,
+        &base_daemon(),
+    );
+    let bytes = std::fs::read(broken.join("profiles/default.json")).unwrap();
+    std::fs::write(broken.join("profiles/neighbour.json"), "{ not json").unwrap();
+    let rejected = mcp_call(
+        "bind_hold",
+        json!({
+            "profiles_dir": broken.join("profiles").display().to_string(),
+            "profile": "default",
+            "trigger": "Numpad 4",
+            "hold_key": "E",
+            "hold_ms": 400,
+            "replace": true
+        }),
+    );
+    assert_eq!(rejected["isError"], true, "{rejected}");
+    let text = tool_text(&rejected);
+    assert!(text.contains("neighbour.json"), "{text}");
+    assert_eq!(
+        std::fs::read(broken.join("profiles/default.json")).unwrap(),
+        bytes,
+        "a rejected write leaves every profile byte-identical"
+    );
+}

@@ -102,7 +102,7 @@ impl Injector for UinputInjector {
 
 /// Readiness probe for `/dev/uinput` without creating a device.
 pub fn check_uinput() -> std::result::Result<(), String> {
-    preflight_uinput().map_err(|err| err.to_string())
+    preflight_uinput().map_err(|err| format!("{err:#}"))
 }
 
 fn preflight_uinput() -> Result<()> {

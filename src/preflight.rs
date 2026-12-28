@@ -299,6 +299,14 @@ pub fn parse_profile(text: &str) -> Result<ProfileFile> {
 /// Like [`parse_profile`], filling an empty `profile.name` from the file stem or target name
 /// before validation so callers that key profiles by file share the same fallback.
 pub fn parse_profile_named(text: &str, fallback_name: Option<&str>) -> Result<ProfileFile> {
+    let file = parse_profile_shape(text, fallback_name)?;
+    validate_profile(&file)?;
+    Ok(file)
+}
+
+/// Parse a profile's fields without reference checks. An explicit update parses its target with
+/// this so the update can repair dangling references; the caller must validate the result.
+pub fn parse_profile_shape(text: &str, fallback_name: Option<&str>) -> Result<ProfileFile> {
     let value: Value = serde_json::from_str(text)?;
     let findings = check_profile_value(&value);
     if !findings.is_empty() {
@@ -310,7 +318,6 @@ pub fn parse_profile_named(text: &str, fallback_name: Option<&str>) -> Result<Pr
             file.profile.name = name.to_string();
         }
     }
-    validate_profile(&file)?;
     Ok(file)
 }
 

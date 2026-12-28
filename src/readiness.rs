@@ -1,6 +1,5 @@
 //! Hardware readiness. Kept separate from configuration validity so a valid profile set still
 //! validates on a machine with no `/dev/uinput` or input devices.
-use crate::apprule::detect_active_app;
 use crate::config::DaemonConfig;
 use crate::inject;
 use crate::trigger;
@@ -96,12 +95,28 @@ fn check_triggers(cfg: &DaemonConfig) -> Component {
 }
 
 fn check_focus() -> Component {
-    match detect_active_app() {
-        Some(app) => Component::ready(format!("focus probe active: {}", app.display())),
+    const PROBES: [&str; 4] = ["hyprctl", "swaymsg", "xdotool", "xprop"];
+    match PROBES.into_iter().find(|probe| on_path(probe)) {
+        Some(probe) => Component::ready(format!("{probe} found on PATH")),
         None => Component::not_ready(
             "no focus probe available (hyprctl / swaymsg / xdotool / xprop); per-application rules stay on the current profile",
         ),
     }
+}
+
+fn on_path(program: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(paths) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&paths).any(|dir| {
+        let candidate = dir.join(program);
+        candidate.is_file()
+            && candidate
+                .metadata()
+                .map(|meta| meta.permissions().mode() & 0o111 != 0)
+                .unwrap_or(false)
+    })
 }
 
 fn flatten(text: &str) -> String {

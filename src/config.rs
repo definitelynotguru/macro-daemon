@@ -628,6 +628,17 @@ fn read_profile(path: &std::path::Path) -> Result<ProfileFile> {
         .with_context(|| format!("parsing profile {}", path.display()))
 }
 
+fn read_profile_shape(path: &std::path::Path) -> Result<ProfileFile> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("reading profile {}", path.display()))?;
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("unnamed");
+    crate::preflight::parse_profile_shape(&text, Some(stem))
+        .with_context(|| format!("parsing profile {}", path.display()))
+}
+
 fn same_path(a: &std::path::Path, b: &std::path::Path) -> bool {
     a == b
         || matches!(
@@ -638,7 +649,7 @@ fn same_path(a: &std::path::Path, b: &std::path::Path) -> bool {
 
 impl ProfileSet {
     pub fn load_dir(dir: &std::path::Path) -> Result<Self> {
-        let (profiles, _) = Self::read_dir(dir)?;
+        let (profiles, _) = Self::read_dir(dir, None)?;
         if profiles.is_empty() {
             bail!("no profiles found in {}", dir.display());
         }
@@ -649,9 +660,11 @@ impl ProfileSet {
     }
 
     /// Load every profile in `dir`, sorted by path so duplicate-name errors name the same
-    /// pair on every run.
+    /// pair on every run. A `shape_only` path is parsed without semantic reference checks so an
+    /// explicit update can repair it; its caller validates the proposed replacement.
     fn read_dir(
         dir: &std::path::Path,
+        shape_only: Option<&std::path::Path>,
     ) -> Result<(BTreeMap<String, ProfileFile>, BTreeMap<String, PathBuf>)> {
         let mut paths = Vec::new();
         for entry in std::fs::read_dir(dir)
@@ -666,7 +679,10 @@ impl ProfileSet {
         let mut profiles = BTreeMap::new();
         let mut sources: BTreeMap<String, PathBuf> = BTreeMap::new();
         for path in paths {
-            let prof = read_profile(&path)?;
+            let prof = match shape_only {
+                Some(target) if same_path(target, &path) => read_profile_shape(&path)?,
+                _ => read_profile(&path)?,
+            };
             let name = prof.profile.name.clone();
             if let Some(first) = sources.get(&name) {
                 let (a, b) = if first <= &path {
@@ -692,7 +708,16 @@ impl ProfileSet {
         if !dir.exists() {
             return Ok(());
         }
-        Self::read_dir(dir).map(|_| ())
+        Self::read_dir(dir, None).map(|_| ())
+    }
+
+    /// Like [`ProfileSet::validate_existing`], but the target file is parsed for fields only so
+    /// an update can repair its dangling references. Every other profile is fully validated.
+    pub fn validate_existing_except(dir: &std::path::Path, target: &std::path::Path) -> Result<()> {
+        if !dir.exists() {
+            return Ok(());
+        }
+        Self::read_dir(dir, Some(target)).map(|_| ())
     }
 
     /// Validate `dir` as it would look with `file` written at `target`. Rejects a broken
@@ -707,7 +732,7 @@ impl ProfileSet {
         if !dir.exists() {
             return Ok(());
         }
-        let (_, sources) = Self::read_dir(dir)?;
+        let (_, sources) = Self::read_dir(dir, Some(target))?;
         if let Some(source) = sources.get(&file.profile.name) {
             if !same_path(source, target) {
                 let (a, b): (&std::path::Path, &std::path::Path) = if source.as_path() <= target {
