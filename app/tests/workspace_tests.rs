@@ -205,6 +205,8 @@ fn new_draft_stays_out_of_profile_until_complete() {
             .find(|b| b.macro_id.as_deref() == Some(id.as_str()))
             .unwrap()
             .trigger_data
+            .as_key()
+            .unwrap()
             .hid_code,
         92
     );
@@ -244,7 +246,11 @@ fn draft_with_events_needs_trigger_and_does_not_save() {
         .iter()
         .find(|b| b.macro_id.as_deref() == Some(id.as_str()))
         .unwrap();
-    assert_eq!(binding.trigger_data.hid_code, 33, "top-row 4, not Keypad 4");
+    assert_eq!(
+        binding.trigger_data.as_key().unwrap().hid_code,
+        33,
+        "top-row 4, not Keypad 4"
+    );
 }
 
 #[test]
@@ -334,15 +340,25 @@ fn human_trigger_names_and_direction() {
     let press = TriggerData::key(62);
     assert_eq!(human_trigger(&press, &keymap), "F5 (press)");
     let mut release = press;
-    release.direction = -1;
+    release.as_key_mut().unwrap().direction = -1;
     assert_eq!(human_trigger(&release, &keymap), "F5 (release)");
-    let unknown = TriggerData {
+    let unknown = TriggerData::Key(macro_daemon::config::TriggerKey {
         hid_code: 234,
         page: 1,
         trigger_type: 2,
         direction: 1,
-    };
+    });
     assert_eq!(human_trigger(&unknown, &keymap), "usage(1,234) (press)");
+    let chord: TriggerData = serde_json::from_str(
+        r#"{"kind":"chord","keys":[{"hidCode":224,"page":1,"type":2},{"hidCode":25,"page":1,"type":2}],"timeout_ms":50}"#,
+    )
+    .unwrap();
+    assert_eq!(human_trigger(&chord, &keymap), "Left Ctrl + V (chord 50ms)");
+    let tap_hold: TriggerData = serde_json::from_str(
+        r#"{"kind":"tap_hold","hidCode":57,"page":1,"type":2,"tapping_term_ms":400,"tap":{"hidCode":41,"page":1,"type":2},"hold":{"hidCode":224,"page":1,"type":2}}"#,
+    )
+    .unwrap();
+    assert_eq!(human_trigger(&tap_hold, &keymap), "Caps Lock (tap-hold 400ms)");
     assert_eq!(direction_label(1), "forward");
     assert_eq!(direction_label(-1), "reverse");
     assert_eq!(key_name(1, 224, &keymap), "Left Ctrl");
@@ -485,7 +501,9 @@ fn no_op_mutations_do_not_mark_dirty() {
     assert!(!ws.dirty());
 
     ws.set_playback("missing-macro", |p| p.num_repeat = 9);
-    ws.set_trigger("missing-macro", |t| t.hid_code = 99);
+    ws.set_trigger("missing-macro", |t| {
+        t.as_key_mut().unwrap().hid_code = 99;
+    });
     ws.update_event("m-1", 99, |e| e.extra_data = 1);
     ws.update_event("missing-macro", 0, |e| e.extra_data = 1);
     ws.delete_macro("missing-macro");
@@ -665,7 +683,7 @@ fn unknown_behavior_field_is_rejected_on_load_and_validate() {
     };
     assert!(text.contains("bindings[0].chord"), "{text}");
     assert!(
-        text.contains("multi-key chords are not implemented"),
+        text.contains("move multi-key chords under trigger_data"),
         "{text}"
     );
 
@@ -1205,12 +1223,7 @@ fn trigger_picker_updates_existing_binding_and_noop_stays_clean() {
     let binding = ws.selected_binding().unwrap();
     assert_eq!(
         binding.trigger_data,
-        TriggerData {
-            hid_code: 92,
-            page: 1,
-            trigger_type: 2,
-            direction: 1,
-        }
+        TriggerData::key(92)
     );
     assert!(status_text(&ws).contains("Keypad 4 (press)"));
     ws.save_open_profile().unwrap();
@@ -1224,6 +1237,8 @@ fn trigger_picker_updates_existing_binding_and_noop_stays_clean() {
         .unwrap()
         .bindings[0]
             .trigger_data
+            .as_key()
+            .unwrap()
             .hid_code,
         92
     );
@@ -1464,7 +1479,11 @@ fn trigger_picker_resets_direction_when_reassigning_a_binding() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("profiles");
     let mut file = sample_file();
-    file.bindings[0].trigger_data.direction = -1;
+    file.bindings[0]
+        .trigger_data
+        .as_key_mut()
+        .unwrap()
+        .direction = -1;
     write_profile(&dir, "sample.json", &file);
     let mut ws = Workspace::new();
     ws.load_dir(&dir);
@@ -1474,7 +1493,7 @@ fn trigger_picker_resets_direction_when_reassigning_a_binding() {
     assert!(ws.choose_trigger(92));
     let binding = ws.selected_binding().unwrap();
     assert_eq!(binding.trigger_data, TriggerData::key(92));
-    assert_eq!(binding.trigger_data.direction, 1);
+    assert_eq!(binding.trigger_data.as_key().unwrap().direction, 1);
     assert!(status_text(&ws).contains("Keypad 4 (press)"));
 }
 
@@ -1546,7 +1565,7 @@ fn unknown_trigger_or_event_usage_is_rejected() {
     ws.select_macro("m-1");
 
     assert!(!ws.choose_trigger(0), "zero usage is not a real trigger");
-    assert_eq!(ws.selected_binding().unwrap().trigger_data.hid_code, 62);
+    assert_eq!(ws.selected_binding().unwrap().trigger_data.as_key().unwrap().hid_code, 62);
     assert!(!ws.dirty());
     assert!(matches!(ws.status, Status::Error(_)));
 
@@ -1620,18 +1639,18 @@ fn trigger_picker_only_mutates_the_displayed_custom_action_binding() {
     ws.load_dir(&dir);
     ws.select_profile("sample.json");
     ws.select_macro("m-1");
-    assert_eq!(ws.selected_binding().unwrap().trigger_data.hid_code, 62);
+    assert_eq!(ws.selected_binding().unwrap().trigger_data.as_key().unwrap().hid_code, 62);
 
     assert!(ws.choose_trigger(92));
     let bindings = &ws.open().unwrap().file.bindings;
-    assert_eq!(bindings[0].trigger_data.hid_code, 30, "transparent binding is untouched");
-    assert_eq!(bindings[1].trigger_data.hid_code, 92, "customAction binding updates");
-    assert_eq!(ws.selected_binding().unwrap().trigger_data.hid_code, 92);
+    assert_eq!(bindings[0].trigger_data.as_key().unwrap().hid_code, 30, "transparent binding is untouched");
+    assert_eq!(bindings[1].trigger_data.as_key().unwrap().hid_code, 92, "customAction binding updates");
+    assert_eq!(ws.selected_binding().unwrap().trigger_data.as_key().unwrap().hid_code, 92);
     ws.save_open_profile().unwrap();
     let saved: ProfileFile =
         serde_json::from_str(&std::fs::read_to_string(dir.join("sample.json")).unwrap()).unwrap();
-    assert_eq!(saved.bindings[0].trigger_data.hid_code, 30);
-    assert_eq!(saved.bindings[1].trigger_data.hid_code, 92);
+    assert_eq!(saved.bindings[0].trigger_data.as_key().unwrap().hid_code, 30);
+    assert_eq!(saved.bindings[1].trigger_data.as_key().unwrap().hid_code, 92);
 }
 
 fn external_add_hold(dir: &Path, file_name: &str, trigger_hid: u16, macro_id: &str) {
@@ -2121,4 +2140,117 @@ fn save_breaks_a_stale_profile_lock() {
         serde_json::from_str(&std::fs::read_to_string(dir.join("sample.json")).unwrap()).unwrap();
     assert_eq!(saved.macro_by_id("m-1").unwrap().events[2].extra_data, 250);
     assert!(!lock_path.exists());
+}
+
+#[test]
+fn tap_hold_target_macro_displays_trigger_and_blocks_trigger_replacement() {
+    let mut file = sample_file();
+    file.macros.push(Macro {
+        id: "m-target".to_string(),
+        name: "target".to_string(),
+        events: vec![MacroEvent::key(41, true), MacroEvent::key(41, false)],
+        recording_options: None,
+        cloud_last_updated_at: String::new(),
+        is_deleted: 0,
+        is_new: 0,
+    });
+    file.bindings[0] = Binding {
+        binding_type: binding_types::CUSTOM_ACTION.to_string(),
+        id: Some("b-caps".to_string()),
+        config_id: None,
+        macro_id: None,
+        trigger_data: serde_json::from_str(
+            r#"{"kind":"tap_hold","hidCode":57,"page":1,"type":2,"tapping_term_ms":400,"tap":{"macro_id":"m-target"},"hold":{"hidCode":224,"page":1,"type":2}}"#,
+        )
+        .unwrap(),
+        playback_options_data: PlaybackOptions::default(),
+        os_macro_type: String::new(),
+        transparent_macro_data: None,
+        is_passthrough: false,
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("profiles");
+    write_profile(&dir, "sample.json", &file);
+    let mut ws = Workspace::new();
+    ws.load_dir(&dir);
+    ws.select_profile("sample.json");
+    ws.select_macro("m-target");
+
+    assert!(ws.selected_binding().is_some());
+    assert_eq!(
+        human_trigger(&ws.selected_trigger().unwrap(), &ws.keymap),
+        "Caps Lock (tap-hold 400ms)"
+    );
+    assert!(!ws.begin_picker(PickerKind::Trigger));
+    assert!(status_text(&ws).contains("not editable"));
+    assert!(!ws.choose_trigger(92));
+    assert!(status_text(&ws).contains("not editable"));
+    assert!(matches!(
+        ws.selected_trigger().unwrap(),
+        TriggerData::TapHold(_)
+    ));
+    assert!(!ws.dirty());
+
+    ws.set_direction("m-target", -1);
+    assert!(matches!(ws.status, Status::Error(_)));
+    assert!(status_text(&ws).contains("playback"));
+    assert!(!ws.dirty());
+    assert_eq!(
+        ws.selected_binding().unwrap().playback_options_data.direction,
+        1
+    );
+}
+
+#[test]
+fn studio_edits_plain_binding_when_tap_hold_binding_shares_the_macro() {
+    let mut file = sample_file();
+    let tap_hold = Binding {
+        binding_type: binding_types::CUSTOM_ACTION.to_string(),
+        id: Some("b-caps".to_string()),
+        config_id: None,
+        macro_id: None,
+        trigger_data: serde_json::from_str(
+            r#"{"kind":"tap_hold","hidCode":57,"page":1,"type":2,"tapping_term_ms":400,"tap":{"macro_id":"m-1"},"hold":{"hidCode":224,"page":1,"type":2}}"#,
+        )
+        .unwrap(),
+        playback_options_data: PlaybackOptions::default(),
+        os_macro_type: String::new(),
+        transparent_macro_data: None,
+        is_passthrough: false,
+    };
+    let plain = Binding {
+        binding_type: binding_types::CUSTOM_ACTION.to_string(),
+        id: Some("b-f5".to_string()),
+        config_id: None,
+        macro_id: Some("m-1".to_string()),
+        trigger_data: TriggerData::key(62),
+        playback_options_data: PlaybackOptions::default(),
+        os_macro_type: String::new(),
+        transparent_macro_data: None,
+        is_passthrough: false,
+    };
+    file.bindings = vec![tap_hold, plain];
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("profiles");
+    write_profile(&dir, "sample.json", &file);
+    let mut ws = Workspace::new();
+    ws.load_dir(&dir);
+    ws.select_profile("sample.json");
+    ws.select_macro("m-1");
+
+    assert_eq!(ws.selected_binding().unwrap().id.as_deref(), Some("b-f5"));
+    assert_eq!(
+        human_trigger(&ws.selected_trigger().unwrap(), &ws.keymap),
+        "F5 (press)"
+    );
+    assert!(ws.begin_picker(PickerKind::Trigger));
+    assert!(ws.choose_trigger(92));
+    let bindings = &ws.open().unwrap().file.bindings;
+    assert!(matches!(bindings[0].trigger_data, TriggerData::TapHold(_)));
+    assert_eq!(bindings[1].trigger_data.as_key().unwrap().hid_code, 92);
+
+    ws.set_direction("m-1", -1);
+    let bindings = &ws.open().unwrap().file.bindings;
+    assert_eq!(bindings[0].playback_options_data.direction, 1);
+    assert_eq!(bindings[1].playback_options_data.direction, -1);
 }

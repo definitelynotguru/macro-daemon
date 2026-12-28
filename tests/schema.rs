@@ -125,9 +125,10 @@ fn repeat_delay_is_only_honoured_where_the_spec_says() {
 fn trigger_and_transparent_data_shapes() {
     let t: TriggerData =
         serde_json::from_str(r#"{"hidCode":71,"page":1,"type":2,"direction":1}"#).unwrap();
-    assert_eq!(t.hid_code, 71);
-    assert_eq!(t.page, 1);
-    assert_eq!(t.trigger_type, 2);
+    let key = t.as_key().expect("plain key trigger");
+    assert_eq!(key.hid_code, 71);
+    assert_eq!(key.page, 1);
+    assert_eq!(key.trigger_type, 2);
 
     let d: TransparentMacroData =
         serde_json::from_str(r#"{"hidCode":4,"page":1,"type":2}"#).unwrap();

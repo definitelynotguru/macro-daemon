@@ -5,12 +5,15 @@
 //! has to translate an evdev event into that coordinate space once.
 use std::path::PathBuf;
 use std::sync::mpsc::Sender;
+use std::sync::Arc;
 use std::thread;
+use std::time::Instant;
 
 use anyhow::{Context, Result};
 use evdev::{Device, EventType as EvType};
 
-use crate::config::TriggerData;
+use crate::config::{TriggerData, TriggerKey};
+use crate::inject::{Injector, SharedInjector};
 use crate::keymap::{self, Keymap};
 
 /// Trigger type values as they appear in `trigger_data.type` / `macro event.type`
@@ -32,6 +35,12 @@ pub struct InputSample {
     pub direction: i8,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimedSample {
+    pub sample: InputSample,
+    pub at: Instant,
+}
+
 impl InputSample {
     /// Does this physical sample fire that binding?
     ///
@@ -39,10 +48,13 @@ impl InputSample {
     /// leaves it at the default `1` matches forward wheel only, which is how the client stores
     /// it by default.
     pub fn matches(&self, t: &TriggerData) -> bool {
-        if t.page != self.page || t.hid_code != self.hid_code {
+        let TriggerData::Key(key) = t else {
+            return false;
+        };
+        if key.page != self.page || key.hid_code != self.hid_code {
             return false;
         }
-        let kind_ok = match t.trigger_type {
+        let kind_ok = match key.trigger_type {
             TRIGGER_KEYBOARD => self.trigger_type == TRIGGER_KEYBOARD,
             TRIGGER_MOUSE_BUTTON => {
                 self.trigger_type == TRIGGER_MOUSE_BUTTON
@@ -55,8 +67,8 @@ impl InputSample {
         if !kind_ok {
             return false;
         }
-        if t.trigger_type == TRIGGER_MOUSE_WHEEL || t.trigger_type == TRIGGER_MOUSE_TILT {
-            return t.direction == self.direction;
+        if key.trigger_type == TRIGGER_MOUSE_WHEEL || key.trigger_type == TRIGGER_MOUSE_TILT {
+            return key.direction == self.direction;
         }
         true
     }
@@ -129,7 +141,7 @@ pub fn normalize(ev: &evdev::InputEvent, km: &Keymap) -> Option<InputSample> {
 }
 
 /// Open a device, optionally grab it, and stream samples to `tx` until the device disappears.
-pub fn spawn_reader(path: PathBuf, grab: bool, km: Keymap, tx: Sender<InputSample>) -> Result<()> {
+pub fn spawn_reader(path: PathBuf, grab: bool, km: Keymap, tx: Sender<TimedSample>) -> Result<()> {
     let mut dev =
         Device::open(&path).with_context(|| format!("opening input device {}", path.display()))?;
     let name = dev.name().unwrap_or("<unnamed>").to_string();
@@ -149,7 +161,11 @@ pub fn spawn_reader(path: PathBuf, grab: bool, km: Keymap, tx: Sender<InputSampl
                     Ok(events) => {
                         for ev in events {
                             if let Some(sample) = normalize(&ev, &km) {
-                                if tx.send(sample).is_err() {
+                                let timed = TimedSample {
+                                    sample,
+                                    at: Instant::now(),
+                                };
+                                if tx.send(timed).is_err() {
                                     return; // daemon shutting down
                                 }
                             }
@@ -221,6 +237,59 @@ pub fn open_device_names(paths: &[PathBuf]) -> Vec<(PathBuf, String)> {
                 .map(|d| (p.clone(), d.name().unwrap_or("<unnamed>").to_string()))
         })
         .collect()
+}
+
+/// Resolved evdev target for a single key inside a tap-hold trigger.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetInput {
+    Key(i32),
+    Button(i32),
+}
+
+/// Translate a tap-hold key target through the same keymap the macro engine uses.
+pub fn resolve_target_input(km: &Keymap, key: &TriggerKey) -> Option<TargetInput> {
+    match key.trigger_type {
+        TRIGGER_KEYBOARD => {
+            let code = match key.page {
+                keymap::PAGE_CONSUMER => keymap::consumer_usage_to_evdev(key.hid_code),
+                _ => km.lookup(key.page, key.hid_code).map(|k| k.evdev),
+            }?;
+            Some(TargetInput::Key(code))
+        }
+        TRIGGER_MOUSE_BUTTON | TRIGGER_EXTRA_BUTTON => {
+            keymap::mouse_button_code(key.hid_code).map(TargetInput::Button)
+        }
+        _ => None,
+    }
+}
+
+/// Emit one press or release for a tap-hold key target through the shared injector.
+/// Returns false when the usage has no evdev equivalent or emission failed.
+pub fn emit_key_target(
+    injector: &Arc<SharedInjector>,
+    km: &Keymap,
+    key: &TriggerKey,
+    pressed: bool,
+) -> bool {
+    let Some(target) = resolve_target_input(km, key) else {
+        tracing::warn!(
+            page = key.page,
+            code = format!("0x{:02x}", key.hid_code),
+            "no evdev equivalent for tap-hold target key; skipped (MACRO_SPEC.md §C.3)"
+        );
+        return false;
+    };
+    let mut run = injector.run();
+    let result = match target {
+        TargetInput::Key(code) => run.key(code, pressed),
+        TargetInput::Button(code) => run.button(code, pressed),
+    }
+    .and_then(|_| run.sync());
+    if let Err(error) = result {
+        tracing::warn!(?target, %error, "failed to emit tap-hold target key");
+        return false;
+    }
+    true
 }
 
 /// Readiness probe for one trigger node, matching what `daemon()` refuses. When `grab` is

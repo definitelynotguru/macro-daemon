@@ -78,7 +78,10 @@ fn readme_worked_example_binds_real_keys() {
     profile.validate().expect("worked example validates");
 
     let km = keymap();
-    let trigger = &profile.bindings[0].trigger_data;
+    let trigger = profile.bindings[0]
+        .trigger_data
+        .as_key()
+        .expect("worked example uses a plain key trigger");
     let f9 = km
         .lookup(trigger.page, trigger.hid_code)
         .expect("worked example trigger resolves in the keymap");

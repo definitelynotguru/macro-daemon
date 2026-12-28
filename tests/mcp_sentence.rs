@@ -175,8 +175,12 @@ fn sentence_authors_a_numpad4_hold_of_e_through_stdio() {
     let file = load_profile(Path::new(path));
     file.validate().expect("ProfileFile::validate");
     assert_eq!(file.bindings.len(), 1);
-    assert_eq!(file.bindings[0].trigger_data.hid_code, 92);
-    assert_eq!(file.bindings[0].trigger_data.direction, 1);
+    let trigger_key = file.bindings[0]
+        .trigger_data
+        .as_key()
+        .expect("plain key trigger");
+    assert_eq!(trigger_key.hid_code, 92);
+    assert_eq!(trigger_key.direction, 1);
     assert_eq!(
         file.bindings[0]
             .playback_options_data
