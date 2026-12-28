@@ -83,7 +83,7 @@ cargo build --release          # target/release/macro-daemon, macro-mcp, and mac
 cargo test                     # 62 daemon-package tests, including macro-mcp, no root, no devices
 ```
 
-Rust 1.75 or newer. Daemon dependencies are `evdev`, `uinput`, `serde`, `serde_json`, `clap`, `anyhow`, `tracing`, `tracing-subscriber`, and `signal-hook`. The `macro-studio` app adds Rune. A windowed run on Linux needs `libxkbcommon-x11-0`. A headless `--snap` run needs a Vulkan driver. On a machine with no GPU, install `mesa-vulkan-drivers` and point `VK_ICD_FILENAMES` at lavapipe. No network calls at run time. The Rune git pin is fetched at build time.
+Rust 1.99 or newer for the workspace (`macro-e2e` sets `rust-version = "1.99"`). Building on Linux needs `libudev-dev`, `libxkbcommon-dev`, and `pkg-config`. Daemon dependencies are `evdev`, `uinput`, `serde`, `serde_json`, `clap`, `anyhow`, `tracing`, `tracing-subscriber`, and `signal-hook`. The `macro-studio` app adds Rune. A windowed run on Linux needs `libxkbcommon-x11-0`. A headless `--snap` run needs a Vulkan driver. On a machine with no GPU, install `mesa-vulkan-drivers` and point `VK_ICD_FILENAMES` at lavapipe. No network calls at run time. The Rune git pin is fetched at build time.
 
 The daemon needs write on `/dev/uinput` and read on `/dev/input/event*`.
 
@@ -235,6 +235,16 @@ Both are modelled by one `#[repr(u8)]` enum whose discriminants are the wire val
 - `gate_key_survives_a_profile_switch`. The toggle hotkey still resolves after a profile swap.
 
 The harness package carries 9 more tests and the studio 23. `cargo test --workspace` runs all 94. The hold-timing command and this machine's table are in [Hold timing](#hold-timing).
+
+### Continuous integration
+
+[`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on every pull request on a GitHub-hosted Ubuntu 24.04 runner with a read-only `GITHUB_TOKEN`. It installs `libudev-dev`, `libxkbcommon-dev`, and `pkg-config`, installs Rust 1.99.0, and runs the locked workspace tests. It uses no secrets, input devices, or `/dev/uinput`. To reproduce the job locally:
+
+```bash
+sudo apt-get install -y --no-install-recommends libudev-dev libxkbcommon-dev pkg-config
+rustup toolchain install 1.99.0 --profile minimal --no-self-update
+cargo +1.99.0 test --workspace --locked
+```
 
 ## Compatibility
 
