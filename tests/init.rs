@@ -89,6 +89,11 @@ fn init_in_empty_directory_creates_valid_traceable_starter() {
         "{}",
         stdout(&out)
     );
+    assert!(
+        stdout(&out).contains("run `macro-daemon --validate` to inspect it"),
+        "{}",
+        stdout(&out)
+    );
     let after_init = entries(dir);
     assert_eq!(
         after_init,
@@ -245,6 +250,58 @@ fn init_rerun_and_partial_targets_leave_every_file_byte_identical() {
 
 #[cfg(unix)]
 #[test]
+fn init_refuses_symlinked_target_directories() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let real_profiles = tmp.path().join("real-profiles");
+    std::fs::create_dir(&real_profiles).unwrap();
+    let dir = tmp.path().join("linked-profiles");
+    std::fs::create_dir(&dir).unwrap();
+    symlink(&real_profiles, dir.join("profiles")).unwrap();
+    let out = daemon(&dir, &["--init"]);
+    assert!(!out.status.success());
+    let text = stderr(&out);
+    assert!(
+        text.contains("profiles directory `profiles` crosses symlink"),
+        "{text}"
+    );
+    assert_eq!(entries(&dir), vec!["profiles"]);
+    assert!(!dir.join("daemon.json").exists());
+    assert!(!real_profiles.join("default.json").exists());
+
+    let real_cfg = tmp.path().join("real-cfg");
+    std::fs::create_dir(&real_cfg).unwrap();
+    let linked_parent = tmp.path().join("linked-parent");
+    std::fs::create_dir(&linked_parent).unwrap();
+    symlink(&real_cfg, linked_parent.join("cfg")).unwrap();
+    let out = daemon(&linked_parent, &["--init", "--config", "cfg/daemon.json"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("config directory `cfg` crosses symlink"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(entries(&linked_parent), vec!["cfg"]);
+    assert!(!real_cfg.join("daemon.json").exists());
+    assert!(!real_cfg.join("profiles").exists());
+
+    let nested = tmp.path().join("nested-link");
+    std::fs::create_dir(&nested).unwrap();
+    symlink(&real_cfg, nested.join("data")).unwrap();
+    let out = daemon(&nested, &["--init", "--profiles", "data/profiles"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("profiles directory `data/profiles` crosses symlink"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!real_cfg.join("profiles").exists());
+    assert!(!nested.join("daemon.json").exists());
+}
+
+#[cfg(unix)]
+#[test]
 fn init_refuses_dangling_symlinks_without_following_them() {
     use std::os::unix::fs::symlink;
 
@@ -287,13 +344,75 @@ fn init_refuses_dangling_symlinks_without_following_them() {
     let out = daemon(&profiles_link, &["--init"]);
     assert!(!out.status.success());
     assert!(
-        stderr(&out).contains("creating profiles directory profiles"),
+        stderr(&out).contains("profiles directory `profiles` crosses symlink"),
         "{}",
         stderr(&out)
     );
     assert_eq!(entries(&profiles_link), vec!["profiles"]);
     assert!(!profiles_link.join("daemon.json").exists());
     assert!(!profiles_link.join("missing-dir").exists());
+}
+
+#[test]
+fn init_adds_starter_beside_existing_valid_profiles() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    let empty_dir = tmp.path().join("empty-profiles-dir");
+    std::fs::create_dir_all(empty_dir.join("profiles")).unwrap();
+    let out = daemon(&empty_dir, &["--init"]);
+    assert!(
+        out.status.success(),
+        "stdout={} stderr={}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let out = daemon(&empty_dir, &["--validate"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+
+    let neighbour_dir = tmp.path().join("neighbour");
+    std::fs::create_dir_all(neighbour_dir.join("profiles")).unwrap();
+    let neighbour = neighbour_dir.join("profiles/other.json");
+    let neighbour_body =
+        r#"{"version":1,"profile":{"name":"other","apps":["code"]},"macros":[],"bindings":[]}"#;
+    std::fs::write(&neighbour, neighbour_body).unwrap();
+    let out = daemon(&neighbour_dir, &["--init"]);
+    assert!(
+        out.status.success(),
+        "stdout={} stderr={}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert_eq!(
+        entries(&neighbour_dir),
+        vec![
+            "daemon.json",
+            "profiles",
+            "profiles/default.json",
+            "profiles/other.json"
+        ]
+    );
+    assert_eq!(
+        std::fs::read(&neighbour).unwrap(),
+        neighbour_body.as_bytes()
+    );
+    let out = daemon(&neighbour_dir, &["--validate"]);
+    assert!(
+        out.status.success(),
+        "stdout={} stderr={}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let text = stdout(&out);
+    assert!(text.contains("default profile: default"), "{text}");
+    assert!(text.contains("other"), "{text}");
+    assert!(text.contains("apps=code"), "{text}");
+    let out = daemon(&neighbour_dir, &["--explain-app", "/usr/bin/code"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        stdout(&out).contains("selected profile: other"),
+        "{}",
+        stdout(&out)
+    );
 }
 
 #[test]
@@ -325,6 +444,12 @@ fn init_uses_explicit_config_and_profiles_paths() {
     );
     assert!(
         stdout(&out).contains("created cfg/profiles/default.json"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(
+        stdout(&out)
+            .contains("run `macro-daemon --config custom/daemon.json --validate` to inspect it"),
         "{}",
         stdout(&out)
     );
@@ -411,6 +536,13 @@ fn init_uses_explicit_config_and_profiles_paths() {
         stdout(&out),
         stderr(&out)
     );
+    assert!(
+        stdout(&out).contains(&format!(
+            "run `macro-daemon --config {config_arg} --validate` to inspect it"
+        )),
+        "{}",
+        stdout(&out)
+    );
     let config: Value = serde_json::from_slice(&std::fs::read(&abs_config).unwrap()).unwrap();
     assert_eq!(config["profiles_dir"], profiles_arg);
 
@@ -475,6 +607,23 @@ fn init_rejects_conflicting_layouts_modes_and_existing_broken_config() {
     assert_eq!(files(&duplicate), before);
     assert_eq!(entries(&duplicate), vec!["profiles", "profiles/other.json"]);
 
+    let alias = tmp.path().join("alias");
+    std::fs::create_dir(&alias).unwrap();
+    let out = daemon(
+        &alias,
+        &[
+            "--init",
+            "--config",
+            "./profiles/default.json",
+            "--profiles",
+            "profiles",
+        ],
+    );
+    assert!(!out.status.success());
+    let text = stderr(&out);
+    assert!(text.contains("resolve to the same file"), "{text}");
+    assert!(entries(&alias).is_empty(), "{:?}", entries(&alias));
+
     let inside = tmp.path().join("inside");
     std::fs::create_dir(&inside).unwrap();
     let out = daemon(
@@ -491,7 +640,7 @@ fn init_rejects_conflicting_layouts_modes_and_existing_broken_config() {
         !out.status.success(),
         "config inside profiles dir must not leave a broken set"
     );
-    assert!(files(&inside).is_empty(), "{:?}", files(&inside));
+    assert!(entries(&inside).is_empty(), "{:?}", entries(&inside));
 
     let modes = tmp.path().join("modes");
     std::fs::create_dir(&modes).unwrap();

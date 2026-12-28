@@ -4,7 +4,7 @@
 //! through the shared preflight before writing, refuses any existing target path, and re-reads
 //! the written files to confirm the generated set loads as a runnable configuration.
 use std::io::{self, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 
@@ -107,20 +107,29 @@ fn starter(profiles_dir: &Path) -> Result<Starter> {
 
 /// Write starter files at `config_path` and `profiles_dir/default.json`.
 ///
-/// Refuses to run when either target path already exists or when the target directories cannot
-/// accept the starter set, and leaves existing files untouched in every failure case.
+/// Refuses to run when either target path already exists, when a target directory path crosses a
+/// symlink, or when the target directories cannot accept the starter set, and leaves existing
+/// files untouched in every failure case.
 pub fn scaffold(config_path: &Path, profiles_dir: &Path) -> Result<Scaffold> {
     let profile_path = profiles_dir.join(STARTER_PROFILE_FILE);
-    if config_path == profile_path {
+    if same_target(config_path, &profile_path) {
         bail!(
-            "config path and starter profile path are both `{}`; --init left every path unchanged",
-            config_path.display()
+            "config path `{}` and starter profile path `{}` resolve to the same file; --init left every path unchanged",
+            config_path.display(),
+            profile_path.display()
         );
+    }
+    let config_parent = config_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty() && *parent != Path::new("."));
+    reject_symlink_components(profiles_dir, "profiles directory")?;
+    if let Some(parent) = config_parent {
+        reject_symlink_components(parent, "config directory")?;
     }
     let starter = starter(profiles_dir)?;
 
     let config_exists = path_entry_exists(config_path)?;
-    let profiles_meta = match std::fs::metadata(profiles_dir) {
+    let profiles_meta = match std::fs::symlink_metadata(profiles_dir) {
         Ok(meta) => Some(meta),
         Err(err) if err.kind() == io::ErrorKind::NotFound => None,
         Err(err) => {
@@ -165,49 +174,102 @@ pub fn scaffold(config_path: &Path, profiles_dir: &Path) -> Result<Scaffold> {
         None => {}
     }
 
-    if let Some(parent) = config_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            match std::fs::metadata(parent) {
-                Ok(meta) if meta.is_dir() => {}
-                Ok(_) => bail!(
-                    "config directory `{}` exists and is not a directory; --init left every path unchanged",
-                    parent.display()
-                ),
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-                Err(err) => {
-                    return Err(err).with_context(|| format!("checking {}", parent.display()))
-                }
+    if let Some(parent) = config_parent {
+        match std::fs::symlink_metadata(parent) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => bail!(
+                "config directory `{}` exists and is not a directory; --init left every path unchanged",
+                parent.display()
+            ),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err).with_context(|| format!("checking {}", parent.display()))
             }
         }
     }
 
-    std::fs::create_dir_all(profiles_dir)
-        .with_context(|| format!("creating profiles directory {}", profiles_dir.display()))?;
-    if let Some(parent) = config_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("creating config directory {}", parent.display()))?;
+    let mut created_files = Vec::new();
+    let mut created_dirs = Vec::new();
+    let result = (|| -> Result<()> {
+        create_dirs_tracked(profiles_dir, &mut created_dirs)?;
+        if let Some(parent) = config_parent {
+            create_dirs_tracked(parent, &mut created_dirs)?;
         }
-    }
-
-    let mut created = Vec::new();
-    write_new_file(config_path, starter.config_json.as_bytes())?;
-    created.push(config_path.to_path_buf());
-    if let Err(err) = write_new_file(&profile_path, starter.profile_json.as_bytes()) {
-        cleanup_created(&created);
+        write_new_file(config_path, starter.config_json.as_bytes())?;
+        created_files.push(config_path.to_path_buf());
+        write_new_file(&profile_path, starter.profile_json.as_bytes())?;
+        created_files.push(profile_path.clone());
+        verify_written(config_path).context("generated starter configuration failed validation")?;
+        Ok(())
+    })();
+    if let Err(err) = result {
+        cleanup_created(&created_files, &created_dirs);
         return Err(err);
-    }
-    created.push(profile_path.clone());
-
-    if let Err(err) = verify_written(config_path) {
-        cleanup_created(&created);
-        return Err(err.context("generated starter configuration failed validation"));
     }
 
     Ok(Scaffold {
         config_path: config_path.to_path_buf(),
         profile_path,
     })
+}
+
+fn lexical_absolute(path: &Path) -> PathBuf {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    let mut out = PathBuf::new();
+    for component in absolute.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn same_target(a: &Path, b: &Path) -> bool {
+    if lexical_absolute(a) == lexical_absolute(b) {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn reject_symlink_components(path: &Path, label: &str) -> Result<()> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .context("resolving current directory")?
+            .join(path)
+    };
+    let mut prefix = PathBuf::new();
+    for component in absolute.components() {
+        prefix.push(component.as_os_str());
+        if matches!(component, Component::CurDir) {
+            continue;
+        }
+        match std::fs::symlink_metadata(&prefix) {
+            Ok(meta) if meta.file_type().is_symlink() => bail!(
+                "{label} `{}` crosses symlink `{}`; --init left every path unchanged",
+                path.display(),
+                prefix.display()
+            ),
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => break,
+            Err(err) => return Err(err).with_context(|| format!("checking {}", prefix.display())),
+        }
+    }
+    Ok(())
 }
 
 fn path_entry_exists(path: &Path) -> Result<bool> {
@@ -238,9 +300,43 @@ fn write_new_file(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn cleanup_created(paths: &[PathBuf]) {
-    for path in paths.iter().rev() {
+fn missing_dirs(path: &Path) -> Vec<PathBuf> {
+    let mut missing = Vec::new();
+    let mut cursor = Some(path);
+    while let Some(dir) = cursor {
+        if dir.as_os_str().is_empty() || dir == Path::new(".") {
+            break;
+        }
+        match std::fs::symlink_metadata(dir) {
+            Ok(_) => break,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                missing.push(dir.to_path_buf());
+                cursor = dir.parent();
+            }
+            Err(_) => break,
+        }
+    }
+    missing.reverse();
+    missing
+}
+
+fn create_dirs_tracked(path: &Path, created: &mut Vec<PathBuf>) -> Result<()> {
+    for dir in missing_dirs(path) {
+        match std::fs::create_dir(&dir) {
+            Ok(()) => created.push(dir),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err).with_context(|| format!("creating {}", dir.display())),
+        }
+    }
+    Ok(())
+}
+
+fn cleanup_created(files: &[PathBuf], dirs: &[PathBuf]) {
+    for path in files.iter().rev() {
         let _ = std::fs::remove_file(path);
+    }
+    for dir in dirs.iter().rev() {
+        let _ = std::fs::remove_dir(dir);
     }
 }
 

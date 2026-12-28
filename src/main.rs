@@ -1,6 +1,6 @@
 //! CLI + daemon lifecycle.
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -154,7 +154,14 @@ fn run_init(cli: &Cli) -> Result<()> {
     let scaffold = init::scaffold(&config, &profiles)?;
     println!("created {}", scaffold.config_path.display());
     println!("created {}", scaffold.profile_path.display());
-    println!("starter configuration validated; run `macro-daemon --validate` to inspect it");
+    if scaffold.config_path == Path::new(init::DEFAULT_CONFIG) {
+        println!("starter configuration validated; run `macro-daemon --validate` to inspect it");
+    } else {
+        println!(
+            "starter configuration validated; run `macro-daemon --config {} --validate` to inspect it",
+            scaffold.config_path.display()
+        );
+    }
     Ok(())
 }
 
