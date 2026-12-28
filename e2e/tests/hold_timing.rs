@@ -132,13 +132,33 @@ fn stats_rejects_empty_samples() {
     macro_e2e::stats::Stats::new(&[]);
 }
 
+enum DeviceSeam<'a> {
+    Host,
+    Absent,
+    OpenError(&'a str),
+}
+
+fn run_bin(args: &[&str], device_seam: DeviceSeam) -> std::process::Output {
+    let bin = env!("CARGO_BIN_EXE_macro-e2e");
+    let mut cmd = std::process::Command::new(bin);
+    cmd.args(args);
+    cmd.env_remove("MACRO_E2E_TEST_DEVICE_ABSENT");
+    cmd.env_remove("MACRO_E2E_TEST_DEVICE_OPEN_ERROR");
+    match device_seam {
+        DeviceSeam::Host => {}
+        DeviceSeam::Absent => {
+            cmd.env("MACRO_E2E_TEST_DEVICE_ABSENT", "1");
+        }
+        DeviceSeam::OpenError(err) => {
+            cmd.env("MACRO_E2E_TEST_DEVICE_OPEN_ERROR", err);
+        }
+    }
+    cmd.output().expect("binary runs")
+}
+
 #[test]
 fn cli_rejects_zero_iters_with_clear_error() {
-    let bin = env!("CARGO_BIN_EXE_macro-e2e");
-    let out = std::process::Command::new(bin)
-        .args(["--hold-ms", "400", "--iters", "0"])
-        .output()
-        .expect("binary runs");
+    let out = run_bin(&["--hold-ms", "400", "--iters", "0"], DeviceSeam::Host);
     assert!(!out.status.success(), "zero iters must fail");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -153,11 +173,11 @@ fn cli_rejects_zero_iters_with_clear_error() {
 
 #[test]
 fn cli_json_stdout_is_one_object_even_with_device_flag() {
-    let bin = env!("CARGO_BIN_EXE_macro-e2e");
-    let out = std::process::Command::new(bin)
-        .args(["--hold-ms", "400", "--iters", "2", "--json", "--device"])
-        .output()
-        .expect("binary runs");
+    let out = run_bin(
+        &["--hold-ms", "400", "--iters", "2", "--json", "--device"],
+        DeviceSeam::Absent,
+    );
+    assert_eq!(out.status.code(), Some(0));
     let stdout = String::from_utf8_lossy(&out.stdout);
     let lines: Vec<&str> = stdout.trim().split('\n').collect();
     assert_eq!(
@@ -166,6 +186,107 @@ fn cli_json_stdout_is_one_object_even_with_device_flag() {
         "stdout must be exactly one line: {stdout:?}"
     );
     let parsed: serde_json::Value = serde_json::from_str(lines[0]).expect("valid json object");
+    assert_eq!(parsed["ok"], true);
     assert_eq!(parsed["iters"], 2);
     assert_eq!(parsed["level"], "engine");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("device-level run skipped"));
+}
+
+#[test]
+fn cli_json_device_open_failure_emits_one_structured_error() {
+    let out = run_bin(
+        &["--hold-ms", "400", "--iters", "2", "--json", "--device"],
+        DeviceSeam::OpenError("No such device (os error 19)"),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "device-open failure must exit nonzero"
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = stdout.trim().split('\n').collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "stdout must be exactly one line: {stdout:?}"
+    );
+    let parsed: serde_json::Value = serde_json::from_str(lines[0]).expect("valid json object");
+    assert_eq!(parsed["binary"], "macro-e2e");
+    assert_eq!(parsed["ok"], false);
+    assert_eq!(parsed["error"]["code"], "device_open_failed");
+    let message = parsed["error"]["message"].as_str().expect("error message");
+    assert!(
+        message.contains("opening /dev/uinput: No such device (os error 19)"),
+        "unexpected message: {message}"
+    );
+    assert!(
+        parsed.get("stats").is_none(),
+        "engine stats must not be mixed into the error: {parsed}"
+    );
+    assert!(
+        parsed.get("per_iteration_hold_ms").is_none(),
+        "engine samples must not be mixed into the error: {parsed}"
+    );
+}
+
+#[test]
+fn cli_device_open_failure_without_json_keeps_error_on_stderr() {
+    let out = run_bin(
+        &["--hold-ms", "400", "--iters", "2", "--device"],
+        DeviceSeam::OpenError("No such device (os error 19)"),
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Error: creating uinput device (device-level probe)"),
+        "stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("No such device (os error 19)"),
+        "stderr: {stderr}"
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !stdout.contains("\"error\""),
+        "human mode printed a JSON error: {stdout}"
+    );
+}
+
+#[test]
+fn cli_json_rejects_zero_iters_with_structured_error() {
+    let out = run_bin(
+        &["--hold-ms", "400", "--iters", "0", "--json"],
+        DeviceSeam::Host,
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let parsed: serde_json::Value = serde_json::from_str(stdout.trim()).expect("valid json object");
+    assert_eq!(parsed["ok"], false);
+    assert_eq!(parsed["error"]["code"], "invalid_arguments");
+    assert!(parsed["error"]["message"]
+        .as_str()
+        .expect("error message")
+        .contains("--iters must be at least 1"));
+}
+
+#[test]
+fn cli_json_invalid_argument_emits_structured_error() {
+    let out = run_bin(&["--hold-ms", "abc", "--json"], DeviceSeam::Host);
+    assert_eq!(out.status.code(), Some(2));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = stdout.trim().split('\n').collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "stdout must be exactly one line: {stdout:?}"
+    );
+    let parsed: serde_json::Value = serde_json::from_str(lines[0]).expect("valid json object");
+    assert_eq!(parsed["binary"], "macro-e2e");
+    assert_eq!(parsed["ok"], false);
+    assert_eq!(parsed["error"]["code"], "invalid_arguments");
+    let message = parsed["error"]["message"].as_str().expect("error message");
+    assert!(
+        message.contains("--hold-ms"),
+        "unexpected message: {message}"
+    );
 }

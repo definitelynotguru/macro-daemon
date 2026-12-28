@@ -113,6 +113,88 @@ pub struct BindHold {
     pub trigger: String,
     pub hold_key: String,
     pub hold_ms: u32,
+    pub replace: bool,
+    pub preview: bool,
+    pub preview_token: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct AffectedMacro {
+    id: String,
+    name: String,
+    action: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<&'static str>,
+    events: Vec<MacroEvent>,
+}
+
+struct HoldPlan {
+    file: ProfileFile,
+    file_exists: bool,
+    binding_id: String,
+    macro_id: String,
+    new_binding: Binding,
+    new_macro: Macro,
+    old_bindings: Vec<Binding>,
+    displaced_bindings: Vec<Binding>,
+    old_macro: Option<Macro>,
+    affected_macros: Vec<AffectedMacro>,
+    removed_macros: Vec<Macro>,
+    requires_replace: bool,
+    conflict: Value,
+}
+
+impl HoldPlan {
+    fn report(
+        &self,
+        args: &BindHold,
+        path: &Path,
+        trigger: &ResolvedKey,
+        hold: &ResolvedKey,
+        preview: bool,
+        preview_token: Option<&str>,
+    ) -> Value {
+        let old_binding = self
+            .displaced_bindings
+            .first()
+            .or_else(|| self.old_bindings.first());
+        let mut value = json!({
+            "preview": preview,
+            "written": !preview,
+            "path": path.display().to_string(),
+            "file_exists": self.file_exists,
+            "profile": self.file.profile.name,
+            "proposed_file": &self.file,
+            "trigger": trigger,
+            "hold_key": hold,
+            "hold_ms": args.hold_ms,
+            "binding_id": self.binding_id,
+            "macro_id": self.macro_id,
+            "old_binding": old_binding,
+            "old_bindings": &self.old_bindings,
+            "old_macro": &self.old_macro,
+            "new_binding": &self.new_binding,
+            "new_macro": &self.new_macro,
+            "new_events": &self.new_macro.events,
+            "affected_macros": &self.affected_macros,
+            "requires_replace": self.requires_replace,
+            "conflict": &self.conflict,
+            "replaces_bindings": self
+                .displaced_bindings
+                .iter()
+                .filter_map(|binding| binding.id.clone())
+                .collect::<Vec<_>>(),
+            "removed_macros": self
+                .removed_macros
+                .iter()
+                .map(|macro_row| macro_row.id.clone())
+                .collect::<Vec<_>>(),
+        });
+        if let Some(token) = preview_token {
+            value["preview_token"] = json!(token);
+        }
+        value
+    }
 }
 
 pub fn bind_hold(args: BindHold) -> Result<Value> {
@@ -122,28 +204,95 @@ pub fn bind_hold(args: BindHold) -> Result<Value> {
     let trigger = resolve_key(&args.trigger)?;
     let hold = resolve_key(&args.hold_key)?;
     let path = profile_path(&args.profiles_dir, &args.profile)?;
+
+    if args.preview {
+        let state = read_target_bytes(&path)?;
+        let token = state_token(&args, &path, &trigger, &hold, state.as_deref());
+        ProfileSet::validate_existing(&args.profiles_dir)
+            .with_context(|| format!("preview rejected for {}", path.display()))?;
+        let plan = build_plan(&args, &trigger, &hold, &path, state.as_deref(), false)?;
+        ProfileSet::validate_replacement(&args.profiles_dir, &path, &plan.file)
+            .with_context(|| format!("preview rejected for {}", path.display()))?;
+        let token = if plan.requires_replace {
+            None
+        } else {
+            Some(token.as_str())
+        };
+        return Ok(plan.report(&args, &path, &trigger, &hold, true, token));
+    }
+
+    prepare_write(&args, &trigger, &hold, &path)?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
     }
-
-    let written = with_profile_lock(&path, || write_hold(&path, &args, &trigger, &hold))?;
-    Ok(written)
+    with_profile_lock(&path, || {
+        let (plan, _) = prepare_write(&args, &trigger, &hold, &path)?;
+        write_profile(&path, &plan.file)?;
+        Ok(plan.report(&args, &path, &trigger, &hold, false, None))
+    })
 }
 
-fn write_hold(
-    path: &Path,
+fn prepare_write(
     args: &BindHold,
     trigger: &ResolvedKey,
     hold: &ResolvedKey,
-) -> Result<Value> {
-    let mut file = if path.exists() {
-        let text = std::fs::read_to_string(&path)
-            .with_context(|| format!("reading {}", path.display()))?;
-        macro_daemon::preflight::parse_profile_named(&text, Some(&args.profile))
-            .with_context(|| format!("parsing {}", path.display()))?
-    } else {
-        ProfileFile {
+    path: &Path,
+) -> Result<(HoldPlan, String)> {
+    let state = read_target_bytes(path)?;
+    let token = state_token(args, path, trigger, hold, state.as_deref());
+    if let Some(expected) = &args.preview_token {
+        if expected != &token {
+            bail!(
+                "stale preview: {} or the request changed since preview; run preview:true again",
+                path.display()
+            );
+        }
+    }
+    ProfileSet::validate_existing(&args.profiles_dir)
+        .with_context(|| format!("write rejected for {}", path.display()))?;
+    let plan = build_plan(args, trigger, hold, path, state.as_deref(), true)?;
+    ProfileSet::validate_replacement(&args.profiles_dir, path, &plan.file)
+        .with_context(|| format!("write rejected for {}", path.display()))?;
+    Ok((plan, token))
+}
+
+fn read_target_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+fn build_plan(
+    args: &BindHold,
+    trigger: &ResolvedKey,
+    hold: &ResolvedKey,
+    path: &Path,
+    state: Option<&[u8]>,
+    enforce_replace: bool,
+) -> Result<HoldPlan> {
+    let file_exists = state.is_some();
+    let mut file = match state {
+        Some(bytes) => {
+            let text = std::str::from_utf8(bytes)
+                .with_context(|| format!("parsing {}", path.display()))?;
+            let mut parsed =
+                macro_daemon::preflight::parse_profile_named(text, Some(&args.profile))
+                    .with_context(|| format!("parsing {}", path.display()))?;
+            if !parsed.profile.name.is_empty() && parsed.profile.name != args.profile {
+                bail!(
+                    "profile file {} declares internal name `{}`, not `{}`; align profile.name with the file stem and daemon default_profile/trace references before writing",
+                    path.display(),
+                    parsed.profile.name,
+                    args.profile
+                );
+            }
+            parsed.profile.name = args.profile.clone();
+            parsed
+        }
+        None => ProfileFile {
             version: CONFIG_VERSION,
             profile: ProfileMeta {
                 name: args.profile.clone(),
@@ -151,37 +300,26 @@ fn write_hold(
             },
             macros: Vec::new(),
             bindings: Vec::new(),
-        }
+        },
     };
-    if file.profile.name.is_empty() {
-        file.profile.name = args.profile.clone();
-    }
 
     let binding_id = format!("trig-{}", trigger.evdev_name);
     let macro_id = format!("hold-{}", trigger.evdev_name);
-    let events = vec![
+    let new_events = vec![
         MacroEvent::key(hold.hid_usage, true),
         MacroEvent::delay(args.hold_ms),
         MacroEvent::key(hold.hid_usage, false),
     ];
-    let macro_row = Macro {
+    let new_macro = Macro {
         id: macro_id.clone(),
         name: format!("hold {} for {} ms", hold.evdev_name, args.hold_ms),
-        events,
+        events: new_events,
         recording_options: None,
         cloud_last_updated_at: String::new(),
         is_deleted: 0,
         is_new: 0,
     };
-    match file.macros.iter_mut().find(|row| row.id == macro_id) {
-        Some(existing) => *existing = macro_row,
-        None => file.macros.push(macro_row),
-    }
-
-    file.bindings.retain(|binding| {
-        !same_trigger(binding, &trigger) || binding.id.as_deref() == Some(&binding_id)
-    });
-    let binding = Binding {
+    let new_binding = Binding {
         binding_type: binding_types::CUSTOM_ACTION.to_string(),
         id: Some(binding_id.clone()),
         config_id: None,
@@ -200,27 +338,193 @@ fn write_hold(
         transparent_macro_data: None,
         is_passthrough: false,
     };
+
+    let old_bindings: Vec<Binding> = file
+        .bindings
+        .iter()
+        .filter(|binding| same_trigger(binding, trigger))
+        .cloned()
+        .collect();
+    let displaced_bindings: Vec<Binding> = old_bindings
+        .iter()
+        .filter(|binding| {
+            !(binding.id.as_deref() == Some(&binding_id)
+                && binding.macro_id.as_deref() == Some(&macro_id))
+        })
+        .cloned()
+        .collect();
+    let conflict_labels: Vec<String> = displaced_bindings
+        .iter()
+        .map(|binding| {
+            let id = binding.id.as_deref().unwrap_or("<unnamed binding>");
+            match binding.macro_id.as_deref() {
+                Some(macro_id) => format!("binding `{id}` (macro `{macro_id}`)"),
+                None => format!("binding `{id}`"),
+            }
+        })
+        .collect();
+    let requires_replace = !displaced_bindings.is_empty() && !args.replace;
+    let conflict = if requires_replace {
+        json!({
+            "requires_replace": true,
+            "bindings": displaced_bindings
+                .iter()
+                .map(|binding| json!({
+                    "binding_id": binding.id,
+                    "macro_id": binding.macro_id,
+                }))
+                .collect::<Vec<_>>(),
+            "message": format!(
+                "trigger {} in {} is already bound by {}",
+                trigger.evdev_name,
+                path.display(),
+                conflict_labels.join(", ")
+            ),
+        })
+    } else {
+        Value::Null
+    };
+    if requires_replace && enforce_replace {
+        bail!(
+            "trigger {} in {} is already bound by {}; pass replace:true to replace it, or preview:true to inspect the file, old binding, new events, and affected macros",
+            trigger.evdev_name,
+            path.display(),
+            conflict_labels.join(", ")
+        );
+    }
+
+    let original_macros = file.macros.clone();
+    let old_macro = original_macros
+        .iter()
+        .find(|macro_row| macro_row.id == macro_id)
+        .cloned();
+    match file
+        .macros
+        .iter_mut()
+        .find(|macro_row| macro_row.id == macro_id)
+    {
+        Some(existing) => *existing = new_macro.clone(),
+        None => file.macros.push(new_macro.clone()),
+    }
+    file.bindings.retain(|binding| {
+        !same_trigger(binding, trigger) || binding.id.as_deref() == Some(&binding_id)
+    });
     match file
         .bindings
         .iter_mut()
         .find(|row| row.id.as_deref() == Some(&binding_id))
     {
-        Some(existing) => *existing = binding,
-        None => file.bindings.push(binding),
+        Some(existing) => *existing = new_binding.clone(),
+        None => file.bindings.push(new_binding.clone()),
     }
+
+    let mut affected_macros = Vec::new();
+    if let Some(macro_row) = &old_macro {
+        affected_macros.push(AffectedMacro {
+            id: macro_row.id.clone(),
+            name: macro_row.name.clone(),
+            action: "replace",
+            reason: None,
+            events: macro_row.events.clone(),
+        });
+    }
+    let mut candidate_macro_ids: Vec<String> = Vec::new();
+    for binding in &old_bindings {
+        if let Some(id) = &binding.macro_id {
+            if id != &macro_id && !candidate_macro_ids.contains(id) {
+                candidate_macro_ids.push(id.clone());
+            }
+        }
+    }
+    let mut removed_macros = Vec::new();
+    for id in candidate_macro_ids {
+        let Some(original) = original_macros.iter().find(|row| row.id == id) else {
+            continue;
+        };
+        let still_referenced = file
+            .bindings
+            .iter()
+            .any(|binding| binding.macro_id.as_deref() == Some(id.as_str()));
+        if still_referenced {
+            affected_macros.push(AffectedMacro {
+                id: original.id.clone(),
+                name: original.name.clone(),
+                action: "keep",
+                reason: Some("still referenced by another binding"),
+                events: original.events.clone(),
+            });
+        } else if let Some(position) = file.macros.iter().position(|row| row.id == id) {
+            let removed = file.macros.remove(position);
+            affected_macros.push(AffectedMacro {
+                id: removed.id.clone(),
+                name: removed.name.clone(),
+                action: "remove",
+                reason: None,
+                events: removed.events.clone(),
+            });
+            removed_macros.push(removed);
+        }
+    }
+
     file.validate()
         .with_context(|| format!("profile `{}` failed validation", file.profile.name))?;
-    write_profile(&path, &file)?;
+    Ok(HoldPlan {
+        file,
+        file_exists,
+        binding_id,
+        macro_id,
+        new_binding,
+        new_macro,
+        old_bindings,
+        displaced_bindings,
+        old_macro,
+        affected_macros,
+        removed_macros,
+        requires_replace,
+        conflict,
+    })
+}
 
-    Ok(json!({
-        "path": path.display().to_string(),
-        "profile": file.profile.name,
-        "macro_id": macro_id,
-        "binding_id": binding_id,
-        "hold_ms": args.hold_ms,
-        "trigger": trigger,
-        "hold_key": hold,
-    }))
+fn state_token(
+    args: &BindHold,
+    path: &Path,
+    trigger: &ResolvedKey,
+    hold: &ResolvedKey,
+    state: Option<&[u8]>,
+) -> String {
+    let mut material = Vec::new();
+    material.extend_from_slice(b"macro-mcp-preview-v1\0");
+    material.extend_from_slice(path.display().to_string().as_bytes());
+    material.push(0);
+    material.extend_from_slice(args.profile.as_bytes());
+    material.push(0);
+    for key in [trigger, hold] {
+        material.extend_from_slice(key.evdev_name.as_bytes());
+        material.push(0);
+        material.extend_from_slice(&key.page.to_le_bytes());
+        material.extend_from_slice(&key.hid_usage.to_le_bytes());
+        material.extend_from_slice(&key.evdev.to_le_bytes());
+    }
+    material.extend_from_slice(&args.hold_ms.to_le_bytes());
+    material.push(u8::from(args.replace));
+    match state {
+        Some(bytes) => {
+            material.extend_from_slice(b"present\0");
+            material.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            material.extend_from_slice(bytes);
+        }
+        None => material.extend_from_slice(b"absent\0"),
+    }
+    format!("{:016x}", fnv1a64(&material))
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
 }
 
 fn same_trigger(binding: &Binding, trigger: &ResolvedKey) -> bool {
@@ -522,6 +826,9 @@ mod tests {
             trigger: "Numpad 4".to_string(),
             hold_key: "E".to_string(),
             hold_ms: 400,
+            replace: false,
+            preview: false,
+            preview_token: None,
         };
         bind_hold(args).unwrap();
         let again = BindHold {
@@ -530,6 +837,9 @@ mod tests {
             trigger: "Numpad 4".to_string(),
             hold_key: "E".to_string(),
             hold_ms: 400,
+            replace: false,
+            preview: false,
+            preview_token: None,
         };
         let written = bind_hold(again).unwrap();
         let path = PathBuf::from(written["path"].as_str().unwrap());
@@ -562,6 +872,9 @@ mod tests {
                     trigger: "Numpad 4".to_string(),
                     hold_key: "E".to_string(),
                     hold_ms: 400,
+                    replace: false,
+                    preview: false,
+                    preview_token: None,
                 })
             }
         });
@@ -574,6 +887,9 @@ mod tests {
                     trigger: "F".to_string(),
                     hold_key: "A".to_string(),
                     hold_ms: 50,
+                    replace: false,
+                    preview: false,
+                    preview_token: None,
                 })
             }
         });
@@ -595,6 +911,9 @@ mod tests {
             trigger: "E".to_string(),
             hold_key: "E".to_string(),
             hold_ms: 1,
+            replace: false,
+            preview: false,
+            preview_token: None,
         })
         .unwrap_err()
         .to_string();

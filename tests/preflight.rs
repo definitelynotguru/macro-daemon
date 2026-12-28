@@ -515,13 +515,16 @@ fn mcp_validate_and_bind_hold_use_shared_preflight() {
     metadata["macros"][0]["recordingOptions"] = json!({"timeout": 120});
     metadata["macros"][0]["cloud_last_updated_at"] = json!("2026-01-01T00:00:00Z");
     metadata["macros"][0]["is_new"] = json!(1);
+    metadata["bindings"][0]["config_id"] = json!("cfg-1");
+    metadata["bindings"][0]["os_macro_type"] = json!("none");
+    metadata["bindings"][0]["is_passthrough"] = json!(true);
     let metadata_dir = write_case(&tmp.path().join("metadata"), &metadata, &base_daemon());
     let result = mcp_call(
         "bind_hold",
         json!({
             "profiles_dir": metadata_dir.join("profiles").display().to_string(),
             "profile": "default",
-            "trigger": "Numpad 4",
+            "trigger": "F6",
             "hold_key": "E",
             "hold_ms": 250
         }),
@@ -537,4 +540,12 @@ fn mcp_validate_and_bind_hold_use_shared_preflight() {
     );
     assert_eq!(original.cloud_last_updated_at, "2026-01-01T00:00:00Z");
     assert_eq!(original.is_new, 1);
+    let existing = written
+        .bindings
+        .iter()
+        .find(|binding| binding.id.as_deref() == Some("b-kp4"))
+        .unwrap();
+    assert_eq!(existing.config_id.as_deref(), Some("cfg-1"));
+    assert_eq!(existing.os_macro_type, "none");
+    assert!(existing.is_passthrough);
 }

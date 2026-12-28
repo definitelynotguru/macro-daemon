@@ -164,8 +164,11 @@ fn nearest_field<'a>(unknown: &str, allowed: &[&'a str]) -> Option<&'a str> {
         let candidate = normalize(field);
         let distance = levenshtein(&norm, &candidate);
         let threshold = (max_len.max(candidate.chars().count()) / 3).max(1);
-        if distance <= threshold && best.map_or(true, |(best_distance, _)| distance < best_distance)
-        {
+        let better = match best {
+            None => true,
+            Some((best_distance, _)) => distance < best_distance,
+        };
+        if distance <= threshold && better {
             best = Some((distance, field));
         }
     }
