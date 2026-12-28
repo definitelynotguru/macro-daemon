@@ -7,6 +7,8 @@ use serde_json::{json, Value};
 
 mod tools;
 
+const PROTOCOL_VERSION: &str = "2024-11-05";
+
 fn main() {
     if let Err(err) = serve() {
         eprintln!("macro-mcp: {err:#}");
@@ -89,7 +91,7 @@ fn dispatch(message: &Value, wire: Wire) {
         return;
     };
     let result = match method {
-        "initialize" => Ok(initialize(message)),
+        "initialize" => Ok(initialize()),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(tool_list()),
         "tools/call" => tool_call(message),
@@ -105,18 +107,9 @@ fn dispatch(message: &Value, wire: Wire) {
     write_message(&response, wire);
 }
 
-fn initialize(message: &Value) -> Value {
-    let requested = message
-        .pointer("/params/protocolVersion")
-        .and_then(Value::as_str)
-        .unwrap_or("2024-11-05");
-    let version = if requested.is_empty() {
-        "2024-11-05"
-    } else {
-        requested
-    };
+fn initialize() -> Value {
     json!({
-        "protocolVersion": version,
+        "protocolVersion": PROTOCOL_VERSION,
         "capabilities": { "tools": {} },
         "serverInfo": {
             "name": "macro-daemon-mcp",
