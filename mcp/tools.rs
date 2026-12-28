@@ -5,7 +5,7 @@ use anyhow::{bail, Context, Result};
 use macro_daemon::clock::RealWait;
 use macro_daemon::config::{
     binding_types, Binding, EventType, Macro, MacroEvent, PlaybackOptions, PlaybackType,
-    ProfileFile, ProfileMeta, ProfileSet, TriggerData, CONFIG_VERSION,
+    ProfileFile, ProfileMeta, ProfileSet, TriggerData, TriggerKey, CONFIG_VERSION,
 };
 use macro_daemon::engine::Runner;
 use macro_daemon::inject::{MockEvent, MockInjector};
@@ -592,12 +592,12 @@ fn build_plan(
         id: Some(binding_id.clone()),
         config_id: None,
         macro_id: Some(macro_id.clone()),
-        trigger_data: TriggerData {
+        trigger_data: TriggerData::Key(TriggerKey {
             hid_code: trigger.hid_usage,
             page: trigger.page,
             trigger_type: 2,
             direction: 1,
-        },
+        }),
         playback_options_data: PlaybackOptions {
             playback_type: PlaybackType::PlayOnce,
             ..PlaybackOptions::default()
@@ -712,7 +712,7 @@ fn build_plan(
         let still_referenced = file
             .bindings
             .iter()
-            .any(|binding| binding.macro_id.as_deref() == Some(id.as_str()));
+            .any(|binding| binding.references_macro(id.as_str()));
         if still_referenced {
             affected_macros.push(AffectedMacro {
                 id: original.id.clone(),
@@ -813,9 +813,10 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 }
 
 fn same_trigger(binding: &Binding, trigger: &ResolvedKey) -> bool {
-    binding.trigger_data.hid_code == trigger.hid_usage
-        && binding.trigger_data.page == trigger.page
-        && binding.trigger_data.direction == 1
+    let TriggerData::Key(key) = &binding.trigger_data else {
+        return false;
+    };
+    key.hid_code == trigger.hid_usage && key.page == trigger.page && key.direction == 1
 }
 
 fn profile_path(dir: &Path, name: &str) -> Result<PathBuf> {
@@ -1448,7 +1449,13 @@ mod tests {
         file.validate().unwrap();
         assert_eq!(file.bindings.len(), 1);
         assert_eq!(file.macros.len(), 1);
-        assert_eq!(file.bindings[0].trigger_data.direction, 1);
+        assert_eq!(
+            file.bindings[0]
+                .trigger_data
+                .as_key()
+                .map(|key| key.direction),
+            Some(1)
+        );
         assert_eq!(
             file.bindings[0].playback_options_data.playback_type,
             PlaybackType::PlayOnce

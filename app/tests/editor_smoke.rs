@@ -512,7 +512,7 @@ fn full_ui_flow_builds_numpad4_e_hold_without_json() {
     click(&mut rt, "key-option-92");
     assert!(rt.state.picker.is_none());
     assert_eq!(
-        rt.state.selected_trigger().unwrap().hid_code,
+        rt.state.selected_trigger().unwrap().as_key().unwrap().hid_code,
         92,
         "Keypad 4 is HID 92"
     );
@@ -571,7 +571,7 @@ fn full_ui_flow_builds_numpad4_e_hold_without_json() {
         binding.trigger_data,
         macro_daemon::config::TriggerData::key(92)
     );
-    assert_ne!(binding.trigger_data.hid_code, 0);
+    assert_ne!(binding.trigger_data.as_key().unwrap().hid_code, 0);
     assert_eq!(binding.playback_options_data, macro_daemon::config::PlaybackOptions::default());
     assert_eq!(
         saved.macros[0].events,
@@ -614,7 +614,7 @@ fn top_row_4_trigger_is_not_keypad_4_in_rune() {
     assert!(options.iter().any(|key| key == "key-option-33"));
     assert!(options.iter().any(|key| key == "key-option-92"));
     click(&mut rt, "key-option-33");
-    assert_eq!(rt.state.selected_trigger().unwrap().hid_code, 33);
+    assert_eq!(rt.state.selected_trigger().unwrap().as_key().unwrap().hid_code, 33);
     let trigger_text = texts_under(&rt, "trigger");
     assert!(trigger_text.iter().any(|text| text == "Trigger: 4 (press)"), "{trigger_text:?}");
     assert!(!trigger_text.iter().any(|text| text.contains("Keypad")));
@@ -627,8 +627,8 @@ fn top_row_4_trigger_is_not_keypad_4_in_rune() {
     )
     .unwrap();
     saved.validate().unwrap();
-    assert_eq!(saved.bindings[0].trigger_data.hid_code, 33);
-    assert_ne!(saved.bindings[0].trigger_data.hid_code, 92);
+    assert_eq!(saved.bindings[0].trigger_data.as_key().unwrap().hid_code, 33);
+    assert_ne!(saved.bindings[0].trigger_data.as_key().unwrap().hid_code, 92);
 }
 
 #[test]
@@ -641,13 +641,13 @@ fn picker_escape_and_cancel_close_without_changing_the_trigger() {
     type_text(&mut rt, "e");
     press_key(&mut rt, Key::Escape);
     assert!(rt.state.picker.is_none());
-    assert_eq!(rt.state.selected_trigger().unwrap().hid_code, 92);
+    assert_eq!(rt.state.selected_trigger().unwrap().as_key().unwrap().hid_code, 92);
 
     open_picker(&mut rt, "trigger");
     type_text(&mut rt, "f5");
     click(&mut rt, "picker-cancel");
     assert!(rt.state.picker.is_none());
-    assert_eq!(rt.state.selected_trigger().unwrap().hid_code, 92);
+    assert_eq!(rt.state.selected_trigger().unwrap().as_key().unwrap().hid_code, 92);
     assert!(rt.state.profiles.iter().all(|doc| !doc.dirty));
     assert_eq!(
         std::fs::read_to_string(dir.join("empty.json")).unwrap(),

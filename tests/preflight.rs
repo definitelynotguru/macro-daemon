@@ -3,7 +3,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use macro_daemon::config::{DaemonConfig, ProfileFile, ProfileSet, RecordingOptions};
+use macro_daemon::config::{DaemonConfig, ProfileFile, ProfileSet, RecordingOptions, TriggerKind};
 use macro_daemon::keymap::Keymap;
 use macro_daemon::preflight;
 use serde_json::{json, Value};
@@ -134,25 +134,294 @@ fn daemon_config_rejects_unknown_fields_with_path_and_suggestion() {
     assert!(text.contains("default_profil"), "{text}");
 }
 
+fn key_trigger(hid: u16) -> Value {
+    json!({"hidCode": hid, "page": 1, "type": 2, "direction": 1})
+}
+
+fn chord_trigger(keys: &[u16], timeout_ms: u32) -> Value {
+    json!({
+        "kind": "chord",
+        "keys": keys
+            .iter()
+            .map(|hid| json!({"hidCode": hid, "page": 1, "type": 2}))
+            .collect::<Vec<_>>(),
+        "timeout_ms": timeout_ms
+    })
+}
+
+fn tap_hold_trigger(tap: Value, hold: Value) -> Value {
+    json!({
+        "kind": "tap_hold",
+        "hidCode": 57,
+        "page": 1,
+        "type": 2,
+        "direction": 1,
+        "tapping_term_ms": 400,
+        "tap": tap,
+        "hold": hold
+    })
+}
+
+fn tap_hold_binding(id: &str, tap: Value, hold: Value) -> Value {
+    json!({
+        "type": "customAction",
+        "id": id,
+        "trigger_data": tap_hold_trigger(tap, hold),
+        "playback_options_data": {"type": 0, "num_repeat": 1, "repeat_delay": 15}
+    })
+}
+
 #[test]
-fn profile_rejects_unsupported_chord_tap_hold_layer_and_device_fields() {
+fn typed_chord_and_tap_hold_profiles_validate_and_roundtrip() {
     let mut chord = base_profile();
-    chord["bindings"][0]["trigger_data"]["hidCode"] = json!(25);
+    chord["bindings"][0]["trigger_data"] = chord_trigger(&[224, 25], 100);
+    let file = preflight::parse_profile(&chord.to_string()).expect("chord profile validates");
+    assert_eq!(file.bindings[0].trigger_data.kind(), TriggerKind::Chord);
+    let round = serde_json::to_value(&file.bindings[0].trigger_data).unwrap();
+    assert_eq!(round["kind"], "chord");
+    assert_eq!(round["keys"].as_array().unwrap().len(), 2);
+    assert_eq!(round["timeout_ms"], 100);
+    let reparsed =
+        preflight::parse_profile(&serde_json::to_string(&file).unwrap()).expect("roundtrip");
+    assert_eq!(reparsed.bindings, file.bindings);
+
+    let mut key_targets = base_profile();
+    key_targets["bindings"][0] = tap_hold_binding(
+        "b-caps",
+        json!({"hidCode": 41, "page": 1, "type": 2}),
+        json!({"hidCode": 224, "page": 1, "type": 2}),
+    );
+    let file =
+        preflight::parse_profile(&key_targets.to_string()).expect("tap-hold key targets validate");
+    assert_eq!(file.bindings[0].trigger_data.kind(), TriggerKind::TapHold);
+    let round = serde_json::to_value(&file.bindings[0].trigger_data).unwrap();
+    assert_eq!(round["kind"], "tap_hold");
+    assert_eq!(round["hidCode"], 57);
+    assert_eq!(round["tapping_term_ms"], 400);
+    assert_eq!(round["tap"]["hidCode"], 41);
+    assert_eq!(round["hold"]["hidCode"], 224);
+    assert!(round.get("key").is_none());
+
+    let mut macro_targets = key_targets.clone();
+    macro_targets["macros"].as_array_mut().unwrap().push(json!({
+        "id": "m-esc", "name": "esc", "events": [
+            {"type": 2, "page": 1, "code": 41, "extraData": 1, "timestamp": 0},
+            {"type": 2, "page": 1, "code": 41, "extraData": 0, "timestamp": 0}
+        ]
+    }));
+    macro_targets["macros"].as_array_mut().unwrap().push(json!({
+        "id": "m-hold", "name": "hold", "events": [
+            {"type": 2, "page": 1, "code": 224, "extraData": 1, "timestamp": 0}
+        ]
+    }));
+    macro_targets["bindings"][0] = tap_hold_binding(
+        "b-caps",
+        json!({"macro_id": "m-esc"}),
+        json!({"macro_id": "m-hold"}),
+    );
+    let file = preflight::parse_profile(&macro_targets.to_string())
+        .expect("tap-hold macro targets validate");
+    let round = serde_json::to_value(&file.bindings[0].trigger_data).unwrap();
+    assert_eq!(round["tap"]["macro_id"], "m-esc");
+    assert_eq!(round["hold"]["macro_id"], "m-hold");
+}
+
+#[test]
+fn typed_triggers_reject_missing_targets_bad_ranges_and_conflicts_with_paths() {
+    let mut missing_chord = base_profile();
+    missing_chord["bindings"][0]["trigger_data"] = chord_trigger(&[224, 25], 100);
+    missing_chord["bindings"][0]["macro_id"] = json!("m-gone");
+    let err = preflight::parse_profile(&missing_chord.to_string())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("bindings[0].macro_id"), "{err}");
+    assert!(err.contains("references missing macro `m-gone`"), "{err}");
+
+    let mut missing_targets = base_profile();
+    missing_targets["bindings"][0] = tap_hold_binding(
+        "b-caps",
+        json!({"macro_id": "m-missing-tap"}),
+        json!({"macro_id": "m-missing-hold"}),
+    );
+    let err = preflight::parse_profile(&missing_targets.to_string())
+        .unwrap_err()
+        .to_string();
+    for needle in [
+        "bindings[0].trigger_data.tap.macro_id",
+        "references missing macro `m-missing-tap`",
+        "bindings[0].trigger_data.hold.macro_id",
+        "references missing macro `m-missing-hold`",
+    ] {
+        assert!(err.contains(needle), "missing {needle}: {err}");
+    }
+
+    let mut binding_macro = base_profile();
+    binding_macro["bindings"][0] = tap_hold_binding(
+        "b-caps",
+        json!({"hidCode": 41, "page": 1, "type": 2}),
+        json!({"hidCode": 224, "page": 1, "type": 2}),
+    );
+    binding_macro["bindings"][0]["macro_id"] = json!("m-e");
+    let err = preflight::parse_profile(&binding_macro.to_string())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("bindings[0].macro_id"), "{err}");
+    assert!(
+        err.contains("defines its own tap and hold targets"),
+        "{err}"
+    );
+
+    let mut one_key = base_profile();
+    one_key["bindings"][0]["trigger_data"] = chord_trigger(&[224], 100);
+    let err = preflight::parse_profile(&one_key.to_string())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("bindings[0].trigger_data.keys"), "{err}");
+    assert!(err.contains("expected 2 to 8"), "{err}");
+
+    let mut timeout = base_profile();
+    timeout["bindings"][0]["trigger_data"] = chord_trigger(&[224, 25], 0);
+    let err = preflight::parse_profile(&timeout.to_string())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("bindings[0].trigger_data.timeout_ms"), "{err}");
+    assert!(err.contains("outside 1..=1000"), "{err}");
+
+    let mut duplicate = base_profile();
+    duplicate["bindings"][0]["trigger_data"] = chord_trigger(&[224, 224], 100);
+    let err = preflight::parse_profile(&duplicate.to_string())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("bindings[0].trigger_data.keys[1]"), "{err}");
+    assert!(err.contains("duplicate key in chord"), "{err}");
+
+    let mut wheel = base_profile();
+    wheel["bindings"][0]["trigger_data"] = json!({
+        "kind": "chord",
+        "keys": [
+            {"hidCode": 0, "page": 0, "type": 1},
+            {"hidCode": 25, "page": 1, "type": 2}
+        ],
+        "timeout_ms": 100
+    });
+    let err = preflight::parse_profile(&wheel.to_string())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("bindings[0].trigger_data.keys[0].type"),
+        "{err}"
+    );
+    assert!(err.contains("cannot be held"), "{err}");
+
+    let mut term = base_profile();
+    term["bindings"][0] = tap_hold_binding(
+        "b-caps",
+        json!({"hidCode": 41, "page": 1, "type": 2}),
+        json!({"hidCode": 224, "page": 1, "type": 2}),
+    );
+    term["bindings"][0]["trigger_data"]["tapping_term_ms"] = json!(0);
+    let err = preflight::parse_profile(&term.to_string())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("bindings[0].trigger_data.tapping_term_ms"),
+        "{err}"
+    );
+    assert!(err.contains("outside 1..=5000"), "{err}");
+
+    let mut mixed = base_profile();
+    mixed["bindings"][0] = tap_hold_binding(
+        "b-caps",
+        json!({"macro_id": "m-e", "hidCode": 41, "page": 1, "type": 2}),
+        json!({"hidCode": 224, "page": 1, "type": 2}),
+    );
+    let err = preflight::parse_profile(&mixed.to_string())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("bindings[0].trigger_data.tap"), "{err}");
+    assert!(err.contains("mixes `macro_id` with key fields"), "{err}");
+
+    let mut empty_target = base_profile();
+    empty_target["bindings"][0] = tap_hold_binding(
+        "b-caps",
+        json!({"hidCode": 41, "page": 1, "type": 2}),
+        json!({}),
+    );
+    let err = preflight::parse_profile(&empty_target.to_string())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("bindings[0].trigger_data.hold"), "{err}");
+    assert!(err.contains("empty or missing fields"), "{err}");
+
+    let mut duplicate_tap = base_profile();
+    let first = tap_hold_binding(
+        "b-caps-1",
+        json!({"hidCode": 41, "page": 1, "type": 2}),
+        json!({"hidCode": 224, "page": 1, "type": 2}),
+    );
+    let second = tap_hold_binding(
+        "b-caps-2",
+        json!({"hidCode": 41, "page": 1, "type": 2}),
+        json!({"hidCode": 224, "page": 1, "type": 2}),
+    );
+    duplicate_tap["bindings"] = json!([first, second]);
+    let err = preflight::parse_profile(&duplicate_tap.to_string())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("bindings[1].trigger_data"), "{err}");
+    assert!(err.contains("duplicate tap_hold trigger"), "{err}");
+
+    let mut plain_conflict = base_profile();
+    plain_conflict["bindings"][0]["trigger_data"] = key_trigger(57);
+    plain_conflict["bindings"]
+        .as_array_mut()
+        .unwrap()
+        .push(tap_hold_binding(
+            "b-caps",
+            json!({"hidCode": 41, "page": 1, "type": 2}),
+            json!({"hidCode": 224, "page": 1, "type": 2}),
+        ));
+    let err = preflight::parse_profile(&plain_conflict.to_string())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("bindings[0].trigger_data"), "{err}");
+    assert!(
+        err.contains("single-key trigger conflicts with tap_hold"),
+        "{err}"
+    );
+
+    let mut chord_conflict = base_profile();
+    chord_conflict["bindings"][0]["trigger_data"] = chord_trigger(&[57, 25], 100);
+    chord_conflict["bindings"]
+        .as_array_mut()
+        .unwrap()
+        .push(tap_hold_binding(
+            "b-caps",
+            json!({"hidCode": 41, "page": 1, "type": 2}),
+            json!({"hidCode": 224, "page": 1, "type": 2}),
+        ));
+    let err = preflight::parse_profile(&chord_conflict.to_string())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("bindings[0].trigger_data.keys[0]"), "{err}");
+    assert!(err.contains("chord key conflicts with tap_hold"), "{err}");
+}
+
+#[test]
+fn profile_rejects_misplaced_trigger_fields_layer_and_device_with_paths() {
+    let mut chord = base_profile();
     chord["bindings"][0]["chord"] = json!({"keys": [224, 25]});
     let err = preflight::parse_profile(&chord.to_string())
         .unwrap_err()
         .to_string();
     assert!(err.contains("bindings[0].chord"), "{err}");
-    assert!(
-        err.contains("multi-key chords are not implemented"),
-        "{err}"
-    );
+    assert!(err.contains("kind\": \"chord"), "{err}");
 
     let mut taphold = base_profile();
     taphold["bindings"][0]["trigger_data"]["hidCode"] = json!(57);
     taphold["bindings"][0]["trigger_data"]["tapping_term_ms"] = json!(400);
-    taphold["bindings"][0]["trigger_data"]["tap"] = json!({"hidCode": 41});
-    taphold["bindings"][0]["trigger_data"]["hold"] = json!({"hidCode": 224});
+    taphold["bindings"][0]["trigger_data"]["tap"] = json!({"hidCode": 41, "page": 1, "type": 2});
+    taphold["bindings"][0]["trigger_data"]["hold"] = json!({"hidCode": 224, "page": 1, "type": 2});
     let err = preflight::parse_profile(&taphold.to_string())
         .unwrap_err()
         .to_string();
@@ -163,10 +432,61 @@ fn profile_rejects_unsupported_chord_tap_hold_layer_and_device_fields() {
     ] {
         assert!(err.contains(path), "missing {path}: {err}");
     }
-    assert!(
-        err.contains("tap-hold triggers are not implemented"),
-        "{err}"
+    assert!(err.contains("not valid for a `key` trigger"), "{err}");
+    assert!(err.contains("kind `tap_hold`"), "{err}");
+
+    let mut nested_key = base_profile();
+    let mut trigger = tap_hold_trigger(
+        json!({"hidCode": 41, "page": 1, "type": 2}),
+        json!({"hidCode": 224, "page": 1, "type": 2}),
     );
+    let object = trigger.as_object_mut().unwrap();
+    for field in ["hidCode", "page", "type", "direction"] {
+        object.remove(field);
+    }
+    object.insert("key".into(), json!({"hidCode": 57, "page": 1, "type": 2}));
+    nested_key["bindings"][0] = tap_hold_binding(
+        "b-caps",
+        json!({"hidCode": 41, "page": 1, "type": 2}),
+        json!({"hidCode": 224, "page": 1, "type": 2}),
+    );
+    nested_key["bindings"][0]["trigger_data"] = trigger;
+    let err = preflight::parse_profile(&nested_key.to_string())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("bindings[0].trigger_data.key"), "{err}");
+    assert!(err.contains("not valid for a `tap_hold` trigger"), "{err}");
+
+    let mut missing_fields = base_profile();
+    missing_fields["bindings"][0]["trigger_data"] = json!({
+        "kind": "chord",
+        "keys": [{"hidCode": 224, "page": 1, "type": 2}]
+    });
+    let err = preflight::parse_profile(&missing_fields.to_string())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("bindings[0].trigger_data.timeout_ms"), "{err}");
+    assert!(err.contains("missing required field `timeout_ms`"), "{err}");
+
+    let mut unknown_kind = base_profile();
+    unknown_kind["bindings"][0]["trigger_data"]["kind"] = json!("combo");
+    let err = preflight::parse_profile(&unknown_kind.to_string())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("bindings[0].trigger_data.kind"), "{err}");
+    assert!(err.contains("unknown trigger kind `combo`"), "{err}");
+
+    let mut misplaced = base_profile();
+    misplaced["bindings"][0] = tap_hold_binding(
+        "b-caps",
+        json!({"hidCode": 41, "page": 1, "type": 2}),
+        json!({"hidCode": 224, "page": 1, "type": 2}),
+    );
+    misplaced["bindings"][0]["trigger_data"]["key"] = json!({"hidCode": 57});
+    let err = preflight::parse_profile(&misplaced.to_string())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("bindings[0].trigger_data.key"), "{err}");
 
     let mut layer = base_profile();
     layer["bindings"][0]["layer"] = json!("nav");
@@ -424,16 +744,45 @@ fn cli_validate_matches_startup_and_separates_device_readiness() {
     }
 
     let mut chord = base_profile();
-    chord["bindings"][0]["chord"] = json!({"keys": [224, 25]});
-    let case = write_case(&tmp.path().join("chord"), &chord, &base_daemon());
+    chord["bindings"][0]["trigger_data"] = chord_trigger(&[224, 25], 100);
+    let case = write_case(&tmp.path().join("chord-valid"), &chord, &base_daemon());
+    let out = daemon_cmd(&case, &["--validate"]);
+    assert!(
+        out.status.success(),
+        "stdout={} stderr={}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let text = stdout(&out);
+    assert!(text.contains("kind=chord"), "{text}");
+    assert!(text.contains("KEY_LEFTCTRL+KEY_V"), "{text}");
+    assert!(text.contains("timeout=100ms"), "{text}");
+
+    let mut broken_chord = chord.clone();
+    broken_chord["bindings"][0]["macro_id"] = json!("m-gone");
+    let case = write_case(
+        &tmp.path().join("chord-broken"),
+        &broken_chord,
+        &base_daemon(),
+    );
+    let out = daemon_cmd(&case, &["--validate"]);
+    assert!(!out.status.success());
+    let text = stderr(&out);
+    assert!(text.contains("bindings[0].macro_id"), "{text}");
+    assert!(text.contains("references missing macro `m-gone`"), "{text}");
+
+    let mut misplaced = base_profile();
+    misplaced["bindings"][0]["chord"] = json!({"keys": [224, 25]});
+    let case = write_case(
+        &tmp.path().join("chord-misplaced"),
+        &misplaced,
+        &base_daemon(),
+    );
     let out = daemon_cmd(&case, &["--validate"]);
     assert!(!out.status.success());
     let text = stderr(&out);
     assert!(text.contains("bindings[0].chord"), "{text}");
-    assert!(
-        text.contains("multi-key chords are not implemented"),
-        "{text}"
-    );
+    assert!(text.contains("kind\": \"chord"), "{text}");
 
     let mut unknown = base_daemon();
     unknown.as_object_mut().unwrap().remove("default_profile");
@@ -465,7 +814,8 @@ fn mcp_validate_and_bind_hold_use_shared_preflight() {
     let tmp = tempfile::tempdir().unwrap();
 
     let mut chord = base_profile();
-    chord["bindings"][0]["chord"] = json!({"keys": [224, 25]});
+    chord["bindings"][0]["trigger_data"] = chord_trigger(&[224, 25], 100);
+    chord["bindings"][0]["macro_id"] = json!("m-gone");
     let chord_dir = tmp.path().join("chord");
     write_case(&chord_dir, &chord, &base_daemon());
     let result = mcp_call(
@@ -474,11 +824,8 @@ fn mcp_validate_and_bind_hold_use_shared_preflight() {
     );
     assert_eq!(result["isError"], true, "{result}");
     let text = tool_text(&result);
-    assert!(text.contains("bindings[0].chord"), "{text}");
-    assert!(
-        text.contains("multi-key chords are not implemented"),
-        "{text}"
-    );
+    assert!(text.contains("bindings[0].macro_id"), "{text}");
+    assert!(text.contains("references missing macro `m-gone`"), "{text}");
 
     let valid_dir = write_case(&tmp.path().join("valid"), &base_profile(), &base_daemon());
     let result = mcp_call(
@@ -488,6 +835,47 @@ fn mcp_validate_and_bind_hold_use_shared_preflight() {
     assert_eq!(result["isError"], false, "{result}");
     let body: Value = serde_json::from_str(&tool_text(&result)).unwrap();
     assert_eq!(body["ok"], true, "{body}");
+
+    let mut tap_hold = base_profile();
+    tap_hold["macros"].as_array_mut().unwrap().push(json!({
+        "id": "m-esc", "name": "esc", "events": [
+            {"type": 2, "page": 1, "code": 41, "extraData": 1, "timestamp": 0},
+            {"type": 2, "page": 1, "code": 41, "extraData": 0, "timestamp": 0}
+        ]
+    }));
+    tap_hold["bindings"][0] = tap_hold_binding(
+        "b-caps",
+        json!({"macro_id": "m-esc"}),
+        json!({"hidCode": 224, "page": 1, "type": 2}),
+    );
+    let tap_hold_dir = write_case(&tmp.path().join("tap-hold"), &tap_hold, &base_daemon());
+    let result = mcp_call(
+        "validate",
+        json!({"profiles_dir": tap_hold_dir.join("profiles").display().to_string()}),
+    );
+    assert_eq!(result["isError"], false, "{}", tool_text(&result));
+    let body: Value = serde_json::from_str(&tool_text(&result)).unwrap();
+    assert_eq!(body["ok"], true, "{body}");
+    let tap_hold_file = tap_hold_dir.join("profiles/default.json");
+    let tap_hold_before = std::fs::read(&tap_hold_file).unwrap();
+    let result = mcp_call(
+        "bind_hold",
+        json!({
+            "profiles_dir": tap_hold_dir.join("profiles").display().to_string(),
+            "profile": "default",
+            "trigger": "CapsLock",
+            "hold_key": "E",
+            "hold_ms": 400
+        }),
+    );
+    assert_eq!(result["isError"], true, "{result}");
+    let text = tool_text(&result);
+    assert!(text.contains("conflicts with tap_hold trigger"), "{text}");
+    assert_eq!(
+        std::fs::read(&tap_hold_file).unwrap(),
+        tap_hold_before,
+        "a conflicting write leaves files byte-identical"
+    );
 
     let existing = chord_dir.join("profiles/default.json");
     let before = std::fs::read(&existing).unwrap();
@@ -503,7 +891,7 @@ fn mcp_validate_and_bind_hold_use_shared_preflight() {
     );
     assert_eq!(result["isError"], true, "{result}");
     let text = tool_text(&result);
-    assert!(text.contains("bindings[0].chord"), "{text}");
+    assert!(text.contains("bindings[0].macro_id"), "{text}");
     assert_eq!(
         std::fs::read(&existing).unwrap(),
         before,

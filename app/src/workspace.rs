@@ -51,14 +51,18 @@ pub struct MacroDraft {
 impl MacroDraft {
     pub fn is_complete(&self) -> bool {
         self.trigger
-            .is_some_and(|trigger| trigger.hid_code != 0)
+            .as_ref()
+            .and_then(|trigger| trigger.as_key())
+            .is_some_and(|key| key.hid_code != 0)
             && !self.events.is_empty()
     }
 
     pub fn missing(&self) -> &'static str {
         let has_trigger = self
             .trigger
-            .is_some_and(|trigger| trigger.hid_code != 0);
+            .as_ref()
+            .and_then(|trigger| trigger.as_key())
+            .is_some_and(|key| key.hid_code != 0);
         match (has_trigger, self.events.is_empty()) {
             (false, true) => "choose a trigger and add events",
             (false, false) => "choose a trigger",
@@ -221,9 +225,10 @@ impl Workspace {
 
     pub fn selected_trigger(&self) -> Option<TriggerData> {
         if let Some(draft) = &self.draft {
-            draft.trigger
+            draft.trigger.clone()
         } else {
-            self.selected_binding().map(|binding| binding.trigger_data)
+            self.selected_binding()
+                .map(|binding| binding.trigger_data.clone())
         }
     }
 
@@ -355,7 +360,7 @@ impl Workspace {
         let Some(draft) = self.draft.take() else {
             return false;
         };
-        let Some(trigger) = draft.trigger else {
+        let Some(trigger) = draft.trigger.clone() else {
             self.draft = Some(draft);
             return false;
         };
@@ -776,9 +781,7 @@ impl Workspace {
         if let Some(doc) = self.open_mut() {
             let before = doc.file.macros.len() + doc.file.bindings.len();
             doc.file.macros.retain(|m| m.id != id);
-            doc.file
-                .bindings
-                .retain(|b| b.macro_id.as_deref() != Some(id));
+            doc.file.bindings.retain(|b| !b.references_macro(id));
             if before != doc.file.macros.len() + doc.file.bindings.len() {
                 doc.dirty = true;
             }

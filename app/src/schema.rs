@@ -370,21 +370,49 @@ pub fn macro_total_ms(events: &[MacroEvent]) -> u64 {
         .sum()
 }
 
-pub fn human_trigger(trigger: &TriggerData, keymap: &Keymap) -> String {
-    let direction = match trigger.direction {
-        -1 => "release",
-        1 => "press",
-        _ => "dir?",
-    };
-    if trigger.trigger_type == 2 && trigger.page != PAGE_PSEUDO {
-        format!(
-            "{} ({direction})",
-            key_name(trigger.page, trigger.hid_code, keymap)
-        )
-    } else if trigger.page == PAGE_PSEUDO && (1..=8).contains(&trigger.hid_code) {
-        format!("Mouse {direction}")
+fn trigger_key_label(key: &macro_daemon::config::TriggerKey, keymap: &Keymap) -> String {
+    if key.trigger_type == 2 && key.page != PAGE_PSEUDO {
+        key_name(key.page, key.hid_code, keymap)
+    } else if key.page == PAGE_PSEUDO && (1..=8).contains(&key.hid_code) {
+        format!("Mouse {}", key.hid_code)
     } else {
-        format!("usage({},{}) ({direction})", trigger.page, trigger.hid_code)
+        format!("usage({},{})", key.page, key.hid_code)
+    }
+}
+
+pub fn human_trigger(trigger: &TriggerData, keymap: &Keymap) -> String {
+    match trigger {
+        TriggerData::Key(key) => {
+            let direction = match key.direction {
+                -1 => "release",
+                1 => "press",
+                _ => "dir?",
+            };
+            if key.trigger_type == 2 && key.page != PAGE_PSEUDO {
+                format!(
+                    "{} ({direction})",
+                    key_name(key.page, key.hid_code, keymap)
+                )
+            } else if key.page == PAGE_PSEUDO && (1..=8).contains(&key.hid_code) {
+                format!("Mouse {direction}")
+            } else {
+                format!("usage({},{}) ({direction})", key.page, key.hid_code)
+            }
+        }
+        TriggerData::Chord(chord) => {
+            let keys = chord
+                .keys
+                .iter()
+                .map(|key| trigger_key_label(key, keymap))
+                .collect::<Vec<_>>()
+                .join(" + ");
+            format!("{keys} (chord {}ms)", chord.timeout_ms)
+        }
+        TriggerData::TapHold(tap_hold) => format!(
+            "{} (tap-hold {}ms)",
+            trigger_key_label(&tap_hold.key(), keymap),
+            tap_hold.tapping_term_ms
+        ),
     }
 }
 

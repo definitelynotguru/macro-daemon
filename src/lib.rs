@@ -20,13 +20,15 @@ pub mod inject;
 pub mod keymap;
 pub mod preflight;
 pub mod readiness;
+pub mod resolver;
 pub mod runtime;
 pub mod trigger;
 
 pub use clock::CancelToken;
 pub use config::{
-    Binding, DaemonConfig, EventType, Macro, MacroEvent, PlaybackOptions, PlaybackType,
-    ProfileFile, ProfileSet, RecordingOptions, TransparentMacroData, TriggerData,
+    Binding, ChordTrigger, DaemonConfig, EventType, Macro, MacroEvent, PlaybackOptions,
+    PlaybackType, ProfileFile, ProfileSet, RecordingOptions, TapHoldTrigger, TransparentMacroData,
+    TriggerData, TriggerKey, TriggerKind, TriggerTarget,
 };
 pub use engine::{plan_offsets, unmatched_presses, PressKind, RunStats, Runner, UnmatchedPress};
 pub use inject::{
@@ -35,6 +37,7 @@ pub use inject::{
 };
 pub use keymap::Keymap;
 pub use preflight::Finding;
+pub use resolver::{TriggerAction, TriggerPlan, TriggerResolver};
 
 /// `MACRO_SPEC.md` sections this crate implements, for the README compatibility table.
 pub const SPEC_COVERAGE: &[(&str, &str)] = &[
@@ -61,7 +64,7 @@ pub const SPEC_COVERAGE: &[(&str, &str)] = &[
     ("C key code mapping", "keymap::Keymap"),
     (
         "D profile/binding model",
-        "config::ProfileFile, trigger::InputSample::matches",
+        "config::ProfileFile, trigger::InputSample::matches, resolver::TriggerResolver",
     ),
     (
         "D.4 per-application rules",
