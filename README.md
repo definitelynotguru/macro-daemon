@@ -16,7 +16,18 @@ The rail is a list of radios and names, flattened across profile files and sorte
 
 ![Event chips for double-tap-f5. The black chip is a 120 ms delay.](app/screenshots/delay-chip.png)
 
-The center is the macro name, then one strip of chips. A key chip is teal. A delay chip is black and shows its milliseconds. The rest of the canvas is empty.
+The center holds the trigger button, the event toolbar, and one strip of chips. A key chip is teal. A delay chip is black and shows its milliseconds. The trigger button shows the binding's trigger key in the keymap's own name, for example **Trigger: Keypad 4 (press)**.
+
+### Author a macro
+
+**+ NEW** starts a draft. The draft lives outside the profile files, so an incomplete macro or a `hidCode: 0` binding is never written. **SAVE** refuses an incomplete draft and leaves the files unchanged. Choosing another macro or **REVERT** discards the draft; **+ NEW** keeps a draft that already has changes and asks you to finish or **REVERT** it. A draft enters the profile as soon as it has a trigger and at least one event.
+
+1. Choose a trigger. Click the trigger button, search the keymap by name, and pick a key. **Keypad 4** is HID 92 and top-row **4** is HID 33; the picker lists them separately.
+2. Add events. **+ PRESS** and **+ RELEASE** append a key press or release after you pick its key. **+ DELAY** inserts a 100 ms delay after the selected event, or at the end when no event is selected.
+3. Edit timing. Click a delay or gap chip, type the milliseconds, and press Enter. The edit shifts later timestamps consistently.
+4. Select, reorder, and delete. Click a chip to select it, then use **MOVE LEFT**, **MOVE RIGHT**, or **DELETE**. Moving an event in a timestamped macro carries its preceding gap; deleting keeps the other events' times.
+
+To build the Numpad 4 to E 400 ms hold without editing JSON, start with **+ NEW**: set the trigger to **Keypad 4**, **+ PRESS** E, **+ DELAY**, click the delay chip and enter `400`, **+ RELEASE** E, **START**, then **SAVE**. Reopen the profile and **START** reports `2 injected, 400 planned ms`. A zero-gap press and release works the same way: select the press and use **+ DELAY** to open a gap between press and release, even after a timestamp-only hold collapses to zero.
 
 ![Bottom bar. Circle button, CLEAR, START, record, REVERT, SAVE.](app/screenshots/bottom-bar.png)
 
@@ -80,13 +91,13 @@ The opt-in browser receiver example ([docs/browser-hold-example.md](docs/browser
 - **Per-app profiles.** Profile selection follows the focused window's executable path, never a window title. Focus comes from `hyprctl`, `swaymsg`, `xdotool`, or `xprop`, tried in that order.
 - **Hot-reload.** `SIGHUP` re-reads the profiles directory and swaps it in atomically. A parse error logs and keeps the previous set. The daemon does not exit on a bad edit.
 - **Self-exclusion.** The daemon's own virtual device is excluded from trigger discovery, so a macro that emits its own trigger key cannot retrigger itself.
-- **Tested without hardware.** 117 tests in the daemon package, including `macro-mcp`, run with no root and no input devices, so CI runs the suite anywhere. `cargo test --workspace` runs all 178.
+- **Tested without hardware.** 118 tests in the daemon package, including `macro-mcp`, run with no root and no input devices, so CI runs the suite anywhere. `cargo test --workspace` runs all 206.
 
 ## Build and install
 
 ```bash
 cargo build --release          # target/release/macro-daemon, macro-mcp, and macro-studio
-cargo test                     # 117 daemon-package tests, including macro-mcp, no root, no devices
+cargo test                     # 118 daemon-package tests, including macro-mcp, no root, no devices
 ```
 
 Rust 1.99 or newer for the workspace (`macro-e2e` sets `rust-version = "1.99"`). Building on Linux needs `libudev-dev`, `libxkbcommon-dev`, and `pkg-config`. Daemon dependencies are `evdev`, `uinput`, `serde`, `serde_json`, `clap`, `anyhow`, `tracing`, `tracing-subscriber`, and `signal-hook`. The `macro-studio` app adds Rune. A windowed run on Linux needs `libxkbcommon-x11-0`. A headless `--snap` run needs a Vulkan driver. On a machine with no GPU, install `mesa-vulkan-drivers` and point `VK_ICD_FILENAMES` at lavapipe. No network calls at run time. The Rune git pin is fetched at build time.
@@ -236,7 +247,7 @@ Both are modelled by one `#[repr(u8)]` enum whose discriminants are the wire val
 
 ## Testing
 
-`cargo test` runs 117 tests in the daemon package, including `macro-mcp`, with no root and no devices. The regression suite pins bugs found by running the daemon, not by reading the spec.
+`cargo test` runs 118 tests in the daemon package, including `macro-mcp`, with no root and no devices. The regression suite pins bugs found by running the daemon, not by reading the spec.
 
 - `readme_worked_example_binds_real_keys`. The README worked example parses and resolves through the keymap, so the F9 trigger is `KEY_F9` and not `KEY_SLASH`.
 - `hotkey_is_matched_in_hid_space_not_evdev_space`. The toggle hotkey resolves in HID usage space, like every other key reference.
@@ -244,7 +255,7 @@ Both are modelled by one `#[repr(u8)]` enum whose discriminants are the wire val
 - `locked_injector_does_not_hold_the_device_across_a_macro`. The device lock releases between macros, so a long macro cannot block the next one.
 - `gate_key_survives_a_profile_switch`. The toggle hotkey still resolves after a profile swap.
 
-The harness package carries 19 more tests and the studio 42. `cargo test --workspace` runs all 178. The hold-timing command and this machine's table are in [Hold timing](#hold-timing).
+The harness package carries 19 more tests and the studio 69. `cargo test --workspace` runs all 206. The hold-timing command and this machine's table are in [Hold timing](#hold-timing).
 
 ### Continuous integration
 
