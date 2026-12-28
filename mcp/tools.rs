@@ -9,7 +9,7 @@ use macro_daemon::config::{
 };
 use macro_daemon::engine::Runner;
 use macro_daemon::inject::{MockEvent, MockInjector};
-use macro_daemon::keymap::Keymap;
+use macro_daemon::keymap::{KeySearchError, Keymap};
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -30,84 +30,22 @@ pub struct ResolvedKey {
 
 pub fn resolve_key(name: &str) -> Result<ResolvedKey> {
     let keymap = Keymap::load_embedded().context("loading embedded keymap")?;
-    resolve_with(&keymap, name)
-}
-
-fn resolve_with(keymap: &Keymap, name: &str) -> Result<ResolvedKey> {
     let query = name.trim();
-    if query.is_empty() {
-        bail!("unknown key `{name}`");
-    }
-    let mut hits: Vec<ResolvedKey> = Vec::new();
-    for candidate in candidate_evdev_names(query) {
-        let Some(evdev) = keymap.by_name(&candidate) else {
-            continue;
-        };
-        let Some((page, code)) = keymap.reverse(evdev) else {
-            continue;
-        };
-        let Some(key) = keymap.lookup(page, code) else {
-            continue;
-        };
-        if hits
-            .iter()
-            .any(|hit| hit.evdev == key.evdev && hit.hid_usage == key.code)
-        {
-            continue;
-        }
-        hits.push(ResolvedKey {
-            query: query.to_string(),
-            evdev_name: key.name.clone(),
-            page: key.page,
-            hid_usage: key.code,
-            evdev: key.evdev,
-        });
-    }
-    match hits.len() {
-        0 => bail!("unknown key `{query}`"),
-        1 => Ok(hits.remove(0)),
-        _ => {
-            let names: Vec<&str> = hits.iter().map(|hit| hit.evdev_name.as_str()).collect();
+    let key = match keymap.search(query) {
+        Ok(key) => key,
+        Err(KeySearchError::Unknown) => bail!("unknown key `{name}`"),
+        Err(KeySearchError::Ambiguous(keys)) => {
+            let names: Vec<&str> = keys.iter().map(|key| key.name.as_str()).collect();
             bail!("ambiguous key `{query}`: {}", names.join(", "));
         }
-    }
-}
-
-fn candidate_evdev_names(query: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let upper = query.to_ascii_uppercase();
-    push_unique(&mut out, upper.clone());
-    if !upper.starts_with("KEY_") {
-        push_unique(&mut out, format!("KEY_{upper}"));
-    }
-
-    let mut body = query.to_ascii_lowercase();
-    if let Some(rest) = body.strip_prefix("key_") {
-        body = rest.to_string();
-    } else if let Some(rest) = body.strip_prefix("key ") {
-        body = rest.to_string();
-    }
-    body = body.replace("numpad", "kp").replace("keypad", "kp");
-    let squashed: String = body
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .collect::<String>()
-        .to_ascii_uppercase();
-    if !squashed.is_empty() {
-        let named = if squashed.starts_with("KEY_") {
-            squashed
-        } else {
-            format!("KEY_{squashed}")
-        };
-        push_unique(&mut out, named);
-    }
-    out
-}
-
-fn push_unique(out: &mut Vec<String>, value: String) {
-    if !value.is_empty() && !out.iter().any(|existing| existing == &value) {
-        out.push(value);
-    }
+    };
+    Ok(ResolvedKey {
+        query: query.to_string(),
+        evdev_name: key.name,
+        page: key.page,
+        hid_usage: key.code,
+        evdev: key.evdev,
+    })
 }
 
 pub struct BindHold {
@@ -1422,6 +1360,28 @@ mod tests {
         assert!(err.contains("unknown key"), "{err}");
         assert!(resolve_key("").is_err());
         assert!(resolve_key("   ").is_err());
+    }
+
+    #[test]
+    fn keycap_labels_and_aliases_resolve_like_the_cli() {
+        for (query, name, code) in [
+            ("Spacebar", "KEY_SPACE", 44),
+            ("Return", "KEY_ENTER", 40),
+            ("LeftControl", "KEY_LEFTCTRL", 224),
+            ("Keypad /", "KEY_KPPSLASH", 84),
+            ("0x42", "KEY_F9", 66),
+        ] {
+            let key = resolve_key(query).unwrap();
+            assert_eq!(
+                (key.evdev_name.as_str(), key.hid_usage),
+                (name, code),
+                "query {query}"
+            );
+        }
+        let err = resolve_key("Ctrl").unwrap_err().to_string();
+        assert!(err.contains("ambiguous key `Ctrl`"), "{err}");
+        assert!(err.contains("KEY_LEFTCTRL"), "{err}");
+        assert!(err.contains("KEY_RIGHTCTRL"), "{err}");
     }
 
     #[test]

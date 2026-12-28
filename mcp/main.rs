@@ -299,7 +299,7 @@ const SAVED_HOLD_PROOF_ARGS: &[ArgSpec] = &[
 const TOOLS: &[ToolSpec] = &[
     ToolSpec {
         name: "resolve_key",
-        description: "Resolve a key name through the daemon keymap. Accepts E, Numpad 4, KEY_KP4, and KP4. Unknown names are an error, not a guess.",
+        description: "Resolve a key name through the daemon keymap. Accepts keycap labels, evdev names, aliases, and HID usages such as E, Numpad 4, KEY_KP4, KP4, Spacebar, LeftControl, and 0x5c. Unknown names are an error, not a guess.",
         args: RESOLVE_KEY_ARGS,
     },
     ToolSpec {
@@ -309,7 +309,7 @@ const TOOLS: &[ToolSpec] = &[
     },
     ToolSpec {
         name: "bind_sequence",
-        description: "Write or update one profile so a trigger press plays an ordered sequence of named key down, up, and tap steps and millisecond delays. Keys resolve through the embedded keymap; there is no command execution or raw key code input. Bounded to 32 steps and 60000 ms total delay. Rejects unknown keys or fields and unbalanced presses. Uses the same preview, replace/preview_token, collision, locking, and validation rules as bind_hold.",
+        description: "Write or update one profile so a trigger press plays an ordered sequence of named key down, up, and tap steps and millisecond delays. Keys resolve through the embedded keymap by label, evdev name, alias, or HID usage; there is no command execution. Bounded to 32 steps and 60000 ms total delay. Rejects unknown keys or fields and unbalanced presses. Uses the same preview, replace/preview_token, collision, locking, and validation rules as bind_hold.",
         args: BIND_SEQUENCE_ARGS,
     },
     ToolSpec {

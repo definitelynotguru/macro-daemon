@@ -18,7 +18,7 @@ use macro_daemon::config::{
 use macro_daemon::engine::{plan_offsets, unmatched_presses, PressKind, Runner, UnmatchedPress};
 use macro_daemon::init;
 use macro_daemon::inject::{Injector, MockInjector, RunInjector, SharedInjector, UinputInjector};
-use macro_daemon::keymap::Keymap;
+use macro_daemon::keymap::{Key, KeySearchError, Keymap};
 use macro_daemon::preflight;
 use macro_daemon::readiness;
 use macro_daemon::resolver::{TriggerAction, TriggerPlan, TriggerResolver};
@@ -46,6 +46,7 @@ struct Cli {
     #[arg(
         long,
         conflicts_with_all = [
+            "key",
             "validate",
             "list_devices",
             "dry_run",
@@ -56,6 +57,24 @@ struct Cli {
         ]
     )]
     init: bool,
+
+    /// Look up a key in the embedded keymap by label, name, or HID usage, then exit.
+    #[arg(
+        long,
+        visible_alias = "lookup-key",
+        value_name = "QUERY",
+        conflicts_with_all = [
+            "init",
+            "validate",
+            "list_devices",
+            "dry_run",
+            "doctor",
+            "trace",
+            "explain_app",
+            "devices",
+        ]
+    )]
+    key: Option<String>,
 
     /// evdev device nodes to read triggers from (repeatable). Overrides the config.
     #[arg(short = 'd', long = "device")]
@@ -101,6 +120,10 @@ fn main() -> Result<()> {
         .with_target(false)
         .init();
 
+    if let Some(query) = &cli.key {
+        return lookup_key(query);
+    }
+
     if cli.init {
         return run_init(&cli);
     }
@@ -140,6 +163,39 @@ fn config_source(cli: &Cli) -> ConfigSource {
         cli.config.clone(),
         cli.profiles.clone(),
         cli.devices.clone(),
+    )
+}
+
+fn lookup_key(query: &str) -> Result<()> {
+    let keymap = Keymap::load_embedded()?;
+    match keymap.search(query) {
+        Ok(key) => {
+            println!("{}", describe_key(&key));
+            Ok(())
+        }
+        Err(KeySearchError::Ambiguous(keys)) => {
+            let mut message = format!(
+                "key `{}` matches {} keys; use a more specific name:",
+                query.trim(),
+                keys.len()
+            );
+            for key in &keys {
+                message.push_str(&format!("\n  {}", describe_key(key)));
+            }
+            bail!("{message}");
+        }
+        Err(KeySearchError::Unknown) => bail!(
+            "unknown key `{}`; try a label or name (`Numpad 4`, `4`, `E`, `LeftCtrl`, `KEY_KP4`) or a HID usage (`0x5c`, `92`)",
+            query.trim()
+        ),
+    }
+}
+
+fn describe_key(key: &Key) -> String {
+    let label = key.label.as_deref().unwrap_or(&key.name);
+    format!(
+        "{label}: hid=0x{:02x} ({}), page={}, evdev={} ({})",
+        key.code, key.code, key.page, key.name, key.evdev
     )
 }
 
