@@ -675,6 +675,7 @@ fn fire(
             let mut wait = macro_daemon::clock::RealWait;
             let mut runner = Runner::new(&mut injection, &keymap, &mut wait).with_jitter(jitter);
 
+            let worker_gate = gate_flag.clone();
             let mut gate = move |_iteration: u32| -> bool {
                 match &gate_flag {
                     Some(f) => f.load(Ordering::SeqCst),
@@ -694,13 +695,30 @@ fn fire(
                 Err(e) => tracing::error!(macro = %label_worker, error = %e, "macro failed"),
             }
 
-            held_worker.lock().unwrap().remove(&run_key);
+            remove_own_gate(&held_worker, &run_key, worker_gate.as_ref());
             inflight_worker.fetch_sub(1, Ordering::SeqCst);
         });
 
     if let Err(e) = spawn {
         inflight.fetch_sub(1, Ordering::SeqCst);
         tracing::error!(macro = %label, error = %e, "could not spawn macro thread");
+    }
+}
+
+fn remove_own_gate(
+    held: &Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    key: &str,
+    gate_flag: Option<&Arc<AtomicBool>>,
+) {
+    let Some(flag) = gate_flag else {
+        return;
+    };
+    let mut map = held.lock().unwrap();
+    if map
+        .get(key)
+        .is_some_and(|current| Arc::ptr_eq(current, flag))
+    {
+        map.remove(key);
     }
 }
 
@@ -751,5 +769,26 @@ mod tests {
             toggles.lock().unwrap().is_empty(),
             "toggleRepeat must reset"
         );
+    }
+
+    #[test]
+    fn stale_worker_only_removes_its_own_gate() {
+        let held: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let old = Arc::new(AtomicBool::new(false));
+        let new = Arc::new(AtomicBool::new(true));
+        held.lock().unwrap().insert("b1".into(), new.clone());
+
+        remove_own_gate(&held, "b1", Some(&old));
+        assert!(
+            held.lock()
+                .unwrap()
+                .get("b1")
+                .is_some_and(|current| Arc::ptr_eq(current, &new)),
+            "a stale worker must not remove the restarted loop's gate"
+        );
+
+        remove_own_gate(&held, "b1", Some(&new));
+        assert!(held.lock().unwrap().is_empty());
     }
 }
