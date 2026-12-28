@@ -820,3 +820,35 @@ fn select_move_and_delete_events_in_rune() {
         vec![MacroEvent::delay(400), MacroEvent::key(8, false)]
     );
 }
+
+#[test]
+fn timestamped_hold_delay_insert_keeps_original_gap_in_rune() {
+    let (_tmp, dir) = temp_profiles(TIMESTAMP_HOLD_EVENTS);
+    let mut rt = runtime_for(&dir);
+    click(&mut rt, "key-0");
+    click(&mut rt, "add-delay");
+    assert!(texts_under(&rt, "delay-1").iter().any(|text| text == "100 ms"));
+    assert!(texts_under(&rt, "gap-2").iter().any(|text| text == "400 ms"));
+    click(&mut rt, "delay-1");
+    type_text(&mut rt, "200");
+    press_key(&mut rt, Key::Enter);
+    assert!(texts_under(&rt, "delay-1").iter().any(|text| text == "200 ms"));
+    assert!(texts_under(&rt, "gap-2").iter().any(|text| text == "400 ms"));
+    click(&mut rt, "start");
+    assert!(
+        status_text(&rt).contains("2 injected, 600 planned ms"),
+        "{}",
+        status_text(&rt)
+    );
+    click(&mut rt, "save");
+    let saved: macro_daemon::config::ProfileFile = serde_json::from_str(
+        &std::fs::read_to_string(dir.join("hold.json")).unwrap(),
+    )
+    .unwrap();
+    saved.validate().unwrap();
+    let events = &saved.macro_by_id("m-hold").unwrap().events;
+    assert_eq!(
+        events.iter().map(|event| event.timestamp).collect::<Vec<_>>(),
+        vec![0, 200, 600]
+    );
+}

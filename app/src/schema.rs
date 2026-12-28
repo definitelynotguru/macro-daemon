@@ -153,9 +153,10 @@ pub fn append_key_event(events: &mut Vec<MacroEvent>, code: u16, pressed: bool) 
 
 /// Insert a Delay event of `ms` after `after`, or at the end when `after` is `None`.
 ///
-/// Sequential macros add a `type:4` row with zero timestamps. Timestamped macros shift the event
-/// at the insertion point and every later event by `ms`, so the next event waits `ms` longer
-/// while all later gaps stay intact. Returns the new event's index.
+/// Sequential macros add a `type:4` row with zero timestamps. Timestamped macros place the delay
+/// at the preceding event's time plus `ms` and shift every event from the insertion point onward
+/// by `ms`, so the new delay is `ms` and all existing gaps stay intact. Returns the new event's
+/// index.
 pub fn insert_delay_after(
     events: &mut Vec<MacroEvent>,
     after: Option<usize>,
@@ -175,12 +176,12 @@ pub fn insert_delay_after(
         events.insert(index, MacroEvent::delay(ms));
         return Ok(index);
     }
-    let base = if index < events.len() {
-        events[index].timestamp
+    let preceding = if index == 0 {
+        0
     } else {
-        plan_offsets(events).into_iter().max().unwrap_or(0) as u32
+        events[index - 1].timestamp
     };
-    let timestamp = u64::from(base) + u64::from(ms);
+    let timestamp = u64::from(preceding) + u64::from(ms);
     if timestamp > u64::from(u32::MAX) {
         return Err(IntervalError::TimestampOverflow);
     }

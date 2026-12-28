@@ -799,12 +799,10 @@ impl Workspace {
         let Some(doc) = self.open_mut() else {
             return;
         };
-        let Some(binding) = doc
-            .file
-            .bindings
-            .iter_mut()
-            .find(|b| b.macro_id.as_deref() == Some(id))
-        else {
+        let Some(binding) = doc.file.bindings.iter_mut().find(|b| {
+            b.macro_id.as_deref() == Some(id)
+                && b.binding_type == macro_daemon::config::binding_types::CUSTOM_ACTION
+        }) else {
             return;
         };
         let before = binding.clone();

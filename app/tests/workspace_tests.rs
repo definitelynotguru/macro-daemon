@@ -1468,3 +1468,80 @@ fn unknown_trigger_or_event_usage_is_rejected() {
     assert_eq!(ws.selected_draft().unwrap().trigger, None);
     assert!(ws.selected_draft().unwrap().events.is_empty());
 }
+
+#[test]
+fn insert_delay_into_timestamped_hold_preserves_following_gap() {
+    let events = vec![
+        MacroEvent::key(8, true),
+        stamped(MacroEvent::key(8, false), 400),
+    ];
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("profiles");
+    write_profile(&dir, "hold.json", &single_macro_file(events));
+    let mut ws = loaded(&dir);
+    ws.select_event(0);
+    assert!(ws.insert_delay());
+    let events = ws.selected().unwrap().events.clone();
+    assert_eq!(
+        events.iter().map(|event| event.timestamp).collect::<Vec<_>>(),
+        vec![0, 100, 500]
+    );
+    assert_eq!(events[1].event_type, EventType::Delay);
+    assert_eq!(events[1].extra_data, DEFAULT_DELAY_MS);
+    assert_eq!(effective_gap_ms(&events, 1), Some(100));
+    assert_eq!(effective_gap_ms(&events, 2), Some(400));
+    assert_eq!(plan_offsets(&events), vec![0, 100, 500]);
+
+    assert_eq!(ws.set_interval_ms("m-1", 1, 200), Ok(true));
+    let events = ws.selected().unwrap().events.clone();
+    assert_eq!(
+        events.iter().map(|event| event.timestamp).collect::<Vec<_>>(),
+        vec![0, 200, 600]
+    );
+    assert_eq!(events[1].extra_data, 200);
+    assert_eq!(effective_gap_ms(&events, 1), Some(200));
+    assert_eq!(effective_gap_ms(&events, 2), Some(400));
+    assert_eq!(plan_offsets(&events), vec![0, 200, 600]);
+    ws.save_open_profile().unwrap();
+    let saved: ProfileFile =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("hold.json")).unwrap()).unwrap();
+    saved.validate().unwrap();
+    let saved_events = &saved.macro_by_id("m-1").unwrap().events;
+    assert_eq!(plan_offsets(saved_events), vec![0, 200, 600]);
+}
+
+#[test]
+fn trigger_picker_only_mutates_the_displayed_custom_action_binding() {
+    let mut file = sample_file();
+    let transparent = Binding {
+        binding_type: binding_types::TRANSPARENT_MACRO.to_string(),
+        id: Some("transparent-m-1".to_string()),
+        config_id: None,
+        macro_id: Some("m-1".to_string()),
+        trigger_data: TriggerData::key(30),
+        playback_options_data: PlaybackOptions::default(),
+        os_macro_type: String::new(),
+        transparent_macro_data: None,
+        is_passthrough: false,
+    };
+    file.bindings.insert(0, transparent);
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("profiles");
+    write_profile(&dir, "sample.json", &file);
+    let mut ws = Workspace::new();
+    ws.load_dir(&dir);
+    ws.select_profile("sample.json");
+    ws.select_macro("m-1");
+    assert_eq!(ws.selected_binding().unwrap().trigger_data.hid_code, 62);
+
+    assert!(ws.choose_trigger(92));
+    let bindings = &ws.open().unwrap().file.bindings;
+    assert_eq!(bindings[0].trigger_data.hid_code, 30, "transparent binding is untouched");
+    assert_eq!(bindings[1].trigger_data.hid_code, 92, "customAction binding updates");
+    assert_eq!(ws.selected_binding().unwrap().trigger_data.hid_code, 92);
+    ws.save_open_profile().unwrap();
+    let saved: ProfileFile =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("sample.json")).unwrap()).unwrap();
+    assert_eq!(saved.bindings[0].trigger_data.hid_code, 30);
+    assert_eq!(saved.bindings[1].trigger_data.hid_code, 92);
+}
