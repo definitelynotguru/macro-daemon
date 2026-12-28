@@ -16,7 +16,7 @@ use macro_daemon::config::{
     TriggerData,
 };
 use macro_daemon::engine::{plan_offsets, Runner};
-use macro_daemon::inject::{Injector, LockedInjector, MockInjector, UinputInjector};
+use macro_daemon::inject::{Injector, MockInjector, SharedInjector, UinputInjector};
 use macro_daemon::keymap::Keymap;
 use macro_daemon::preflight;
 use macro_daemon::readiness;
@@ -169,6 +169,7 @@ fn validate_report(cfg: &DaemonConfig, profiles: &ProfileSet) -> Result<()> {
         eprintln!("warning: {warning}");
     }
     println!("profiles dir: {}", cfg.profiles_dir.display());
+    let keymap = Keymap::load_embedded().ok();
     for (name, prof) in &profiles.profiles {
         let apps = if prof.profile.apps.is_empty() {
             String::from("-")
@@ -197,6 +198,19 @@ fn validate_report(cfg: &DaemonConfig, profiles: &ProfileSet) -> Result<()> {
                 opts.num_repeat,
                 opts.repeat_delay
             );
+        }
+        if let Some(keymap) = &keymap {
+            for macro_def in &prof.macros {
+                if macro_def.is_deleted != 0 {
+                    continue;
+                }
+                for press in macro_daemon::engine::unmatched_presses(&macro_def.events, keymap) {
+                    println!(
+                        "      warning: macro `{}` ({}) leaves {} pressed at end; intentional holds are kept and released on error, cancel, disable, reload, or shutdown",
+                        macro_def.id, macro_def.name, press
+                    );
+                }
+            }
         }
     }
     println!(
@@ -417,8 +431,6 @@ fn signed_tiny(v: u32) -> i32 {
 // Daemon
 // ---------------------------------------------------------------------------
 
-type SharedInjector = Arc<Mutex<Box<dyn Injector>>>;
-
 fn daemon(
     cfg: DaemonConfig,
     profiles: ProfileSet,
@@ -442,15 +454,13 @@ fn daemon(
          focus_poll_ms and debounce_ms; devices and grab require a restart"
     );
 
-    let injector: SharedInjector = if dry_run {
+    let injector: Arc<SharedInjector> = if dry_run {
         tracing::warn!("dry-run: no events will be injected");
-        Arc::new(Mutex::new(
-            Box::new(MockInjector::new()) as Box<dyn Injector>
-        ))
+        Arc::new(SharedInjector::new(Box::new(MockInjector::new())))
     } else {
         let dev = UinputInjector::create(trigger::VIRTUAL_DEVICE_NAME)?;
         tracing::info!(device = dev.describe(), "uinput device created");
-        Arc::new(Mutex::new(Box::new(dev) as Box<dyn Injector>))
+        Arc::new(SharedInjector::new(Box::new(dev)))
     };
 
     let mut devices = runtime.cfg.devices.clone();
@@ -540,9 +550,7 @@ fn daemon(
                     }
                     runtime = outcome.state;
                     focus_poll_ms.store(runtime.cfg.focus_poll_ms, Ordering::Relaxed);
-                    for (_, flag) in held.lock().unwrap().drain() {
-                        flag.store(false, Ordering::SeqCst);
-                    }
+                    stop_active_macros(&held, &toggles, &injector);
                 }
                 Err(e) => {
                     let error = format!("{e:#}");
@@ -567,9 +575,7 @@ fn daemon(
                     );
                     // Bindings from the profile we left are gone; close their loops now or they
                     // keep running until the iteration cap.
-                    for (_, flag) in held.lock().unwrap().drain() {
-                        flag.store(false, Ordering::SeqCst);
-                    }
+                    stop_active_macros(&held, &toggles, &injector);
                 }
             }
         }
@@ -583,7 +589,11 @@ fn daemon(
         if let Some((page, hid)) = runtime.hotkey {
             if sample.is_hotkey(page, hid) {
                 let was = enabled.fetch_xor(true, Ordering::SeqCst);
-                tracing::warn!(enabled = !was, "daemon toggled by hotkey");
+                let now_enabled = !was;
+                tracing::warn!(enabled = now_enabled, "daemon toggled by hotkey");
+                if !now_enabled {
+                    stop_active_macros(&held, &toggles, &injector);
+                }
                 continue;
             }
         }
@@ -702,6 +712,7 @@ fn daemon(
     }
 
     tracing::info!("shutting down");
+    stop_active_macros(&held, &toggles, &injector);
     Ok(())
 }
 
@@ -710,11 +721,23 @@ fn display_app(app: Option<&std::path::Path>) -> String {
         .unwrap_or_default()
 }
 
+fn stop_active_macros(
+    held: &Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    toggles: &Arc<Mutex<HashMap<String, bool>>>,
+    injector: &SharedInjector,
+) {
+    for (_, flag) in held.lock().unwrap().drain() {
+        flag.store(false, Ordering::SeqCst);
+    }
+    toggles.lock().unwrap().clear();
+    injector.release_all();
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fire(
     cfg: &DaemonConfig,
     keymap: &Arc<Keymap>,
-    injector: &SharedInjector,
+    injector: &Arc<SharedInjector>,
     inflight: &Arc<AtomicUsize>,
     held: &Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     toggles: &Arc<Mutex<HashMap<String, bool>>>,
@@ -759,7 +782,6 @@ fn fire(
         }
     };
 
-    let injector = injector.clone();
     let keymap = keymap.clone();
     let inflight = inflight.clone();
     let held_worker = held.clone();
@@ -772,16 +794,17 @@ fn fire(
     // spawn-failure path.
     let label_worker = label.clone();
     let inflight_worker = inflight.clone();
+    let mut injection = injector.run();
 
     let spawn = thread::Builder::new()
         .name(format!("macro:{}", label))
         .spawn(move || {
-            // Lock per emission, not per run: a looping macro sleeps between events and must
-            // not hold the device for its whole lifetime.
-            let mut injection = LockedInjector::new(&injector);
+            // Claim ownership per emission, not per run: a looping macro sleeps between
+            // events and must not hold the device for its whole lifetime.
             let mut wait = macro_daemon::clock::RealWait;
             let mut runner = Runner::new(&mut injection, &keymap, &mut wait).with_jitter(jitter);
 
+            let worker_gate = gate_flag.clone();
             let mut gate = move |_iteration: u32| -> bool {
                 match &gate_flag {
                     Some(f) => f.load(Ordering::SeqCst),
@@ -801,13 +824,30 @@ fn fire(
                 Err(e) => tracing::error!(macro = %label_worker, error = %e, "macro failed"),
             }
 
-            held_worker.lock().unwrap().remove(&run_key);
+            remove_own_gate(&held_worker, &run_key, worker_gate.as_ref());
             inflight_worker.fetch_sub(1, Ordering::SeqCst);
         });
 
     if let Err(e) = spawn {
         inflight.fetch_sub(1, Ordering::SeqCst);
         tracing::error!(macro = %label, error = %e, "could not spawn macro thread");
+    }
+}
+
+fn remove_own_gate(
+    held: &Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    key: &str,
+    gate_flag: Option<&Arc<AtomicBool>>,
+) {
+    let Some(flag) = gate_flag else {
+        return;
+    };
+    let mut map = held.lock().unwrap();
+    if map
+        .get(key)
+        .is_some_and(|current| Arc::ptr_eq(current, flag))
+    {
+        map.remove(key);
     }
 }
 
@@ -822,4 +862,50 @@ fn spawn_signal_thread(stop: Arc<AtomicBool>, reload: Arc<AtomicBool>) -> Result
     flag::register(SIGTERM, stop.clone()).context("registering SIGTERM")?;
     tracing::debug!("signal handlers installed (SIGHUP=reload, SIGINT/SIGTERM=stop)");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_active_macros_clears_gates_and_toggles() {
+        let held: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let toggles: Arc<Mutex<HashMap<String, bool>>> = Arc::new(Mutex::new(HashMap::new()));
+        let flag = Arc::new(AtomicBool::new(true));
+        held.lock().unwrap().insert("b1".into(), flag.clone());
+        toggles.lock().unwrap().insert("b1".into(), true);
+        let injector = SharedInjector::new(Box::new(MockInjector::new()));
+
+        stop_active_macros(&held, &toggles, &injector);
+
+        assert!(!flag.load(Ordering::SeqCst), "loop gates must close");
+        assert!(held.lock().unwrap().is_empty());
+        assert!(
+            toggles.lock().unwrap().is_empty(),
+            "toggleRepeat must reset"
+        );
+    }
+
+    #[test]
+    fn stale_worker_only_removes_its_own_gate() {
+        let held: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let old = Arc::new(AtomicBool::new(false));
+        let new = Arc::new(AtomicBool::new(true));
+        held.lock().unwrap().insert("b1".into(), new.clone());
+
+        remove_own_gate(&held, "b1", Some(&old));
+        assert!(
+            held.lock()
+                .unwrap()
+                .get("b1")
+                .is_some_and(|current| Arc::ptr_eq(current, &new)),
+            "a stale worker must not remove the restarted loop's gate"
+        );
+
+        remove_own_gate(&held, "b1", Some(&new));
+        assert!(held.lock().unwrap().is_empty());
+    }
 }
