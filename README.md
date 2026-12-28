@@ -33,7 +33,7 @@ To build the Numpad 4 to E 400 ms hold without editing JSON, start with **+ NEW*
 
 The circle button prints the profiles directory. **CLEAR** empties the selected macro's events. **START** plays that macro through `MockInjector` and reports the plan. The red circle is record. It does not write events. This build has no keyboard capture. **REVERT** is dim here because the workspace is clean. **SAVE** is orange.
 
-**SAVE** validates before writing. A file the daemon would reject is never written. **REVERT** re-reads the directory and discards unsaved edits, the same semantics as sending the daemon `SIGHUP`.
+**SAVE** validates before writing. A file the daemon would reject is never written. Before writing, SAVE compares the open profile against the version it loaded, using the same `.{name}.json.lock` and atomic replace protocol as `macro-mcp`. If another writer changed or removed the file, SAVE pauses, leaves the disk version untouched, and keeps your edits in a conflict bar: **RELOAD** loads the disk version for that profile, and **OVERWRITE** explicitly writes yours over it. A clean file whose disk version changed is blocked too, so SAVE never clobbers an external update. **REVERT** re-reads the directory and discards unsaved edits and conflicts, the same semantics as sending the daemon `SIGHUP`.
 
 ```bash
 cargo build --workspace          # builds macro-daemon, macro-mcp, and macro-studio
@@ -58,7 +58,7 @@ The tools are `resolve_key`, `bind_hold`, `bind_sequence`, `validate`, `hold_pro
 
 `bind_hold` writes one key held for a duration. `bind_sequence` writes an ordered list of steps: `{"key":"E","action":"down"}` (also `up` and `tap`) or `{"delay_ms":400}`. Keys resolve through the embedded keymap; there is no command execution or raw code input. A sequence is bounded to 32 steps and 60000 ms of total delay, and every pressed key must be released, so invalid, oversized, and unbalanced sequences are rejected without writing. For example, trigger `Numpad 4` with steps `LeftCtrl down`, `C tap`, `LeftCtrl up` plays a copy chord; `E down`, `delay_ms: 400`, `E up` holds E for 400 ms.
 
-`bind_hold` and `bind_sequence` reject unknown arguments and wrong types, and share the same preview, replacement, stale-token, locking, and profile-collision checks. Add `preview:true` to see the proposed file, old binding, new events, affected macros, and a `preview_token` without writing. A conflicting binding without `replace:true` returns `requires_replace` and the replacement plan. Replacing a different binding on the same trigger requires `replace:true`, which removes the displaced binding and any macro left unreferenced; preview with `replace:true` returns a confirmable token. Passing `preview_token` back rejects the request as stale when the file or request changed since the preview. The profile loader rejects two files that declare the same internal profile name and names both files.
+`bind_hold` and `bind_sequence` reject unknown arguments and wrong types, and share the same preview, replacement, stale-token, locking, and profile-collision checks. Add `preview:true` to see the proposed file, old binding, new events, affected macros, and a `preview_token` without writing. A conflicting binding without `replace:true` returns `requires_replace` and the replacement plan. Replacing a different binding on the same trigger requires `replace:true`, which removes the displaced binding and any macro left unreferenced; preview with `replace:true` returns a confirmable token. Passing `preview_token` back rejects the request as stale when the file or request changed since the preview. Editor SAVE and `bind_hold` share the same profile lock and atomic replace, so an editor with stale edits pauses for a conflict instead of overwriting a concurrent MCP write. The profile loader rejects two files that declare the same internal profile name and names both files.
 
 `initialize` negotiates the MCP protocol version `2024-11-05`. The response returns `2024-11-05` when the client requests that version or an unsupported one. A client that needs another version should disconnect, as the MCP lifecycle specifies.
 
@@ -92,14 +92,15 @@ The opt-in browser receiver example ([docs/browser-hold-example.md](docs/browser
 - **Recovered pacing.** Timestamp offsets and `type:4` delay events replay exactly as recorded. `jitter_ms` exists because a user may want it and ships at 0. The recovered format has no jitter field, and adding randomness makes replay less faithful.
 - **Per-app profiles.** Profile selection follows the focused window's executable path, never a window title. Focus comes from `hyprctl`, `swaymsg`, `xdotool`, or `xprop`, tried in that order. Exact path rules outrank basename rules; ties break by profile name, then rule order. `--explain-app PATH` prints the winning rule and every lower-ranked match.
 - **Hot-reload.** `SIGHUP` re-reads `daemon.json` and the profiles directory atomically, then re-evaluates the focused app without waiting for a focus change. Live fields are `profiles_dir`, `default_profile`, `jitter_ms`, `toggle_hotkey`, `focus_poll_ms`, and `debounce_ms`; changing `focus_poll_ms` wakes the focus watcher immediately. `devices` and `grab` are restart-only; the reload log names them when they differ. Any read, parse, semantic, or duplicate-name error logs and keeps the previous working config, profiles, hotkey, and selection. The daemon does not exit on a bad edit. CLI `--profiles` and `-d` overrides persist across reload. If startup read the implicit `./daemon.json`, removing it or leaving it dangling makes reload fail and retain the running settings.
+- **Prompt stop.** Disabling the daemon, a `SIGHUP` reload, a profile switch, and shutdown cancel every active run, including `playOnce` and `repeatNTimes`, during waits. Held keys release in reverse order, stopped runs emit no new presses, and releasing a held trigger stops a while-pressed loop, while toggle loops finish the current pass before the gate closes. An unmatched press at normal completion remains an intentional hold. In the library, `Runner::with_cancel(CancelToken)` is the stop signal, separate from the loop gate, and `RunStats::cancelled` reports a stop.
 - **Self-exclusion.** The daemon's own virtual device is excluded from trigger discovery, so a macro that emits its own trigger key cannot retrigger itself.
-- **Tested without hardware.** 133 tests in the daemon package, including `macro-mcp`, run with no root and no input devices, so CI runs the suite anywhere. `cargo test --workspace` runs all 221.
+- **Tested without hardware.** 154 tests in the daemon package, including `macro-mcp`, run with no root and no input devices, so CI runs the suite anywhere. `cargo test --workspace` runs all 266.
 
 ## Build and install
 
 ```bash
 cargo build --release          # target/release/macro-daemon, macro-mcp, and macro-studio
-cargo test                     # 133 daemon-package tests, including macro-mcp, no root, no devices
+cargo test                     # 154 daemon-package tests, including macro-mcp, no root, no devices
 ```
 
 Rust 1.99 or newer for the workspace (`macro-e2e` sets `rust-version = "1.99"`). Building on Linux needs `libudev-dev`, `libxkbcommon-dev`, and `pkg-config`. Daemon dependencies are `evdev`, `uinput`, `serde`, `serde_json`, `clap`, `anyhow`, `tracing`, `tracing-subscriber`, and `signal-hook`. The `macro-studio` app adds Rune. A windowed run on Linux needs `libxkbcommon-x11-0`. A headless `--snap` run needs a Vulkan driver. On a machine with no GPU, install `mesa-vulkan-drivers` and point `VK_ICD_FILENAMES` at lavapipe. No network calls at run time. The Rune git pin is fetched at build time.
@@ -144,7 +145,7 @@ macro-daemon --dry-run             # real triggers, logged injections, no /dev/u
 
 `--validate` runs the same semantic checks as startup. Unknown fields in `daemon.json` or a profile fail with their JSON path and a suggested fix. Explicitly supported metadata (`recordingOptions`, `cloud_last_updated_at`, `is_deleted`, `is_new`, `config_id`, `os_macro_type`, `transparent_macro_data`) is kept. Unsupported chord, tap-hold, layer, and device-scoped fields are rejected instead of being discarded. `toggle_hotkey` must resolve through `keymap.json`, and `grab: true` refuses any profile with `is_passthrough` bindings. Hardware readiness (`/dev/uinput`, trigger devices, focus probe) is printed separately and does not change `--validate`'s exit code, so valid files pass on a machine with no devices. With `grab: true`, the trigger check also probes the exclusive grab and releases it. `--doctor` reports config validity and device readiness, and exits 0 only when the daemon could start.
 
-`SIGINT` and `SIGTERM` shut down cleanly. An optional hotkey in `daemon.json`, `"toggle_hotkey": "KEY_F11"`, suspends and resumes the daemon without stopping it. The event is swallowed and never reaches the macro engine. `SIGHUP` reloads `daemon.json` and profiles from disk, validating both as one atomic replacement before applying the winning app rule for the current focus. A failed reload keeps the previous working config and profiles.
+`SIGINT` and `SIGTERM` shut down cleanly. An optional hotkey in `daemon.json`, `"toggle_hotkey": "KEY_F11"`, suspends and resumes the daemon without stopping it. The event is swallowed and never reaches the macro engine. `SIGHUP` reloads `daemon.json` and profiles from disk, validating both as one atomic replacement before applying the winning app rule for the current focus. A failed reload keeps the previous working config and profiles. Suspending the daemon stops active playback before ignoring later triggers.
 
 ## Configuration
 
@@ -255,7 +256,7 @@ Both are modelled by one `#[repr(u8)]` enum whose discriminants are the wire val
 
 ## Testing
 
-`cargo test` runs 133 tests in the daemon package, including `macro-mcp`, with no root and no devices. The regression suite pins bugs found by running the daemon, not by reading the spec.
+`cargo test` runs 154 tests in the daemon package, including `macro-mcp`, with no root and no devices. The regression suite pins bugs found by running the daemon, not by reading the spec.
 
 - `readme_worked_example_binds_real_keys`. The README worked example parses and resolves through the keymap, so the F9 trigger is `KEY_F9` and not `KEY_SLASH`.
 - `hotkey_is_matched_in_hid_space_not_evdev_space`. The toggle hotkey resolves in HID usage space, like every other key reference.
@@ -264,8 +265,9 @@ Both are modelled by one `#[repr(u8)]` enum whose discriminants are the wire val
 - `gate_key_survives_a_profile_switch`. The toggle hotkey still resolves after a profile swap.
 - `reload_failures_retain_previous_working_state`. Invalid daemon config, duplicate profile names, missing directories, and grab/passthrough conflicts keep the previous config, profiles, hotkey, and active selection on SIGHUP.
 - `reload_reevaluates_exact_priority_while_focus_stays_fixed`. An exact path rule beats an alphabetically earlier basename rule, and reload reselects the fixed focused app so simulated input hits the new profile on the very next trigger.
+- `cancel_mid_wait_interrupts_every_playback_mode_and_only_cleans_up`. A stop during a wait releases held keys and emits no later press in every playback mode. Daemon disable, reload, profile switch, shutdown, and trigger release use the same stop path.
 
-The harness package carries 19 more tests and the studio 69. `cargo test --workspace` runs all 221. The hold-timing command and this machine's table are in [Hold timing](#hold-timing).
+The harness package carries 19 more tests and the studio 93. `cargo test --workspace` runs all 266. The hold-timing command and this machine's table are in [Hold timing](#hold-timing).
 
 ### Continuous integration
 
