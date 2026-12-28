@@ -850,6 +850,27 @@ fn release_all_releases_held_mouse_button() {
 }
 
 #[test]
+fn closed_run_release_fails_when_barrier_left_input_down() {
+    let recorder = SharedRecorder::new();
+    let shared = Arc::new(SharedInjector::new(Box::new(recorder.clone())));
+    let mut run = shared.run();
+    run.key(KEY_A, true).unwrap();
+    recorder.fail_on(KEY_A, false);
+    shared.release_all();
+    assert_eq!(recorder.down(), vec![KEY_A], "failed release stays pending");
+    let error = run.key(KEY_A, false).unwrap_err();
+    assert!(
+        error.to_string().contains("no longer active"),
+        "closed run must not report a failed physical release as emitted: {error}"
+    );
+    assert_eq!(
+        key_events(&recorder.events()),
+        vec![(KEY_A, true)],
+        "no key-up was emitted after the failed barrier release"
+    );
+}
+
+#[test]
 fn release_all_retries_failed_release_on_next_barrier() {
     let recorder = SharedRecorder::new();
     let shared = Arc::new(SharedInjector::new(Box::new(recorder.clone())));

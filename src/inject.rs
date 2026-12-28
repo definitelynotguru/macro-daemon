@@ -244,8 +244,9 @@ impl Injector for LockedInjector<'_> {
     }
 }
 
+/// A key or mouse button currently down on the shared device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum HeldInput {
+pub enum HeldInput {
     Key(i32),
     Button(i32),
 }
@@ -335,6 +336,14 @@ impl SharedInjector {
         state.runs.retain(|_, run| run.active);
     }
 
+    /// Inputs still physically down after [`SharedInjector::release_all`].
+    ///
+    /// Empty after a clean barrier; failed key-up attempts remain listed because the
+    /// physical input is still held.
+    pub fn remaining_held(&self) -> Vec<HeldInput> {
+        self.lock().down.clone()
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, SharedState> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -374,6 +383,9 @@ impl SharedInjector {
             return Ok(());
         };
         if run.closed {
+            if state.down.contains(&input) {
+                return Err(anyhow::Error::new(RunClosed));
+            }
             return Ok(());
         }
         if run.claims.contains(&input) {
