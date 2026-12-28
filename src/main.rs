@@ -2126,15 +2126,33 @@ mod tests {
         );
         assert_eq!(status["held_inputs"][0]["intentional"], true);
 
-        tracker.finish(
-            RunFinish {
-                iterations: 1,
-                injected: 1,
-                skipped: 0,
-                cancelled: true,
-            },
-            None,
+        tracker.record_cleanup_release(
+            1,
+            Instant::now(),
+            HeldInput::Key { evdev: 30 },
         );
+        let after_cleanup = monitor.snapshot();
+        assert_eq!(after_cleanup.held_inputs.len(), 1);
+        assert_eq!(
+            after_cleanup.held_inputs[0].input,
+            HeldInput::Key { evdev: 30 }
+        );
+        assert!(after_cleanup.held_inputs[0].intentional);
+
+        let observation = tracker
+            .finish(
+                RunFinish {
+                    iterations: 1,
+                    injected: 1,
+                    skipped: 0,
+                    cancelled: true,
+                },
+                None,
+            )
+            .expect("stopping run still finishes");
+        assert_eq!(observation.events_total, 1);
+        assert_eq!(observation.held_at_end, vec![HeldInput::Key { evdev: 30 }]);
+        assert!(observation.holds.is_empty());
         let after = monitor.snapshot();
         assert_eq!(after.held_inputs.len(), 1);
         assert_eq!(after.held_inputs[0].input, HeldInput::Key { evdev: 30 });

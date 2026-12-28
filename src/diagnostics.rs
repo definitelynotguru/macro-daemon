@@ -524,6 +524,7 @@ struct MonitorState {
     revision: u64,
     active: BTreeMap<u64, ActiveRunState>,
     held: BTreeMap<HeldInput, HeldEntry>,
+    failed_holds: BTreeSet<HeldInput>,
     finished: VecDeque<EngineObservation>,
     status_path: Option<PathBuf>,
     status_writer: Option<Arc<StatusWriter>>,
@@ -582,6 +583,7 @@ impl RunMonitor {
                 revision: 0,
                 active: BTreeMap::new(),
                 held: BTreeMap::new(),
+                failed_holds: BTreeSet::new(),
                 finished: VecDeque::new(),
                 status_path: path,
                 status_writer,
@@ -653,6 +655,7 @@ impl RunMonitor {
         let keep: BTreeSet<HeldInput> = remaining.iter().copied().collect();
         let mut state = self.lock();
         let now = Instant::now();
+        state.failed_holds = keep.clone();
         state.held.retain(|input, _| keep.contains(input));
         for input in &keep {
             let entry = state.held.entry(*input).or_insert_with(|| HeldEntry {
@@ -757,7 +760,19 @@ impl RunTracker {
         action: InputAction,
     ) {
         let mut state = self.monitor.lock();
-        let MonitorState { active, held, .. } = &mut *state;
+        let failed_cleanup = plan_index.is_none()
+            && action
+                .held_input()
+                .is_some_and(|(input, pressed)| !pressed && state.failed_holds.contains(&input));
+        if failed_cleanup {
+            return;
+        }
+        let MonitorState {
+            active,
+            held,
+            failed_holds,
+            ..
+        } = &mut *state;
         let Some(run) = active.get_mut(&self.run_id) else {
             return;
         };
@@ -821,6 +836,9 @@ impl RunTracker {
                     if entry.owners.is_empty() {
                         held.remove(&input);
                     }
+                }
+                if plan_index.is_some() {
+                    failed_holds.remove(&input);
                 }
             }
         }

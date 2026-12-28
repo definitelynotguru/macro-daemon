@@ -383,6 +383,9 @@ impl SharedInjector {
             return Ok(());
         };
         if run.closed {
+            if state.down.contains(&input) {
+                return Err(anyhow::Error::new(RunClosed));
+            }
             return Ok(());
         }
         if run.claims.contains(&input) {

@@ -153,7 +153,9 @@ shutdown marks cancelled runs stopping and clears released held entries through
 `RunMonitor::settle_held` after `SharedInjector::release_all`. The next snapshot
 reports no active runs for the stopped work, and workers still record their
 cancelled observations. An input whose key-up fails stays listed as an
-intentional hold, because it is still physically down. Shutdown writes a final
+intentional hold, because it is still physically down; a closed run cannot
+report that failed release as emitted, so no cleanup release event is recorded
+for it and `held_at_end` keeps the stuck input. Shutdown writes a final
 synchronous snapshot after the barrier.
 
 The same observation feeds the `macro finished` log fields `planned_ms`,
