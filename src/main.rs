@@ -16,6 +16,7 @@ use macro_daemon::config::{
     TriggerData,
 };
 use macro_daemon::engine::{plan_offsets, Runner};
+use macro_daemon::init;
 use macro_daemon::inject::{Injector, MockInjector, SharedInjector, UinputInjector};
 use macro_daemon::keymap::Keymap;
 use macro_daemon::preflight;
@@ -39,6 +40,21 @@ struct Cli {
     /// Override the profiles directory.
     #[arg(long)]
     profiles: Option<PathBuf>,
+
+    /// Create starter daemon.json and profiles/default.json, then exit. Never overwrites.
+    #[arg(
+        long,
+        conflicts_with_all = [
+            "validate",
+            "list_devices",
+            "dry_run",
+            "doctor",
+            "trace",
+            "explain_app",
+            "devices",
+        ]
+    )]
+    init: bool,
 
     /// evdev device nodes to read triggers from (repeatable). Overrides the config.
     #[arg(short = 'd', long = "device")]
@@ -84,6 +100,10 @@ fn main() -> Result<()> {
         .with_target(false)
         .init();
 
+    if cli.init {
+        return run_init(&cli);
+    }
+
     let source = config_source(&cli);
     let (cfg, implicit_config_loaded) = source.load_startup()?;
 
@@ -120,6 +140,22 @@ fn config_source(cli: &Cli) -> ConfigSource {
         cli.profiles.clone(),
         cli.devices.clone(),
     )
+}
+
+fn run_init(cli: &Cli) -> Result<()> {
+    let config = cli
+        .config
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(init::DEFAULT_CONFIG));
+    let profiles = cli
+        .profiles
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(init::DEFAULT_PROFILES_DIR));
+    let scaffold = init::scaffold(&config, &profiles)?;
+    println!("created {}", scaffold.config_path.display());
+    println!("created {}", scaffold.profile_path.display());
+    println!("starter configuration validated; run `macro-daemon --validate` to inspect it");
+    Ok(())
 }
 
 fn explain_app(cfg: &DaemonConfig, profiles: &ProfileSet, app: &std::path::Path) -> Result<()> {
