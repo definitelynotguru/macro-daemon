@@ -245,28 +245,20 @@ fn same_target(a: &Path, b: &Path) -> bool {
 }
 
 fn reject_symlink_components(path: &Path, label: &str) -> Result<()> {
-    let absolute = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .context("resolving current directory")?
-            .join(path)
-    };
-    let mut prefix = PathBuf::new();
-    for component in absolute.components() {
-        prefix.push(component.as_os_str());
-        if matches!(component, Component::CurDir) {
-            continue;
+    let mut cursor = Some(path);
+    while let Some(dir) = cursor {
+        if dir.as_os_str().is_empty() || dir == Path::new(".") {
+            return Ok(());
         }
-        match std::fs::symlink_metadata(&prefix) {
+        match std::fs::symlink_metadata(dir) {
             Ok(meta) if meta.file_type().is_symlink() => bail!(
                 "{label} `{}` crosses symlink `{}`; --init left every path unchanged",
                 path.display(),
-                prefix.display()
+                dir.display()
             ),
-            Ok(_) => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => break,
-            Err(err) => return Err(err).with_context(|| format!("checking {}", prefix.display())),
+            Ok(_) => return Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => cursor = dir.parent(),
+            Err(err) => return Err(err).with_context(|| format!("checking {}", dir.display())),
         }
     }
     Ok(())

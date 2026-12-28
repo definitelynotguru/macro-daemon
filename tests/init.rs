@@ -353,6 +353,50 @@ fn init_refuses_dangling_symlinks_without_following_them() {
     assert!(!profiles_link.join("missing-dir").exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn init_allows_symlinked_ancestors_above_existing_target_parent() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let real = tmp.path().join("real");
+    std::fs::create_dir_all(real.join("proj")).unwrap();
+    symlink(&real, tmp.path().join("home")).unwrap();
+    let out = daemon(
+        tmp.path(),
+        &[
+            "--init",
+            "--config",
+            "home/proj/daemon.json",
+            "--profiles",
+            "home/proj/profiles",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "stdout={} stderr={}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(real.join("proj/daemon.json").is_file());
+    assert!(real.join("proj/profiles/default.json").is_file());
+    let out = daemon(
+        tmp.path(),
+        &["--config", "home/proj/daemon.json", "--validate"],
+    );
+    assert!(
+        out.status.success(),
+        "stdout={} stderr={}",
+        stdout(&out),
+        stderr(&out)
+    );
+    assert!(
+        stdout(&out).contains("profiles dir: home/proj/profiles"),
+        "{}",
+        stdout(&out)
+    );
+}
+
 #[test]
 fn init_adds_starter_beside_existing_valid_profiles() {
     let tmp = tempfile::tempdir().unwrap();
