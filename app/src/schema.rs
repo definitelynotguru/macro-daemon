@@ -1,12 +1,135 @@
+use std::fmt;
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use macro_daemon::config::{
     binding_types, Binding, EventType, MacroEvent, PlaybackOptions, TriggerData,
 };
+use macro_daemon::engine::plan_offsets;
 use macro_daemon::keymap::{Keymap, PAGE_PSEUDO};
 
 pub const KEY_EVENT_WIDTH_PX: f32 = 56.0;
+pub const MAX_INTERVAL_MS: u32 = 3_600_000;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IntervalError {
+    MissingMacro,
+    MissingEvent,
+    NotEditable,
+    NotANumber,
+    OutOfRange,
+    TimestampOverflow,
+}
+
+impl fmt::Display for IntervalError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            IntervalError::MissingMacro => write!(f, "no macro selected"),
+            IntervalError::MissingEvent => write!(f, "no event at that position"),
+            IntervalError::NotEditable => {
+                write!(f, "this event carries no editable interval")
+            }
+            IntervalError::NotANumber => write!(f, "interval must be a whole number of ms"),
+            IntervalError::OutOfRange => {
+                write!(f, "interval must be 0 to {MAX_INTERVAL_MS} ms")
+            }
+            IntervalError::TimestampOverflow => {
+                write!(f, "that interval would overflow the timestamp range")
+            }
+        }
+    }
+}
+
+impl std::error::Error for IntervalError {}
+
+pub fn parse_interval_ms(text: &str) -> Result<u32, IntervalError> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(IntervalError::NotANumber);
+    }
+    let ms: u32 = trimmed
+        .parse()
+        .map_err(|_| IntervalError::OutOfRange)?;
+    if ms > MAX_INTERVAL_MS {
+        return Err(IntervalError::OutOfRange);
+    }
+    Ok(ms)
+}
+
+/// Effective milliseconds between event `index` and the event before it.
+///
+/// In sequential macros this equals a delay event's `extraData`; in timestamped macros it is
+/// derived from adjacent absolute timestamps, including implicit gaps with no delay event.
+pub fn effective_gap_ms(events: &[MacroEvent], index: usize) -> Option<u64> {
+    if index >= events.len() {
+        return None;
+    }
+    let offsets = plan_offsets(events);
+    let previous = if index == 0 { 0 } else { offsets[index - 1] as i64 };
+    Some((offsets[index] as i64 - previous).max(0) as u64)
+}
+
+/// Set the interval immediately before event `index`, preserving all later spacing.
+///
+/// Sequential macros write the delay's `extraData`; timestamped macros shift the timestamps from
+/// `index` onward by the same delta. Returns `false` when the value is already in effect.
+pub fn set_interval_ms(
+    events: &mut [MacroEvent],
+    index: usize,
+    ms: u32,
+) -> Result<bool, IntervalError> {
+    if index >= events.len() {
+        return Err(IntervalError::MissingEvent);
+    }
+    let absolute = events.iter().any(|e| e.timestamp > 0);
+    if !absolute {
+        if events[index].event_type != EventType::Delay {
+            return Err(IntervalError::NotEditable);
+        }
+        if events[index].extra_data == ms {
+            return Ok(false);
+        }
+        if ms > MAX_INTERVAL_MS {
+            return Err(IntervalError::OutOfRange);
+        }
+        events[index].extra_data = ms;
+        return Ok(true);
+    }
+    let offsets = plan_offsets(events);
+    let previous = if index == 0 { 0 } else { offsets[index - 1] as i64 };
+    let old_gap = offsets[index] as i64 - previous;
+    if i64::from(ms) == old_gap.max(0) {
+        return Ok(false);
+    }
+    if ms > MAX_INTERVAL_MS {
+        return Err(IntervalError::OutOfRange);
+    }
+    let delta = i64::from(ms) - old_gap;
+    let mut shifted = Vec::with_capacity(events.len() - index);
+    for event in &events[index..] {
+        let next = i64::from(event.timestamp) + delta;
+        if !(0..=i64::from(u32::MAX)).contains(&next) {
+            return Err(IntervalError::TimestampOverflow);
+        }
+        shifted.push(next as u32);
+    }
+    let is_delay = events[index].event_type == EventType::Delay;
+    for (offset, timestamp) in shifted.into_iter().enumerate() {
+        events[index + offset].timestamp = timestamp;
+    }
+    if is_delay {
+        events[index].extra_data = ms;
+    }
+    if !events.iter().any(|e| e.timestamp > 0) {
+        for event in events
+            .iter_mut()
+            .filter(|event| event.event_type == EventType::Delay)
+        {
+            event.extra_data = 0;
+        }
+    }
+    Ok(true)
+}
 
 pub struct PlaybackEntry {
     pub code: u8,
