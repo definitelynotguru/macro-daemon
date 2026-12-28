@@ -20,6 +20,7 @@ pub mod inject;
 pub mod keymap;
 pub mod preflight;
 pub mod readiness;
+pub mod runtime;
 pub mod trigger;
 
 pub use config::{
@@ -58,5 +59,8 @@ pub const SPEC_COVERAGE: &[(&str, &str)] = &[
         "D profile/binding model",
         "config::ProfileFile, trigger::InputSample::matches",
     ),
-    ("D.4 per-application rules", "apprule::FocusWatcher"),
+    (
+        "D.4 per-application rules",
+        "config::ProfileSet::explain_app, runtime::RuntimeState, apprule::FocusWatcher",
+    ),
 ];
