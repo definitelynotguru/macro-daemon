@@ -29,9 +29,21 @@ The center holds the trigger button, the event toolbar, and one strip of chips. 
 
 To build the Numpad 4 to E 400 ms hold without editing JSON, start with **+ NEW**: set the trigger to **Keypad 4**, **+ PRESS** E, **+ DELAY**, click the delay chip and enter `400`, **+ RELEASE** E, **START**, then **SAVE**. Reopen the profile and **START** reports `2 injected, 400 planned ms`. A zero-gap press and release works the same way: select the press and use **+ DELAY** to open a gap between press and release, even after a timestamp-only hold collapses to zero.
 
+### Record and trim
+
+The red record button captures physical keys typed while the editor window is focused. Click it with a macro selected, or with a draft open, to start. The stage switches to a recording panel showing **RECORDING**, the elapsed time, a pulse, a **FOCUSED WINDOW ONLY** badge, the captured key chips and pauses, and **CANCEL** and **STOP** buttons. The bottom bar switches to **RECORDING**, the elapsed time, and a red square stop button. Click either stop button to keep the take; **CANCEL** discards it and leaves the macro untouched.
+
+Only physical keys delivered to the focused recording panel are captured. The editor installs no background keyboard hook: when recording is off, no capture handler is mounted, and captured keys are never written to a log. Switching to another window, or moving focus to another control, ends the take automatically and keeps what was captured. Recording also stops at 2 minutes or 256 key transitions. Keys still held when the take ends get release events in reverse press order, so the macro never leaves a key down. Key repeats are ignored, and keys the embedded keymap does not support are skipped and counted in the panel.
+
+Each captured press and release becomes a key event, and the measured pause between them becomes a `type:4` delay row with zero timestamps. Recording drops dead air before the first key and after the last. Key times use the input arrival time when the host provides one and otherwise the frame clock rounded to milliseconds.
+
+![Recording panel. RECORDING with elapsed time, the focused-window-only badge, a Leftshift press chip, a 400 ms pause, a Leftshift release chip, and Cancel and Stop buttons.](app/screenshots/recording.png)
+
+A kept take replaces the selected macro's events and marks the profile dirty, or fills the open draft. It then reuses the normal editor: click a delay chip to change a measured interval, click **START** to play it, and click **SAVE** to validate and write it. **TRIM** removes leading and trailing delay rows and any leading timestamp offset, so the macro starts at its first event. It is dim when there is nothing to trim.
+
 ![Bottom bar. Circle button, CLEAR, START, record, REVERT, SAVE.](app/screenshots/bottom-bar.png)
 
-The circle button prints the profiles directory. **CLEAR** empties the selected macro's events. **START** plays that macro through `MockInjector` and reports the plan. The red circle is record. It does not write events. This build has no keyboard capture. **REVERT** is dim here because the workspace is clean. **SAVE** is orange.
+The circle button prints the profiles directory. **CLEAR** empties the selected macro's events. **START** plays that macro through `MockInjector` and reports the plan. The red record button starts focused-window recording; while a take runs, the bar shows **RECORDING**, the elapsed time, and a red square stop button instead of CLEAR, START, REVERT, and SAVE. **REVERT** is dim here because the workspace is clean. **SAVE** is orange.
 
 **SAVE** validates before writing. A file the daemon would reject is never written. **REVERT** re-reads the directory and discards unsaved edits, the same semantics as sending the daemon `SIGHUP`.
 
@@ -91,7 +103,7 @@ The opt-in browser receiver example ([docs/browser-hold-example.md](docs/browser
 - **Per-app profiles.** Profile selection follows the focused window's executable path, never a window title. Focus comes from `hyprctl`, `swaymsg`, `xdotool`, or `xprop`, tried in that order.
 - **Hot-reload.** `SIGHUP` re-reads the profiles directory and swaps it in atomically. A parse error logs and keeps the previous set. The daemon does not exit on a bad edit.
 - **Self-exclusion.** The daemon's own virtual device is excluded from trigger discovery, so a macro that emits its own trigger key cannot retrigger itself.
-- **Tested without hardware.** 118 tests in the daemon package, including `macro-mcp`, run with no root and no input devices, so CI runs the suite anywhere. `cargo test --workspace` runs all 206.
+- **Tested without hardware.** 118 tests in the daemon package, including `macro-mcp`, run with no root and no input devices, so CI runs the suite anywhere. `cargo test --workspace` runs all 221.
 
 ## Build and install
 
@@ -255,7 +267,7 @@ Both are modelled by one `#[repr(u8)]` enum whose discriminants are the wire val
 - `locked_injector_does_not_hold_the_device_across_a_macro`. The device lock releases between macros, so a long macro cannot block the next one.
 - `gate_key_survives_a_profile_switch`. The toggle hotkey still resolves after a profile swap.
 
-The harness package carries 19 more tests and the studio 69. `cargo test --workspace` runs all 206. The hold-timing command and this machine's table are in [Hold timing](#hold-timing).
+The harness package carries 19 more tests and the studio 84, including Rune-driven recording, focus-loss, and trim tests. `cargo test --workspace` runs all 221. The hold-timing command and this machine's table are in [Hold timing](#hold-timing).
 
 ### Continuous integration
 

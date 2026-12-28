@@ -1,7 +1,10 @@
 use macro_daemon::config::{EventType, MacroEvent};
 use macro_daemon::engine::plan_offsets;
 use rune::tok::{motion, TextStyle};
-use rune::{color, Color, Cx, El, Key, KeyEvent, ScrollSpec, Shape, Tx, col, el, row, text, text_input};
+use rune::{
+    color, Color, Cx, Cycle, El, Key, KeyEvent, ScrollSpec, Shape, Tx, col, el, row, text,
+    text_input,
+};
 
 use crate::keymenu::key_choices;
 use crate::schema::{event_label, human_trigger, key_name};
@@ -169,7 +172,9 @@ fn stage(ws: &Workspace) -> El {
 }
 
 fn canvas(ws: &Workspace) -> El {
-    let content = if ws.picker.is_some() {
+    let content = if ws.recording.is_some() {
+        recording_panel(ws)
+    } else if ws.picker.is_some() {
         picker_panel(ws)
     } else {
         col()
@@ -301,6 +306,9 @@ fn event_tools(ws: &Workspace) -> El {
                 ws.delete_selected_event();
             },
         ))
+        .child(tool("trim", "TRIM", ws.can_trim_selected(), |ws, _| {
+            ws.trim_selected();
+        }))
 }
 
 fn tool(
@@ -640,6 +648,25 @@ fn arrow(down: bool) -> El {
 }
 
 fn bottom_bar(ws: &Workspace) -> El {
+    if let Some(active) = ws.recording.as_ref() {
+        return row()
+            .key("bottom")
+            .w_full()
+            .h(36.0)
+            .gap(8.0)
+            .items_center()
+            .child(text("RECORDING").font(BTN).color(record_red()))
+            .child(
+                text(format!(
+                    "focused window · {}",
+                    format_elapsed(active.elapsed_ms)
+                ))
+                .font(CAPTION)
+                .color(muted()),
+            )
+            .child(el().grow(1.0))
+            .child(record_button(true));
+    }
     let dirty = ws.dirty();
     row()
         .key("bottom")
@@ -651,7 +678,7 @@ fn bottom_bar(ws: &Workspace) -> El {
         .child(action("clear", "CLEAR", button_bg(), text_color(), Workspace::clear_selected_events))
         .child(el().grow(1.0))
         .child(action("start", "START", button_bg(), text_color(), Workspace::play_selected))
-        .child(record())
+        .child(record_button(false))
         .child(revert(dirty))
         .child(action("save", "SAVE", orange(), Color::WHITE, save_profile))
 }
@@ -674,17 +701,249 @@ fn gear() -> El {
         )
 }
 
-fn record() -> El {
-    el().key("record")
+fn record_button(recording: bool) -> El {
+    let label = if recording { "Stop" } else { "Record" };
+    let mut button = el()
+        .key("record")
         .size(28.0, 28.0)
-        .radius(14.0)
+        .radius(if recording { 4.0 } else { 14.0 })
         .fill(record_red())
-        .label("Record")
-        .on_press(|ws: &mut Workspace| {
-            ws.status = Status::Info(
-                "recording needs a keyboard; nothing was written".to_string(),
-            );
+        .center()
+        .role("button")
+        .label(label)
+        .focusable(false)
+        .preserve_focus_on_press(true)
+        .motion(motion::SNAPPY)
+        .on_press_tx(|ws: &mut Workspace, tx: &mut Tx| {
+            ws.toggle_recording(tx);
+        });
+    if recording {
+        button = button.child(el().size(8.0, 8.0).radius(1.5).fill(Color::WHITE));
+    }
+    button
+}
+
+const RECORD_PULSE_STOPS: &[(f32, f32)] = &[(0.0, 1.0), (0.5, 0.35), (1.0, 1.0)];
+
+fn pulse_dot() -> El {
+    el().key("record-pulse")
+        .size(10.0, 10.0)
+        .radius(5.0)
+        .fill(record_red())
+        .cycle(Cycle {
+            period: 1.2,
+            phase: 0.0,
+            stops: RECORD_PULSE_STOPS,
+            still: 1.0,
+            fps: Cycle::DISPLAY_RATE,
         })
+}
+
+fn format_elapsed(ms: u64) -> String {
+    format!("{:.2} s", ms as f64 / 1000.0)
+}
+
+fn recording_panel(ws: &Workspace) -> El {
+    let Some(active) = ws.recording.as_ref() else {
+        return el();
+    };
+    let capture = &active.capture;
+    let key_count = capture.key_count();
+    let ignored = capture.ignored();
+    let held: Vec<String> = capture
+        .held_codes()
+        .iter()
+        .map(|code| key_name(macro_daemon::keymap::PAGE_KEYBOARD, *code, &ws.keymap))
+        .collect();
+    let header = row()
+        .key("record-head")
+        .w_full()
+        .gap(10.0)
+        .items_center()
+        .child(pulse_dot())
+        .child(text("RECORDING").font(TITLE).color(Color::WHITE))
+        .child(
+            text(format_elapsed(active.elapsed_ms))
+                .key("record-elapsed")
+                .font(CHIP)
+                .color(text_color()),
+        )
+        .child(el().grow(1.0))
+        .child(
+            el().key("record-scope")
+                .h(22.0)
+                .px(8.0)
+                .radius(11.0)
+                .border(1.0, record_red())
+                .center()
+                .child(text("FOCUSED WINDOW ONLY").font(LABEL).color(record_red())),
+        );
+    let instruction = text(
+        "Keys pressed in this window are captured. STOP keeps the take; CANCEL discards it. Switching windows stops recording.",
+    )
+    .font(CAPTION)
+    .color(muted());
+    let mut content = row()
+        .key("record-preview-content")
+        .h(26.0)
+        .gap(8.0)
+        .items_center();
+    if capture.events().is_empty() {
+        content = content.child(text("Waiting for keys...").font(CAPTION).color(muted()));
+    } else {
+        let mut previous = 0u32;
+        for (index, key) in capture.events().iter().enumerate() {
+            if index > 0 {
+                let gap = key.at_ms.saturating_sub(previous);
+                if gap > 0 {
+                    content = content.child(preview_gap(index, u64::from(gap)));
+                }
+            }
+            let label = key_name(macro_daemon::keymap::PAGE_KEYBOARD, key.code, &ws.keymap);
+            content = content.child(preview_key(index, &label, key.pressed));
+            previous = key.at_ms;
+        }
+    }
+    let strip = row()
+        .key("record-preview")
+        .w_full()
+        .scroll_x()
+        .child(content);
+    let stats = format!(
+        "{key_count} key event{} · {} planned ms",
+        if key_count == 1 { "" } else { "s" },
+        capture.span_ms()
+    );
+    let mut footer = row()
+        .key("record-footer")
+        .w_full()
+        .gap(10.0)
+        .items_center()
+        .child(text(stats).font(CAPTION).color(row_text()))
+        .child(el().grow(1.0));
+    if ignored > 0 {
+        footer = footer.child(
+            text(format!(
+                "{ignored} unsupported key event{} ignored",
+                if ignored == 1 { "" } else { "s" }
+            ))
+            .font(CAPTION)
+            .color(muted()),
+        );
+    }
+    footer = footer
+        .child(panel_action(
+            "record-cancel",
+            "Cancel recording",
+            "CANCEL",
+            button_bg(),
+            text_color(),
+            |ws, tx| {
+                ws.cancel_recording(tx);
+            },
+        ))
+        .child(panel_action(
+            "stop-recording",
+            "Stop recording",
+            "STOP",
+            record_red(),
+            Color::WHITE,
+            |ws, tx| {
+                ws.stop_recording(tx);
+            },
+        ));
+    let mut panel = col()
+        .key("record-panel")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .padding(18.0)
+        .gap(12.0)
+        .fill(edit_bg())
+        .border(1.0, record_red())
+        .radius(4.0)
+        .focusable(true)
+        .preserve_focus_on_press(true)
+        .on_physical_input(|ws: &mut Workspace, event: &rune::PhysicalInput, tx: &mut Tx| {
+            ws.record_physical_input(event, tx)
+        })
+        .child(header)
+        .child(instruction)
+        .child(strip)
+        .child(
+            text("Pauses between keys become editable intervals. TRIM removes dead air at either end.")
+                .key("record-hint")
+                .font(CAPTION)
+                .color(muted()),
+        );
+    if !held.is_empty() {
+        panel = panel.child(
+            text(format!(
+                "Held: {} (released when recording ends)",
+                held.join(", ")
+            ))
+            .key("record-held")
+            .font(CAPTION)
+            .color(record_red()),
+        );
+    }
+    panel
+        .child(el().grow(1.0))
+        .child(footer)
+}
+
+fn preview_gap(index: usize, gap: u64) -> El {
+    row()
+        .key(format!("record-gap-{index}"))
+        .h(26.0)
+        .px(7.0)
+        .gap(5.0)
+        .radius(3.0)
+        .fill(delay_bg())
+        .items_center()
+        .child(clock_glyph())
+        .child(text(format!("{gap} ms")).font(CHIP).color(Color::WHITE))
+}
+
+fn preview_key(index: usize, label: &str, down: bool) -> El {
+    row()
+        .key(format!("record-key-{index}"))
+        .h(26.0)
+        .px(6.0)
+        .gap(5.0)
+        .radius(3.0)
+        .fill(teal())
+        .items_center()
+        .label(format!(
+            "Captured {label} {}",
+            if down { "press" } else { "release" }
+        ))
+        .child(key_glyph())
+        .child(text(label.to_string()).font(CHIP).color(Color::WHITE))
+        .child(arrow(down))
+}
+
+fn panel_action(
+    key: &'static str,
+    label: &'static str,
+    caption: &'static str,
+    fill: Color,
+    fg: Color,
+    press: fn(&mut Workspace, &mut Tx),
+) -> El {
+    el().key(key)
+        .h(30.0)
+        .px(12.0)
+        .radius(4.0)
+        .fill(fill)
+        .center()
+        .role("button")
+        .label(label)
+        .focusable(false)
+        .preserve_focus_on_press(true)
+        .motion(motion::SNAPPY)
+        .on_press_tx(press)
+        .child(text(caption).font(BTN).color(fg))
 }
 
 fn revert(dirty: bool) -> El {
