@@ -645,6 +645,26 @@ fn tap_hold_macro_targets_emit_once_and_reset_cleans_up_active_holds() {
 }
 
 #[test]
+fn duplicate_plain_key_bindings_both_fire_and_release_on_one_press() {
+    let profile = profile_json(
+        json!([
+            macro_json("m-a", key_events(8)),
+            macro_json("m-b", key_events(9))
+        ]),
+        json!([
+            binding_json("b-a", "m-a", key_obj(HID_A)),
+            binding_json("b-b", "m-b", key_obj(HID_A)),
+        ]),
+    );
+    let mut resolver = resolver_for(&profile, 0);
+    assert_eq!(press(&mut resolver, HID_A, 0), vec![fire(0), fire(1)]);
+    assert_eq!(
+        release(&mut resolver, HID_A, 10),
+        vec![release_binding(0), release_binding(1)]
+    );
+}
+
+#[test]
 fn ordinary_keys_fire_immediately_and_wheel_pulses_keep_working() {
     let wheel_trigger = json!({"hidCode": 0, "page": 0, "type": 1, "direction": 1});
     let profile = profile_json(

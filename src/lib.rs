@@ -19,6 +19,7 @@ pub mod engine;
 pub mod init;
 pub mod inject;
 pub mod keymap;
+pub mod overlaps;
 pub mod preflight;
 pub mod readiness;
 pub mod resolver;
