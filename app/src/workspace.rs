@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -21,6 +22,26 @@ pub struct ProfileDoc {
     baseline: ProfileFile,
     pub conflict: Option<SaveConflict>,
 }
+
+impl ProfileDoc {
+    fn sync_dirty(&mut self) {
+        self.dirty = self.file != self.baseline;
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct TimelineState {
+    events: Vec<MacroEvent>,
+    selected_event: Option<usize>,
+}
+
+#[derive(Default)]
+struct TimelineHistory {
+    undo: Vec<TimelineState>,
+    redo: Vec<TimelineState>,
+}
+
+const MAX_UNDO: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SaveConflictKind {
@@ -138,6 +159,7 @@ pub struct Workspace {
     pub picker_query: TextEdit,
     pub recording: Option<ActiveRecording>,
     pub status: Status,
+    history: HashMap<(String, String), TimelineHistory>,
 }
 
 const RECORD_POLL_S: f64 = 0.1;
@@ -174,11 +196,13 @@ impl Workspace {
             picker_query: TextEdit::default(),
             recording: None,
             status: Status::Idle,
+            history: HashMap::new(),
         }
     }
 
     pub fn load_dir(&mut self, dir: &Path) {
         self.recording = None;
+        self.history.clear();
         self.dir = dir.to_path_buf();
         self.interval_edit = None;
         self.interval_draft = TextEdit::default();
@@ -269,6 +293,177 @@ impl Workspace {
 
     pub fn has_conflicts(&self) -> bool {
         self.profiles.iter().any(|doc| doc.conflict.is_some())
+    }
+
+    fn timeline_key(&self) -> Option<(String, String)> {
+        let file_name = self.open_profile.clone()?;
+        let macro_id = self.selected_macro.clone()?;
+        if let Some(draft) = &self.draft {
+            return (draft.id == macro_id).then_some((file_name, macro_id));
+        }
+        let doc = self
+            .profiles
+            .iter()
+            .find(|doc| doc.file_name == file_name)?;
+        doc.file.macro_by_id(&macro_id)?;
+        Some((file_name, macro_id))
+    }
+
+    fn timeline_state(&self, key: &(String, String)) -> Option<TimelineState> {
+        let selected = self.open_profile.as_deref() == Some(key.0.as_str())
+            && self.selected_macro.as_deref() == Some(key.1.as_str());
+        let selected_event = if selected { self.selected_event } else { None };
+        if self.open_profile.as_deref() == Some(key.0.as_str()) {
+            if let Some(draft) = &self.draft {
+                if draft.id == key.1 {
+                    return Some(TimelineState {
+                        events: draft.events.clone(),
+                        selected_event,
+                    });
+                }
+            }
+        }
+        let doc = self.profiles.iter().find(|doc| doc.file_name == key.0)?;
+        let macro_def = doc.file.macro_by_id(&key.1)?;
+        Some(TimelineState {
+            events: macro_def.events.clone(),
+            selected_event,
+        })
+    }
+
+    fn selected_timeline(&self) -> Option<((String, String), TimelineState)> {
+        let key = self.timeline_key()?;
+        let state = self.timeline_state(&key)?;
+        Some((key, state))
+    }
+
+    fn push_undo(&mut self, key: (String, String), state: TimelineState) {
+        let history = self.history.entry(key).or_default();
+        history.undo.push(state);
+        if history.undo.len() > MAX_UNDO {
+            history.undo.remove(0);
+        }
+        history.redo.clear();
+    }
+
+    fn discard_draft(&mut self) {
+        if let Some(draft) = self.draft.take() {
+            if let Some(file_name) = self.open_profile.clone() {
+                self.history.remove(&(file_name, draft.id));
+            }
+        }
+    }
+
+    fn clear_profile_history(&mut self, file_name: &str) {
+        self.history.retain(|(file, _), _| file != file_name);
+    }
+
+    pub fn can_undo(&self) -> bool {
+        if self.recording.is_some() {
+            return false;
+        }
+        self.timeline_key()
+            .and_then(|key| self.history.get(&key))
+            .is_some_and(|history| !history.undo.is_empty())
+    }
+
+    pub fn can_redo(&self) -> bool {
+        if self.recording.is_some() {
+            return false;
+        }
+        self.timeline_key()
+            .and_then(|key| self.history.get(&key))
+            .is_some_and(|history| !history.redo.is_empty())
+    }
+
+    pub fn undo_selected(&mut self) -> bool {
+        self.apply_history(true)
+    }
+
+    pub fn redo_selected(&mut self) -> bool {
+        self.apply_history(false)
+    }
+
+    fn apply_history(&mut self, undo: bool) -> bool {
+        if self.recording.is_some() {
+            return false;
+        }
+        if !self.commit_interval_edit() {
+            return false;
+        }
+        let Some(key) = self.timeline_key() else {
+            self.status = Status::Error("no macro selected".to_string());
+            return false;
+        };
+        let Some(current) = self.timeline_state(&key) else {
+            return false;
+        };
+        let Some(history) = self.history.get_mut(&key) else {
+            self.status = Status::Info(format!(
+                "nothing to {}",
+                if undo { "undo" } else { "redo" }
+            ));
+            return false;
+        };
+        let restored = if undo {
+            let Some(state) = history.undo.pop() else {
+                self.status = Status::Info("nothing to undo".to_string());
+                return false;
+            };
+            history.redo.push(current);
+            state
+        } else {
+            let Some(state) = history.redo.pop() else {
+                self.status = Status::Info("nothing to redo".to_string());
+                return false;
+            };
+            history.undo.push(current);
+            state
+        };
+        if !self.apply_timeline_state(&key, restored) {
+            return false;
+        }
+        self.status = Status::Info(if undo {
+            "undid last edit".to_string()
+        } else {
+            "redid last edit".to_string()
+        });
+        true
+    }
+
+    fn apply_timeline_state(&mut self, key: &(String, String), state: TimelineState) -> bool {
+        let selected = self.open_profile.as_deref() == Some(key.0.as_str())
+            && self.selected_macro.as_deref() == Some(key.1.as_str());
+        if self.open_profile.as_deref() == Some(key.0.as_str()) {
+            if let Some(draft) = self.draft.as_mut() {
+                if draft.id == key.1 {
+                    draft.events = state.events;
+                    let len = draft.events.len();
+                    if selected {
+                        self.selected_event = state.selected_event.filter(|index| *index < len);
+                    }
+                    return true;
+                }
+            }
+        }
+        let Some(doc) = self.profiles.iter_mut().find(|doc| doc.file_name == key.0) else {
+            return false;
+        };
+        let Some(macro_def) = doc
+            .file
+            .macros
+            .iter_mut()
+            .find(|m| m.id == key.1 && m.is_deleted == 0)
+        else {
+            return false;
+        };
+        macro_def.events = state.events;
+        let len = macro_def.events.len();
+        doc.sync_dirty();
+        if selected {
+            self.selected_event = state.selected_event.filter(|index| *index < len);
+        }
+        true
     }
 
     pub fn open(&self) -> Option<&ProfileDoc> {
@@ -366,7 +561,7 @@ impl Workspace {
             return;
         }
         self.recording = None;
-        self.draft = None;
+        self.discard_draft();
         self.close_picker();
         self.open_profile = Some(file_name.to_string());
         self.clear_selection();
@@ -387,7 +582,7 @@ impl Workspace {
             return;
         }
         self.recording = None;
-        self.draft = None;
+        self.discard_draft();
         self.close_picker();
         self.selected_macro = Some(id.to_string());
         self.selected_event = None;
@@ -436,6 +631,7 @@ impl Workspace {
             id = format!("{base}-{suffix}");
             suffix += 1;
         }
+        self.discard_draft();
         self.recording = None;
         self.draft = Some(MacroDraft {
             id: id.clone(),
@@ -480,7 +676,7 @@ impl Workspace {
             is_new: 0,
         });
         doc.file.bindings.push(binding);
-        doc.dirty = true;
+        doc.sync_dirty();
         self.selected_macro = Some(draft.id);
         true
     }
@@ -605,10 +801,14 @@ impl Workspace {
         }
         let action = if pressed { "press" } else { "release" };
         let key_label = key_name(macro_daemon::keymap::PAGE_KEYBOARD, code, &self.keymap);
+        let before = self.selected_timeline();
         if self.draft.is_some() {
             let index = append_key_event(&mut self.draft.as_mut().unwrap().events, code, pressed);
             self.selected_event = Some(index);
             self.materialize_draft();
+            if let Some((key, state)) = before {
+                self.push_undo(key, state);
+            }
             self.status = Status::Info(format!("inserted {key_label} {action}"));
             return true;
         }
@@ -630,9 +830,12 @@ impl Workspace {
                 return false;
             };
             let index = append_key_event(&mut macro_def.events, code, pressed);
-            doc.dirty = true;
+            doc.sync_dirty();
             index
         };
+        if let Some((key, state)) = before {
+            self.push_undo(key, state);
+        }
         self.selected_event = Some(index);
         self.status = Status::Info(format!("inserted {key_label} {action}"));
         true
@@ -650,6 +853,7 @@ impl Workspace {
             self.selected_event = None;
         }
         let after = self.selected_event;
+        let before = self.selected_timeline();
         if self.draft.is_some() {
             let outcome = insert_delay_after(
                 &mut self.draft.as_mut().unwrap().events,
@@ -660,6 +864,9 @@ impl Workspace {
                 Ok(index) => {
                     self.selected_event = Some(index);
                     self.materialize_draft();
+                    if let Some((key, state)) = before {
+                        self.push_undo(key, state);
+                    }
                     self.status = Status::Info(format!("inserted {DEFAULT_DELAY_MS} ms delay"));
                     true
                 }
@@ -688,12 +895,15 @@ impl Workspace {
             };
             let outcome = insert_delay_after(&mut macro_def.events, after, DEFAULT_DELAY_MS);
             if outcome.is_ok() {
-                doc.dirty = true;
+                doc.sync_dirty();
             }
             outcome
         };
         match outcome {
             Ok(index) => {
+                if let Some((key, state)) = before {
+                    self.push_undo(key, state);
+                }
                 self.selected_event = Some(index);
                 self.status = Status::Info(format!("inserted {DEFAULT_DELAY_MS} ms delay"));
                 true
@@ -713,6 +923,7 @@ impl Workspace {
             self.status = Status::Error("select an event first".to_string());
             return false;
         };
+        let before = self.selected_timeline();
         if let Some(draft) = self.draft.as_mut() {
             let outcome = delete_event(&mut draft.events, index);
             let len = draft.events.len();
@@ -723,6 +934,9 @@ impl Workspace {
                     } else {
                         Some(index.min(len - 1))
                     };
+                    if let Some((key, state)) = before {
+                        self.push_undo(key, state);
+                    }
                     self.status = Status::Info("deleted event".to_string());
                     true
                 }
@@ -751,7 +965,7 @@ impl Workspace {
             };
             let outcome = delete_event(&mut macro_def.events, index);
             if outcome.is_ok() {
-                doc.dirty = true;
+                doc.sync_dirty();
             }
             outcome
         };
@@ -763,6 +977,9 @@ impl Workspace {
                 } else {
                     Some(index.min(len - 1))
                 };
+                if let Some((key, state)) = before {
+                    self.push_undo(key, state);
+                }
                 self.status = Status::Info("deleted event".to_string());
                 true
             }
@@ -782,11 +999,15 @@ impl Workspace {
             return false;
         };
         let direction = if delta < 0 { "left" } else { "right" };
+        let before = self.selected_timeline();
         if let Some(draft) = self.draft.as_mut() {
             let outcome = move_event(&mut draft.events, index, delta);
             return match outcome {
                 Ok(Some(new_index)) => {
                     self.selected_event = Some(new_index);
+                    if let Some((key, state)) = before {
+                        self.push_undo(key, state);
+                    }
                     self.status = Status::Info(format!("moved event {direction}"));
                     true
                 }
@@ -819,13 +1040,16 @@ impl Workspace {
             };
             let outcome = move_event(&mut macro_def.events, index, delta);
             if matches!(outcome, Ok(Some(_))) {
-                doc.dirty = true;
+                doc.sync_dirty();
             }
             outcome
         };
         match outcome {
             Ok(Some(new_index)) => {
                 self.selected_event = Some(new_index);
+                if let Some((key, state)) = before {
+                    self.push_undo(key, state);
+                }
                 self.status = Status::Info(format!("moved event {direction}"));
                 true
             }
@@ -848,12 +1072,16 @@ impl Workspace {
         if !self.commit_interval_edit() {
             return false;
         }
+        let before = self.selected_timeline();
         if let Some(draft) = self.draft.as_mut() {
             let changed = trim_events(&mut draft.events);
             if changed {
                 self.selected_event = None;
                 self.status = Status::Info("trimmed boundary delays".to_string());
                 self.materialize_draft();
+                if let Some((key, state)) = before {
+                    self.push_undo(key, state);
+                }
             } else {
                 self.status = Status::Info("nothing to trim".to_string());
             }
@@ -878,12 +1106,15 @@ impl Workspace {
             };
             let changed = trim_events(&mut macro_def.events);
             if changed {
-                doc.dirty = true;
+                doc.sync_dirty();
             }
             changed
         };
         if changed {
             self.selected_event = None;
+            if let Some((key, state)) = before {
+                self.push_undo(key, state);
+            }
             self.status = Status::Info("trimmed boundary delays".to_string());
         } else {
             self.status = Status::Info("nothing to trim".to_string());
@@ -895,6 +1126,7 @@ impl Workspace {
         if !self.commit_interval_edit() {
             return;
         }
+        let file_name = self.open_profile.clone();
         let Some(doc) = self.open_mut() else {
             return;
         };
@@ -924,9 +1156,12 @@ impl Workspace {
             binding.macro_id = Some(new_id.clone());
             doc.file.bindings.push(binding);
         }
-        doc.dirty = true;
+        doc.sync_dirty();
         self.recording = None;
-        self.draft = None;
+        self.discard_draft();
+        if let Some(file_name) = file_name {
+            self.history.remove(&(file_name, new_id.clone()));
+        }
         self.close_picker();
         self.selected_macro = Some(new_id);
         self.selected_event = None;
@@ -939,18 +1174,25 @@ impl Workspace {
         }
         self.recording = None;
         if self.draft.as_ref().is_some_and(|draft| draft.id == id) {
-            self.draft = None;
+            self.discard_draft();
             self.close_picker();
             self.clear_selection();
             self.status = Status::Idle;
             return;
         }
+        let mut removed = false;
         if let Some(doc) = self.open_mut() {
             let before = doc.file.macros.len() + doc.file.bindings.len();
             doc.file.macros.retain(|m| m.id != id);
             doc.file.bindings.retain(|b| !b.references_macro(id));
-            if before != doc.file.macros.len() + doc.file.bindings.len() {
-                doc.dirty = true;
+            removed = before != doc.file.macros.len() + doc.file.bindings.len();
+            if removed {
+                doc.sync_dirty();
+            }
+        }
+        if removed {
+            if let Some(file_name) = self.open_profile.clone() {
+                self.history.remove(&(file_name, id.to_string()));
             }
         }
         if self.selected_macro.as_deref() == Some(id) {
@@ -1007,10 +1249,13 @@ impl Workspace {
         }) else {
             return;
         };
-        let before = binding.clone();
-        apply(binding);
-        if *binding != before {
-            doc.dirty = true;
+        let changed = {
+            let before = binding.clone();
+            apply(binding);
+            *binding != before
+        };
+        if changed {
+            doc.sync_dirty();
         }
     }
 
@@ -1037,7 +1282,7 @@ impl Workspace {
             return;
         }
         doc.file.profile.apps.push(path);
-        doc.dirty = true;
+        doc.sync_dirty();
     }
 
     pub fn remove_app_rule(&mut self, index: usize) {
@@ -1048,7 +1293,7 @@ impl Workspace {
             return;
         }
         doc.file.profile.apps.remove(index);
-        doc.dirty = true;
+        doc.sync_dirty();
     }
 
     pub fn update_event(
@@ -1057,24 +1302,40 @@ impl Workspace {
         index: usize,
         apply: impl FnOnce(&mut macro_daemon::config::MacroEvent),
     ) {
-        let Some(doc) = self.open_mut() else {
+        let Some(file_name) = self.open_profile.clone() else {
             return;
         };
-        let Some(m) = doc
-            .file
-            .macros
-            .iter_mut()
-            .find(|m| m.id == macro_id && m.is_deleted == 0)
-        else {
-            return;
+        let key = (file_name, macro_id.to_string());
+        let before = self.timeline_state(&key);
+        let changed = {
+            let Some(doc) = self.open_mut() else {
+                return;
+            };
+            let prior = {
+                let Some(m) = doc
+                    .file
+                    .macros
+                    .iter_mut()
+                    .find(|m| m.id == macro_id && m.is_deleted == 0)
+                else {
+                    return;
+                };
+                if index >= m.events.len() {
+                    return;
+                }
+                let previous = m.events[index];
+                apply(&mut m.events[index]);
+                m.events[index] != previous
+            };
+            if prior {
+                doc.sync_dirty();
+            }
+            prior
         };
-        if index >= m.events.len() {
-            return;
-        }
-        let before = m.events[index];
-        apply(&mut m.events[index]);
-        if m.events[index] != before {
-            doc.dirty = true;
+        if changed {
+            if let Some(state) = before {
+                self.push_undo(key, state);
+            }
         }
     }
 
@@ -1093,28 +1354,56 @@ impl Workspace {
         index: usize,
         ms: u32,
     ) -> Result<bool, IntervalError> {
+        let key = self
+            .open_profile
+            .clone()
+            .map(|file_name| (file_name, macro_id.to_string()));
         if self
             .draft
             .as_ref()
             .is_some_and(|draft| draft.id == macro_id)
         {
+            let Some(key) = key else {
+                return Err(IntervalError::MissingMacro);
+            };
+            let before = self.timeline_state(&key);
             let draft = self.draft.as_mut().unwrap();
-            return set_interval_ms(&mut draft.events, index, ms);
+            let changed = set_interval_ms(&mut draft.events, index, ms)?;
+            if changed {
+                if let Some(state) = before {
+                    self.push_undo(key, state);
+                }
+            }
+            return Ok(changed);
         }
-        let Some(doc) = self.open_mut() else {
+        let Some(key) = key else {
             return Err(IntervalError::MissingMacro);
         };
-        let Some(macro_def) = doc
-            .file
-            .macros
-            .iter_mut()
-            .find(|m| m.id == macro_id && m.is_deleted == 0)
-        else {
-            return Err(IntervalError::MissingMacro);
+        let before = self.timeline_state(&key);
+        let changed = {
+            let Some(doc) = self.open_mut() else {
+                return Err(IntervalError::MissingMacro);
+            };
+            let changed = {
+                let Some(macro_def) = doc
+                    .file
+                    .macros
+                    .iter_mut()
+                    .find(|m| m.id == macro_id && m.is_deleted == 0)
+                else {
+                    return Err(IntervalError::MissingMacro);
+                };
+                set_interval_ms(&mut macro_def.events, index, ms)?
+            };
+            if changed {
+                doc.sync_dirty();
+            }
+            changed
         };
-        let changed = set_interval_ms(&mut macro_def.events, index, ms)?;
         if changed {
-            doc.dirty = true;
+            if let Some(state) = before {
+                self.push_undo(key, state);
+            }
         }
         Ok(changed)
     }
@@ -1460,35 +1749,62 @@ impl Workspace {
     fn apply_recorded(&mut self, target: &RecordTarget, events: Vec<MacroEvent>) -> Option<String> {
         match target {
             RecordTarget::Draft { macro_id } => {
-                let draft = self.draft.as_ref()?;
-                if draft.id != *macro_id {
-                    return None;
-                }
-                let (id, name) = (draft.id.clone(), draft.name.clone());
+                let (id, name) = {
+                    let draft = self.draft.as_ref()?;
+                    if draft.id != *macro_id {
+                        return None;
+                    }
+                    (draft.id.clone(), draft.name.clone())
+                };
+                let file_name = self.open_profile.clone()?;
+                let key = (file_name, macro_id.clone());
+                let before = self.timeline_state(&key);
+                let changed = before
+                    .as_ref()
+                    .is_some_and(|state| state.events != events);
                 self.draft.as_mut()?.events = events;
                 self.selected_event = None;
                 self.selected_macro = Some(id);
                 self.materialize_draft();
+                if changed {
+                    if let Some(state) = before {
+                        self.push_undo(key, state);
+                    }
+                }
                 Some(name)
             }
             RecordTarget::Macro {
                 file_name,
                 macro_id,
             } => {
+                let key = (file_name.clone(), macro_id.clone());
+                let before = self.timeline_state(&key);
+                let changed = before
+                    .as_ref()
+                    .is_some_and(|state| state.events != events);
                 let name = {
                     let doc = self
                         .profiles
                         .iter_mut()
                         .find(|doc| doc.file_name == *file_name)?;
-                    let macro_def = doc
-                        .file
-                        .macros
-                        .iter_mut()
-                        .find(|m| m.id == *macro_id && m.is_deleted == 0)?;
-                    macro_def.events = events;
+                    let name = {
+                        let macro_def = doc
+                            .file
+                            .macros
+                            .iter_mut()
+                            .find(|m| m.id == *macro_id && m.is_deleted == 0)?;
+                        let name = macro_def.name.clone();
+                        macro_def.events = events;
+                        name
+                    };
                     doc.dirty = true;
-                    macro_def.name.clone()
+                    name
                 };
+                if changed {
+                    if let Some(state) = before {
+                        self.push_undo(key, state);
+                    }
+                }
                 if self.open_profile.as_deref() == Some(file_name.as_str())
                     && self.selected_macro.as_deref() == Some(macro_id.as_str())
                 {
@@ -1606,6 +1922,7 @@ impl Workspace {
             Ok(text) => text,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 self.profiles.retain(|doc| doc.file_name != file_name);
+                self.clear_profile_history(&file_name);
                 self.draft = None;
                 self.close_picker();
                 self.interval_edit = None;
@@ -1644,6 +1961,7 @@ impl Workspace {
         doc.baseline = doc.file.clone();
         doc.dirty = false;
         doc.conflict = None;
+        self.clear_profile_history(&file_name);
         self.draft = None;
         self.close_picker();
         self.interval_edit = None;
@@ -1704,6 +2022,7 @@ impl Workspace {
         if !self.commit_interval_edit() {
             return;
         }
+        let before = self.selected_timeline();
         if let Some(draft) = self.draft.as_mut() {
             if draft.events.is_empty() {
                 self.status = Status::Info("already clear".to_string());
@@ -1711,6 +2030,9 @@ impl Workspace {
             }
             draft.events.clear();
             self.selected_event = None;
+            if let Some((key, state)) = before {
+                self.push_undo(key, state);
+            }
             self.status = Status::Info("cleared events".to_string());
             return;
         }
@@ -1718,19 +2040,34 @@ impl Workspace {
             self.status = Status::Error("no macro selected".to_string());
             return;
         };
-        let Some(doc) = self.open_mut() else {
-            return;
+        let cleared = {
+            let Some(doc) = self.open_mut() else {
+                return;
+            };
+            let cleared = {
+                let Some(macro_def) = doc.file.macros.iter_mut().find(|m| m.id == id) else {
+                    return;
+                };
+                if macro_def.events.is_empty() {
+                    false
+                } else {
+                    macro_def.events.clear();
+                    true
+                }
+            };
+            if cleared {
+                doc.sync_dirty();
+            }
+            cleared
         };
-        let Some(macro_def) = doc.file.macros.iter_mut().find(|m| m.id == id) else {
-            return;
-        };
-        if macro_def.events.is_empty() {
+        if !cleared {
             self.status = Status::Info("already clear".to_string());
             return;
         }
-        macro_def.events.clear();
-        doc.dirty = true;
         self.selected_event = None;
+        if let Some((key, state)) = before {
+            self.push_undo(key, state);
+        }
         self.status = Status::Info("cleared events".to_string());
     }
 
