@@ -59,7 +59,7 @@ fn lookup_resolves_keypad_and_top_row_without_config_or_devices() {
         "E: hid=0x08 (8), page=1, evdev=KEY_E (18)"
     );
 
-    for query in ["Keypad 4", "KEY_KP4", "0x5c", "92"] {
+    for query in ["Keypad 4", "Num Pad 4", "KEY_KP4", "0x5c", "92"] {
         let out = lookup(dir, query);
         assert!(
             out.status.success(),

@@ -244,11 +244,12 @@ const KEY_NAME_ALIASES: &[(&str, &str)] = &[
 ];
 
 fn normalize_key_text(raw: &str) -> String {
-    raw.to_lowercase()
-        .replace("numpad", "keypad")
+    let compact: String = raw
+        .to_lowercase()
         .chars()
         .filter(|c| !c.is_whitespace() && !matches!(c, '_' | '(' | ')'))
-        .collect()
+        .collect();
+    compact.replace("numpad", "keypad")
 }
 
 fn query_variants(query: &str) -> Vec<String> {
@@ -418,7 +419,15 @@ mod tests {
             (top_row.name.as_str(), top_row.code, top_row.evdev),
             ("KEY_4", 33, 5)
         );
-        for query in ["Numpad 4", "Keypad 4", "KP4", "KEY_KP4", "0x5c", "92"] {
+        for query in [
+            "Numpad 4",
+            "Num Pad 4",
+            "Keypad 4",
+            "KP4",
+            "KEY_KP4",
+            "0x5c",
+            "92",
+        ] {
             let key = km.search(query).unwrap();
             assert_eq!(
                 (key.name.as_str(), key.code, key.evdev),
