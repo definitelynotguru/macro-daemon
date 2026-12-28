@@ -17,7 +17,7 @@ use macro_daemon::config::{
 };
 use macro_daemon::engine::{plan_offsets, unmatched_presses, PressKind, Runner, UnmatchedPress};
 use macro_daemon::init;
-use macro_daemon::inject::{Injector, MockInjector, SharedInjector, UinputInjector};
+use macro_daemon::inject::{Injector, MockInjector, RunInjector, SharedInjector, UinputInjector};
 use macro_daemon::keymap::Keymap;
 use macro_daemon::preflight;
 use macro_daemon::readiness;
@@ -767,9 +767,20 @@ struct HoldMacroState {
     finished: bool,
     cancel: CancelToken,
     unmatched: Vec<UnmatchedPress>,
+    retained: Option<RunInjector>,
 }
 
-type HoldRegistry = Arc<Mutex<HashMap<usize, Arc<Mutex<HoldMacroState>>>>>;
+struct HoldKeyState {
+    run: RunInjector,
+    input: trigger::TargetInput,
+}
+
+enum HoldEntry {
+    Key(HoldKeyState),
+    Macro(Arc<Mutex<HoldMacroState>>),
+}
+
+type HoldRegistry = Arc<Mutex<HashMap<usize, HoldEntry>>>;
 
 fn display_app(app: Option<&std::path::Path>) -> String {
     app.map(|path| path.display().to_string())
@@ -1077,11 +1088,11 @@ fn execute_trigger_actions(
                     trigger::emit_key_target(injector, keymap, key, false);
                 }
             }
-            TriggerAction::HoldKeyDown { key, .. } => {
-                trigger::emit_key_target(injector, keymap, key, true);
+            TriggerAction::HoldKeyDown { binding_index, key } => {
+                start_hold_key(keymap, injector, holds, *binding_index, key);
             }
-            TriggerAction::HoldKeyUp { key, .. } => {
-                trigger::emit_key_target(injector, keymap, key, false);
+            TriggerAction::HoldKeyUp { binding_index, .. } => {
+                stop_hold_key(holds, *binding_index);
             }
             TriggerAction::TapMacro {
                 binding_index,
@@ -1161,7 +1172,7 @@ fn execute_trigger_actions(
                 );
             }
             TriggerAction::HoldMacroStop { binding_index } => {
-                stop_hold_macro(injector, holds, *binding_index);
+                stop_hold_macro(holds, *binding_index);
             }
         }
     }
@@ -1315,8 +1326,12 @@ fn start_hold_macro(
         finished: false,
         cancel: cancel.clone(),
         unmatched,
+        retained: None,
     }));
-    holds.lock().unwrap().insert(binding_index, state.clone());
+    holds
+        .lock()
+        .unwrap()
+        .insert(binding_index, HoldEntry::Macro(state.clone()));
     let run_id = next_run.fetch_add(1, Ordering::Relaxed);
     runs.lock().unwrap().insert(
         run_id,
@@ -1370,10 +1385,18 @@ fn start_hold_macro(
             }
             {
                 let mut guard = state_worker.lock().unwrap();
-                if guard.stop_requested && result.as_ref().is_ok_and(|stats| !stats.cancelled) {
-                    release_unmatched_with(&mut injection, &guard.unmatched);
+                if guard.stop_requested {
+                    if result.as_ref().is_ok_and(|stats| !stats.cancelled) {
+                        release_unmatched_with(&mut injection, &guard.unmatched);
+                    }
+                    drop(injection);
+                } else if result.as_ref().is_ok_and(|stats| !stats.cancelled)
+                    && !guard.unmatched.is_empty()
+                {
+                    guard.retained = Some(injection);
+                } else {
+                    drop(injection);
                 }
-                drop(injection);
                 guard.finished = true;
             }
             remove_own_run(&runs_worker, run_id);
@@ -1387,19 +1410,81 @@ fn start_hold_macro(
     }
 }
 
-fn stop_hold_macro(injector: &Arc<SharedInjector>, holds: &HoldRegistry, binding_index: usize) {
-    let Some(state) = holds.lock().unwrap().remove(&binding_index) else {
+fn emit_hold_key(run: &mut RunInjector, target: trigger::TargetInput, pressed: bool) -> Result<()> {
+    match target {
+        trigger::TargetInput::Key(code) => run.key(code, pressed)?,
+        trigger::TargetInput::Button(code) => run.button(code, pressed)?,
+    }
+    run.sync()
+}
+
+fn start_hold_key(
+    keymap: &Keymap,
+    injector: &Arc<SharedInjector>,
+    holds: &HoldRegistry,
+    binding_index: usize,
+    key: &macro_daemon::config::TriggerKey,
+) {
+    if holds.lock().unwrap().contains_key(&binding_index) {
+        tracing::warn!(
+            binding = binding_index,
+            "hold target already active; ignoring duplicate start"
+        );
+        return;
+    }
+    let Some(target) = trigger::resolve_target_input(keymap, key) else {
+        tracing::warn!(
+            page = key.page,
+            code = format!("0x{:02x}", key.hid_code),
+            "no evdev equivalent for tap-hold target key; skipped (MACRO_SPEC.md §C.3)"
+        );
         return;
     };
-    let (finished, unmatched) = {
+    let mut run = injector.run();
+    if let Err(error) = emit_hold_key(&mut run, target, true) {
+        let _ = emit_hold_key(&mut run, target, false);
+        tracing::warn!(?target, %error, "failed to emit tap-hold target key");
+        return;
+    }
+    holds.lock().unwrap().insert(
+        binding_index,
+        HoldEntry::Key(HoldKeyState { run, input: target }),
+    );
+}
+
+fn stop_hold_key(holds: &HoldRegistry, binding_index: usize) {
+    let Some(entry) = holds.lock().unwrap().remove(&binding_index) else {
+        return;
+    };
+    let HoldEntry::Key(mut held) = entry else {
+        return;
+    };
+    if let Err(error) = emit_hold_key(&mut held.run, held.input, false) {
+        tracing::warn!(?held.input, %error, "failed to release tap-hold target key");
+    }
+}
+
+fn stop_hold_macro(holds: &HoldRegistry, binding_index: usize) {
+    let Some(entry) = holds.lock().unwrap().remove(&binding_index) else {
+        return;
+    };
+    let HoldEntry::Macro(state) = entry else {
+        return;
+    };
+    let (finished, retained, unmatched) = {
         let mut guard = state.lock().unwrap();
         guard.stop_requested = true;
         guard.cancel.cancel();
-        (guard.finished, guard.unmatched.clone())
+        (
+            guard.finished,
+            guard.retained.take(),
+            guard.unmatched.clone(),
+        )
     };
     if finished {
-        let mut cleanup = injector.run();
-        release_unmatched_with(&mut cleanup, &unmatched);
+        if let Some(mut run) = retained {
+            release_unmatched_with(&mut run, &unmatched);
+        }
     }
 }
 
@@ -2020,7 +2105,7 @@ mod tests {
         );
 
         let stop_at = Instant::now();
-        stop_hold_macro(&fixture.injector, &holds, 0);
+        stop_hold_macro(&holds, 0);
         fixture
             .recorder
             .wait_for_up(30, stop_at, Duration::from_millis(100));
@@ -2055,7 +2140,7 @@ mod tests {
         fixture.recorder.wait_for_down(30, Duration::from_secs(2));
         thread::sleep(Duration::from_millis(20));
         let stop_at = Instant::now();
-        stop_hold_macro(&fixture.injector, &holds, 0);
+        stop_hold_macro(&holds, 0);
         fixture
             .recorder
             .wait_for_up(30, stop_at, Duration::from_millis(100));
@@ -2111,5 +2196,110 @@ mod tests {
         fixture.wait_for_idle(Duration::from_millis(500));
         assert!(fixture.recorder.down_keys().is_empty());
         assert!(fixture.runs.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn hold_key_targets_share_ownership_until_both_release() {
+        let fixture = FireFixture::new();
+        let holds: HoldRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let ctrl = macro_daemon::config::TriggerKey::key(224);
+        start_hold_key(&fixture.keymap, &fixture.injector, &holds, 0, &ctrl);
+        start_hold_key(&fixture.keymap, &fixture.injector, &holds, 1, &ctrl);
+        assert_eq!(fixture.recorder.down_keys(), vec![29]);
+
+        stop_hold_key(&holds, 0);
+        assert_eq!(
+            fixture.recorder.down_keys(),
+            vec![29],
+            "the remaining hold target still owns the key"
+        );
+        let ups = |recorder: &ThreadRecorder| {
+            recorder
+                .events()
+                .into_iter()
+                .filter(|(_, event)| {
+                    matches!(
+                        event,
+                        MockEvent::Key {
+                            code: 29,
+                            pressed: false
+                        }
+                    )
+                })
+                .count()
+        };
+        assert_eq!(
+            ups(&fixture.recorder),
+            0,
+            "first release must not emit key-up"
+        );
+
+        stop_hold_key(&holds, 1);
+        assert!(fixture.recorder.down_keys().is_empty());
+        assert_eq!(ups(&fixture.recorder), 1);
+        assert!(holds.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn completed_hold_macro_keeps_ownership_until_stop() {
+        let fixture = FireFixture::new();
+        let holds: HoldRegistry = Arc::new(Mutex::new(HashMap::new()));
+        start_hold_macro(
+            &fixture.cfg,
+            &fixture.keymap,
+            &fixture.injector,
+            &fixture.inflight,
+            &fixture.runs,
+            &fixture.next_run,
+            &holds,
+            0,
+            "b-hold".into(),
+            vec![MacroEvent::key(224, true)],
+            "hold-ctrl".into(),
+        );
+        fixture.recorder.wait_for_down(29, Duration::from_secs(2));
+        fixture.wait_for_idle(Duration::from_secs(2));
+
+        let ctrl = macro_daemon::config::TriggerKey::key(224);
+        start_hold_key(&fixture.keymap, &fixture.injector, &holds, 1, &ctrl);
+        stop_hold_key(&holds, 1);
+        assert_eq!(
+            fixture.recorder.down_keys(),
+            vec![29],
+            "stopping the key hold must not release the completed macro's retained press"
+        );
+        assert!(
+            fixture
+                .recorder
+                .events()
+                .into_iter()
+                .all(|(_, event)| !matches!(
+                    event,
+                    MockEvent::Key {
+                        code: 29,
+                        pressed: false
+                    }
+                )),
+            "no key-up while the retained hold macro still owns the key"
+        );
+
+        stop_hold_macro(&holds, 0);
+        assert!(fixture.recorder.down_keys().is_empty());
+        assert_eq!(
+            fixture
+                .recorder
+                .events()
+                .into_iter()
+                .filter(|(_, event)| matches!(
+                    event,
+                    MockEvent::Key {
+                        code: 29,
+                        pressed: false
+                    }
+                ))
+                .count(),
+            1
+        );
+        assert!(holds.lock().unwrap().is_empty());
     }
 }
