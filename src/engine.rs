@@ -7,12 +7,15 @@
 //!   * no jitter by default       §A.3/A.4 (the format has no jitter field)
 use std::collections::HashSet;
 use std::fmt;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 
 use crate::clock::{CancelToken, Jitter, Scheduler, Wait};
 use crate::config::{EventType, MacroEvent, PlaybackOptions, PlaybackType};
+use crate::diagnostics::{
+    EngineObservation, HeldInput as ObservedInput, InputAction, RunFinish, RunTracker,
+};
 use crate::inject::{Injector, WheelAxis};
 use crate::keymap::{self, Keymap};
 
@@ -164,6 +167,9 @@ pub struct Runner<'a> {
     held: Vec<HeldInput>,
     cancel: CancelToken,
     rng: u64,
+    monitor: Option<RunTracker>,
+    last_observation: Option<EngineObservation>,
+    current_iteration: u32,
 }
 
 enum RunOnceOutcome {
@@ -182,6 +188,9 @@ impl<'a> Runner<'a> {
             held: Vec::new(),
             cancel: CancelToken::new(),
             rng: crate::clock::seed_from_time(),
+            monitor: None,
+            last_observation: None,
+            current_iteration: 0,
         }
     }
 
@@ -194,6 +203,19 @@ impl<'a> Runner<'a> {
     pub fn with_cancel(mut self, cancel: CancelToken) -> Self {
         self.cancel = cancel;
         self
+    }
+
+    /// Attach a monitor that receives live held-input state and observed call-boundary times.
+    ///
+    /// One tracker belongs to one `execute` call. After `execute` returns, the completed
+    /// observation is available from [`Runner::last_observation`] and from the monitor.
+    pub fn with_monitor(mut self, tracker: RunTracker) -> Self {
+        self.monitor = Some(tracker);
+        self
+    }
+
+    pub fn last_observation(&self) -> Option<&EngineObservation> {
+        self.last_observation.as_ref()
     }
 
     /// Replay a macro according to its playback options.
@@ -210,6 +232,8 @@ impl<'a> Runner<'a> {
         opts: &PlaybackOptions,
         gate: &mut dyn FnMut(u32) -> bool,
     ) -> Result<RunStats> {
+        self.last_observation = None;
+        self.current_iteration = 0;
         let mut stats = RunStats::default();
         let planned = plan_offsets(events);
         stats.planned_ms = planned.last().copied().unwrap_or(0);
@@ -273,7 +297,8 @@ impl<'a> Runner<'a> {
                 }
             }
 
-            match self.run_once(events, &planned, &mut stats) {
+            let current_iteration = iteration + 1;
+            match self.run_once(events, &planned, &mut stats, current_iteration) {
                 Ok(RunOnceOutcome::Completed) => {}
                 Ok(RunOnceOutcome::Cancelled) => {
                     stopped = true;
@@ -290,7 +315,10 @@ impl<'a> Runner<'a> {
                         stopped = true;
                         break;
                     }
+                    stats.iterations = current_iteration;
                     self.release_held();
+                    let message = format!("{error:#}");
+                    self.finish_observation(&stats, Some(message));
                     return Err(error);
                 }
             }
@@ -324,6 +352,7 @@ impl<'a> Runner<'a> {
         } else {
             self.held.clear();
         }
+        self.finish_observation(&stats, None);
 
         Ok(stats)
     }
@@ -333,8 +362,13 @@ impl<'a> Runner<'a> {
         events: &[MacroEvent],
         planned: &[u64],
         stats: &mut RunStats,
+        iteration: u32,
     ) -> Result<RunOnceOutcome> {
+        self.current_iteration = iteration;
         let scheduler = Scheduler::new(self.jitter);
+        if let Some(monitor) = &self.monitor {
+            monitor.begin_iteration(iteration);
+        }
 
         for (idx, ev) in events.iter().enumerate() {
             let offset = planned.get(idx).copied().unwrap_or(0);
@@ -360,14 +394,25 @@ impl<'a> Runner<'a> {
                     match code {
                         Some(code) => {
                             let pressed = ev.extra_data != 0;
+                            let at = Instant::now();
                             self.injector.key(code, pressed)?;
+                            self.record_event(
+                                iteration,
+                                idx,
+                                offset,
+                                at,
+                                InputAction::Key {
+                                    evdev: code,
+                                    pressed,
+                                },
+                            );
                             if pressed {
                                 self.hold_input(HeldInput::Key(code));
                             } else {
                                 self.release_input(HeldInput::Key(code));
                             }
-                            self.injector.sync()?;
                             stats.injected += 1;
+                            self.injector.sync()?;
                         }
                         None => {
                             self.warn_missing(ev.page, ev.code);
@@ -380,14 +425,25 @@ impl<'a> Runner<'a> {
                     match keymap::mouse_button_code(ev.code) {
                         Some(code) => {
                             let pressed = ev.extra_data != 0;
+                            let at = Instant::now();
                             self.injector.button(code, pressed)?;
+                            self.record_event(
+                                iteration,
+                                idx,
+                                offset,
+                                at,
+                                InputAction::Button {
+                                    evdev: code,
+                                    pressed,
+                                },
+                            );
                             if pressed {
                                 self.hold_input(HeldInput::Button(code));
                             } else {
                                 self.release_input(HeldInput::Button(code));
                             }
-                            self.injector.sync()?;
                             stats.injected += 1;
+                            self.injector.sync()?;
                         }
                         None => {
                             self.warn_missing(0, ev.code);
@@ -399,18 +455,40 @@ impl<'a> Runner<'a> {
                 EventType::MouseWheel => {
                     let delta = signed_tiny(ev.extra_data);
                     if delta != 0 {
+                        let at = Instant::now();
                         self.injector.wheel(WheelAxis::Vertical, delta)?;
-                        self.injector.sync()?;
+                        self.record_event(
+                            iteration,
+                            idx,
+                            offset,
+                            at,
+                            InputAction::Wheel {
+                                horizontal: false,
+                                delta,
+                            },
+                        );
                         stats.injected += 1;
+                        self.injector.sync()?;
                     }
                 }
                 // §A.2 lists tilt as type 12 with the same 1/255 encoding.
                 EventType::MouseTilt => {
                     let delta = signed_tiny(ev.extra_data);
                     if delta != 0 {
+                        let at = Instant::now();
                         self.injector.wheel(WheelAxis::Horizontal, delta)?;
-                        self.injector.sync()?;
+                        self.record_event(
+                            iteration,
+                            idx,
+                            offset,
+                            at,
+                            InputAction::Wheel {
+                                horizontal: true,
+                                delta,
+                            },
+                        );
                         stats.injected += 1;
+                        self.injector.sync()?;
                     }
                 }
                 // Time is consumed by the scheduler above, not injected.
@@ -435,6 +513,7 @@ impl<'a> Runner<'a> {
     fn release_held(&mut self) {
         let held = std::mem::take(&mut self.held);
         for input in held.into_iter().rev() {
+            let at = Instant::now();
             let released = match input {
                 HeldInput::Key(code) => self.injector.key(code, false),
                 HeldInput::Button(code) => self.injector.button(code, false),
@@ -443,10 +522,46 @@ impl<'a> Runner<'a> {
                 tracing::warn!(?input, %error, "failed to release held input on macro exit");
                 continue;
             }
+            if let Some(monitor) = &self.monitor {
+                let observed = match input {
+                    HeldInput::Key(code) => ObservedInput::Key { evdev: code },
+                    HeldInput::Button(code) => ObservedInput::Button { evdev: code },
+                };
+                monitor.record_cleanup_release(self.current_iteration, at, observed);
+            }
             if let Err(error) = self.injector.sync() {
                 tracing::warn!(?input, %error, "failed to sync held input release");
             }
         }
+    }
+
+    fn record_event(
+        &self,
+        iteration: u32,
+        plan_index: usize,
+        planned_offset_ms: u64,
+        at: Instant,
+        action: InputAction,
+    ) {
+        if let Some(monitor) = &self.monitor {
+            monitor.record_event(iteration, plan_index, planned_offset_ms, at, action);
+        }
+    }
+
+    fn finish_observation(&mut self, stats: &RunStats, error: Option<String>) {
+        let Some(monitor) = self.monitor.take() else {
+            return;
+        };
+        let observation = monitor.finish(
+            RunFinish {
+                iterations: stats.iterations,
+                injected: stats.injected,
+                skipped: stats.skipped,
+                cancelled: stats.cancelled || self.cancel.is_cancelled(),
+            },
+            error,
+        );
+        self.last_observation = observation;
     }
 
     fn warn_missing(&mut self, page: u8, code: u16) {

@@ -189,7 +189,31 @@ fn cli_json_stdout_is_one_object_even_with_device_flag() {
     assert_eq!(parsed["ok"], true);
     assert_eq!(parsed["iters"], 2);
     assert_eq!(parsed["level"], "engine");
+    assert_eq!(parsed["device_level"]["status"], "unavailable");
+    assert!(parsed["device_level"]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("/dev/uinput"));
+    assert!(parsed["pass_basis"]
+        .as_str()
+        .unwrap()
+        .contains("no device readback"));
     assert!(String::from_utf8_lossy(&out.stderr).contains("device-level run skipped"));
+}
+
+#[test]
+fn cli_json_without_device_marks_device_level_not_requested() {
+    let out = run_bin(
+        &["--hold-ms", "400", "--iters", "1", "--json"],
+        DeviceSeam::Absent,
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let parsed: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim())
+            .expect("valid json object");
+    assert_eq!(parsed["ok"], true);
+    assert_eq!(parsed["device_level"]["status"], "not_requested");
+    assert!(parsed.get("pass_basis").is_some());
 }
 
 #[test]
