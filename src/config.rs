@@ -292,20 +292,42 @@ impl Default for PlaybackOptions {
 // Triggers
 // ---------------------------------------------------------------------------
 
-/// `types.Trigger` (MACRO_SPEC.md §D.2) — the physical control that fires a binding.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Explicit trigger shape. Plain key triggers omit `kind` on disk for compatibility;
+/// chord and tap-hold triggers require it so stray fields never degrade into a plain key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TriggerKind {
+    Key,
+    Chord,
+    TapHold,
+}
+
+impl fmt::Display for TriggerKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self {
+            TriggerKind::Key => "key",
+            TriggerKind::Chord => "chord",
+            TriggerKind::TapHold => "tap_hold",
+        };
+        write!(f, "{name}")
+    }
+}
+
+/// One physical key/button inside a trigger. Chords and tap-hold keys must be
+/// press/release controls (keyboard keys or mouse buttons); wheel pulses cannot be held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct TriggerData {
+pub struct TriggerKey {
     #[serde(rename = "hidCode")]
     pub hid_code: u16,
     pub page: u8,
     #[serde(rename = "type")]
     pub trigger_type: u8,
-    #[serde(default = "default_direction")]
+    #[serde(default = "default_direction", skip_serializing_if = "is_forward")]
     pub direction: i8,
 }
 
-impl TriggerData {
+impl TriggerKey {
     pub fn key(code: u16) -> Self {
         Self {
             hid_code: code,
@@ -313,6 +335,251 @@ impl TriggerData {
             trigger_type: 2, // keyboardKey
             direction: 1,
         }
+    }
+}
+
+pub const CHORD_MIN_KEYS: usize = 2;
+pub const CHORD_MAX_KEYS: usize = 8;
+pub const CHORD_TIMEOUT_MIN_MS: u32 = 1;
+pub const CHORD_TIMEOUT_MAX_MS: u32 = 1000;
+pub const TAPPING_TERM_MIN_MS: u32 = 1;
+pub const TAPPING_TERM_MAX_MS: u32 = 5000;
+
+/// Unordered simultaneous keys. `timeout_ms` is the inclusive window from the first
+/// currently-held chord key to the press that completes the chord.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChordTrigger {
+    pub keys: Vec<TriggerKey>,
+    pub timeout_ms: u32,
+}
+
+/// A tap or hold target: either a single key press/release or a macro in the same profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MacroTarget {
+    pub macro_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum TriggerTarget {
+    Key(TriggerKey),
+    Macro(MacroTarget),
+}
+
+impl TriggerTarget {
+    pub fn macro_id(&self) -> Option<&str> {
+        match self {
+            TriggerTarget::Macro(target) => Some(target.macro_id.as_str()),
+            TriggerTarget::Key(_) => None,
+        }
+    }
+
+    pub fn key(&self) -> Option<&TriggerKey> {
+        match self {
+            TriggerTarget::Key(key) => Some(key),
+            TriggerTarget::Macro(_) => None,
+        }
+    }
+}
+
+/// One key with a short-press tap target and a long-press hold target.
+/// The physical key uses the same flat fields as a plain key trigger.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TapHoldTrigger {
+    #[serde(rename = "hidCode")]
+    pub hid_code: u16,
+    pub page: u8,
+    #[serde(rename = "type")]
+    pub trigger_type: u8,
+    #[serde(default = "default_direction", skip_serializing_if = "is_forward")]
+    pub direction: i8,
+    pub tapping_term_ms: u32,
+    pub tap: TriggerTarget,
+    pub hold: TriggerTarget,
+}
+
+impl TapHoldTrigger {
+    pub fn new(
+        key: TriggerKey,
+        tapping_term_ms: u32,
+        tap: TriggerTarget,
+        hold: TriggerTarget,
+    ) -> Self {
+        Self {
+            hid_code: key.hid_code,
+            page: key.page,
+            trigger_type: key.trigger_type,
+            direction: key.direction,
+            tapping_term_ms,
+            tap,
+            hold,
+        }
+    }
+
+    pub fn key(&self) -> TriggerKey {
+        TriggerKey {
+            hid_code: self.hid_code,
+            page: self.page,
+            trigger_type: self.trigger_type,
+            direction: self.direction,
+        }
+    }
+}
+
+/// `types.Trigger` (MACRO_SPEC.md §D.2) — the physical control that fires a binding.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TriggerData {
+    Key(TriggerKey),
+    Chord(ChordTrigger),
+    TapHold(TapHoldTrigger),
+}
+
+impl TriggerData {
+    pub fn key(code: u16) -> Self {
+        Self::Key(TriggerKey::key(code))
+    }
+
+    pub fn kind(&self) -> TriggerKind {
+        match self {
+            TriggerData::Key(_) => TriggerKind::Key,
+            TriggerData::Chord(_) => TriggerKind::Chord,
+            TriggerData::TapHold(_) => TriggerKind::TapHold,
+        }
+    }
+
+    /// HID code used in fallback gate keys for bindings without an `id`.
+    pub fn gate_code(&self) -> u16 {
+        match self {
+            TriggerData::Key(key) => key.hid_code,
+            TriggerData::Chord(chord) => chord.keys.first().map(|key| key.hid_code).unwrap_or(0),
+            TriggerData::TapHold(tap_hold) => tap_hold.hid_code,
+        }
+    }
+
+    pub fn references_macro(&self, macro_id: &str) -> bool {
+        match self {
+            TriggerData::TapHold(tap_hold) => {
+                tap_hold.tap.macro_id() == Some(macro_id)
+                    || tap_hold.hold.macro_id() == Some(macro_id)
+            }
+            _ => false,
+        }
+    }
+
+    pub fn as_key(&self) -> Option<&TriggerKey> {
+        match self {
+            TriggerData::Key(key) => Some(key),
+            _ => None,
+        }
+    }
+
+    pub fn as_key_mut(&mut self) -> Option<&mut TriggerKey> {
+        match self {
+            TriggerData::Key(key) => Some(key),
+            _ => None,
+        }
+    }
+}
+
+impl Serialize for TriggerData {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct KeyOut {
+            #[serde(rename = "hidCode")]
+            hid_code: u16,
+            page: u8,
+            #[serde(rename = "type")]
+            trigger_type: u8,
+            direction: i8,
+        }
+        #[derive(Serialize)]
+        struct ChordOut<'a> {
+            kind: &'static str,
+            keys: &'a [TriggerKey],
+            timeout_ms: u32,
+        }
+        #[derive(Serialize)]
+        struct TapHoldOut<'a> {
+            kind: &'static str,
+            #[serde(rename = "hidCode")]
+            hid_code: u16,
+            page: u8,
+            #[serde(rename = "type")]
+            trigger_type: u8,
+            #[serde(skip_serializing_if = "is_forward")]
+            direction: i8,
+            tapping_term_ms: u32,
+            tap: &'a TriggerTarget,
+            hold: &'a TriggerTarget,
+        }
+        match self {
+            TriggerData::Key(key) => KeyOut {
+                hid_code: key.hid_code,
+                page: key.page,
+                trigger_type: key.trigger_type,
+                direction: key.direction,
+            }
+            .serialize(s),
+            TriggerData::Chord(chord) => ChordOut {
+                kind: "chord",
+                keys: &chord.keys,
+                timeout_ms: chord.timeout_ms,
+            }
+            .serialize(s),
+            TriggerData::TapHold(tap_hold) => TapHoldOut {
+                kind: "tap_hold",
+                hid_code: tap_hold.hid_code,
+                page: tap_hold.page,
+                trigger_type: tap_hold.trigger_type,
+                direction: tap_hold.direction,
+                tapping_term_ms: tap_hold.tapping_term_ms,
+                tap: &tap_hold.tap,
+                hold: &tap_hold.hold,
+            }
+            .serialize(s),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for TriggerData {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let mut value = serde_json::Value::deserialize(d)?;
+        let Some(object) = value.as_object_mut() else {
+            return Err(serde::de::Error::custom(
+                "trigger_data must be a JSON object",
+            ));
+        };
+        let kind = match object.remove("kind") {
+            None => TriggerKind::Key,
+            Some(serde_json::Value::String(name)) => match name.as_str() {
+                "key" => TriggerKind::Key,
+                "chord" => TriggerKind::Chord,
+                "tap_hold" => TriggerKind::TapHold,
+                other => {
+                    return Err(serde::de::Error::custom(format!(
+                        "unknown trigger kind `{other}` (valid: key, chord, tap_hold)"
+                    )))
+                }
+            },
+            Some(_) => {
+                return Err(serde::de::Error::custom(
+                    "trigger_data.kind must be a string (key, chord, tap_hold)",
+                ))
+            }
+        };
+        let parsed = match kind {
+            TriggerKind::Key => serde_json::from_value::<TriggerKey>(value).map(TriggerData::Key),
+            TriggerKind::Chord => {
+                serde_json::from_value::<ChordTrigger>(value).map(TriggerData::Chord)
+            }
+            TriggerKind::TapHold => {
+                serde_json::from_value::<TapHoldTrigger>(value).map(TriggerData::TapHold)
+            }
+        };
+        parsed.map_err(serde::de::Error::custom)
     }
 }
 
@@ -404,6 +671,13 @@ pub struct Binding {
         serialize_with = "ser_bool_as_bool"
     )]
     pub is_passthrough: bool,
+}
+
+impl Binding {
+    /// True when the binding's own macro or a tap-hold target references `macro_id`.
+    pub fn references_macro(&self, macro_id: &str) -> bool {
+        self.macro_id.as_deref() == Some(macro_id) || self.trigger_data.references_macro(macro_id)
+    }
 }
 
 /// Binding type strings as shipped by the client (`bindings.type`, MACRO_SPEC.md §D.3).

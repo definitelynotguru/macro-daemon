@@ -1178,3 +1178,65 @@ fn four_mcp_processes_bind_distinct_triggers_concurrently() {
     );
     assert_eq!(validated["ok"], true, "{validated}");
 }
+
+#[test]
+fn replace_displaces_a_tap_hold_binding_on_the_same_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = json!({
+        "version": 1,
+        "profile": {"name": "taps", "apps": []},
+        "macros": [],
+        "bindings": [{
+            "type": "customAction",
+            "id": "b-caps",
+            "trigger_data": {
+                "kind": "tap_hold",
+                "hidCode": 57,
+                "page": 1,
+                "type": 2,
+                "tapping_term_ms": 400,
+                "tap": {"hidCode": 41, "page": 1, "type": 2},
+                "hold": {"hidCode": 224, "page": 1, "type": 2}
+            },
+            "playback_options_data": {"type": 0, "num_repeat": 1, "repeat_delay": 15}
+        }]
+    });
+    write_json(&dir.path().join("taps.json"), &profile);
+    let before = snapshot(dir.path());
+    let mut rpc = Rpc::spawn();
+    let base = json!({
+        "profiles_dir": dir.path().display().to_string(),
+        "profile": "taps",
+        "trigger": "Caps Lock",
+        "hold_key": "A",
+        "hold_ms": 50
+    });
+
+    let refused = rpc.call("bind_hold", base.clone());
+    assert_eq!(refused["isError"], true, "{refused}");
+    let text = refused["text"].as_str().unwrap();
+    assert!(text.contains("binding `b-caps`"), "{text}");
+    assert!(text.contains("replace:true"), "{text}");
+    assert_eq!(snapshot(dir.path()), before);
+
+    let mut preview = base.clone();
+    preview["preview"] = json!(true);
+    let preview = rpc.tool_json("bind_hold", preview);
+    assert_eq!(preview["requires_replace"], true, "{preview}");
+    assert_eq!(preview["conflict"]["bindings"][0]["binding_id"], "b-caps");
+    assert_eq!(snapshot(dir.path()), before);
+
+    let mut apply = base;
+    apply["replace"] = json!(true);
+    let applied = rpc.tool_json("bind_hold", apply);
+    assert_eq!(applied["written"], true);
+    let finished: macro_daemon::config::ProfileFile =
+        serde_json::from_str(&std::fs::read_to_string(dir.path().join("taps.json")).unwrap())
+            .unwrap();
+    finished.validate().unwrap();
+    assert_eq!(finished.bindings.len(), 1);
+    assert_eq!(
+        finished.bindings[0].trigger_data.as_key().unwrap().hid_code,
+        57
+    );
+}

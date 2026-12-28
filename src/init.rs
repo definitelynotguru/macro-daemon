@@ -374,7 +374,14 @@ mod tests {
         assert_eq!(profile.macros.len(), 1);
         assert_eq!(profile.bindings.len(), 1);
         assert_eq!(profile.macros[0].events.len(), 3);
-        assert_eq!(profile.bindings[0].trigger_data.hid_code, 92);
+        assert_eq!(
+            profile.bindings[0]
+                .trigger_data
+                .as_key()
+                .expect("starter trigger is a plain key")
+                .hid_code,
+            92
+        );
         assert_eq!(profile.bindings[0].macro_id.as_deref(), Some("m-hold-e"));
     }
 }

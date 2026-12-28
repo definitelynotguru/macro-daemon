@@ -673,6 +673,33 @@ impl RunMonitor {
         publish_pending(pending);
     }
 
+    /// Remove held entries after a physical release emitted outside a monitored runner.
+    pub fn release_inputs(&self, released: &[HeldInput]) {
+        if released.is_empty() {
+            return;
+        }
+        let mut state = self.lock();
+        let mut changed = false;
+        for input in released {
+            if state.held.remove(input).is_some() {
+                changed = true;
+            }
+            for run in state.active.values_mut() {
+                let before = run.current_held.len();
+                run.current_held.retain(|held| held != input);
+                if run.current_held.len() != before {
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            return;
+        }
+        let pending = pending_publish(&mut state);
+        drop(state);
+        publish_pending(pending);
+    }
+
     /// Write the current snapshot synchronously, returning any path or I/O error.
     pub fn write_snapshot(&self) -> io::Result<()> {
         let (path, snapshot) = {

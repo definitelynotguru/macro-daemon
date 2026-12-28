@@ -10,7 +10,11 @@ use std::fmt;
 use anyhow::{bail, Result};
 use serde_json::Value;
 
-use crate::config::{binding_types, DaemonConfig, ProfileFile, ProfileSet, CONFIG_VERSION};
+use crate::config::{
+    binding_types, DaemonConfig, ProfileFile, ProfileSet, TriggerData, TriggerKey, TriggerTarget,
+    CHORD_MAX_KEYS, CHORD_MIN_KEYS, CHORD_TIMEOUT_MAX_MS, CHORD_TIMEOUT_MIN_MS, CONFIG_VERSION,
+    TAPPING_TERM_MAX_MS, TAPPING_TERM_MIN_MS,
+};
 use crate::keymap::Keymap;
 
 /// One actionable configuration problem or warning.
@@ -75,6 +79,18 @@ const BINDING_FIELDS: &[&str] = &[
     "type",
 ];
 const TRIGGER_FIELDS: &[&str] = &["direction", "hidCode", "page", "type"];
+const TRIGGER_KEY_KIND_FIELDS: &[&str] = &["direction", "hidCode", "kind", "page", "type"];
+const CHORD_TRIGGER_FIELDS: &[&str] = &["keys", "kind", "timeout_ms"];
+const TAP_HOLD_TRIGGER_FIELDS: &[&str] = &[
+    "direction",
+    "hidCode",
+    "hold",
+    "kind",
+    "page",
+    "tap",
+    "tapping_term_ms",
+    "type",
+];
 const PLAYBACK_FIELDS: &[&str] = &["direction", "num_repeat", "repeat_delay", "type"];
 const TRANSPARENT_FIELDS: &[&str] = &["hidCode", "page", "type"];
 
@@ -128,12 +144,15 @@ fn check_fields(
 
 fn unsupported_behavior_fix(field: &str) -> Option<&'static str> {
     match field {
-        "chord" | "chords" | "keys" | "combo" | "combination" => Some(
-            "remove it; multi-key chords are not implemented, use one trigger_data per binding",
+        "chord" | "chords" | "combo" | "combination" => Some(
+            "move multi-key chords under trigger_data with \"kind\": \"chord\", \"keys\", and \"timeout_ms\"",
+        ),
+        "keys" => Some(
+            "move keys under trigger_data with \"kind\": \"chord\", \"keys\", and \"timeout_ms\"",
         ),
         "tap" | "hold" | "tapping_term_ms" | "tappingTermMs" | "tap_hold" | "tapHold"
         | "mod_tap" | "modTap" => Some(
-            "remove it; tap-hold triggers are not implemented, use a plain trigger or a delay event",
+            "move tap-hold under trigger_data with \"kind\": \"tap_hold\" (flat hidCode/page/type, tapping_term_ms, tap, hold)",
         ),
         "layer" | "layers" => {
             Some("remove it; layers are not implemented, use one profile per app")
@@ -141,6 +160,33 @@ fn unsupported_behavior_fix(field: &str) -> Option<&'static str> {
         "device" | "source_device" | "sourceDevice" => Some(
             "remove it; device-scoped bindings are not implemented, set `devices` in daemon.json",
         ),
+        _ => None,
+    }
+}
+
+fn trigger_kind_hint(field: &str, kind: &str) -> Option<&'static str> {
+    match field {
+        "tap" | "hold" | "tapping_term_ms" | "tappingTermMs" | "tap_hold" | "tapHold"
+        | "mod_tap" | "modTap"
+            if kind != "tap_hold" =>
+        {
+            Some("use a tap-hold trigger: kind `tap_hold` with flat hidCode/page/type fields, `tapping_term_ms`, `tap`, and `hold`")
+        }
+        "keys" | "timeout_ms" if kind != "chord" => {
+            Some("use a chord trigger: kind `chord` with `keys` and `timeout_ms`")
+        }
+        "chord" | "chords" | "combo" | "combination" if kind != "chord" => {
+            Some("use kind `chord` with `keys` and `timeout_ms` instead of a separate chord field")
+        }
+        "key" if kind == "tap_hold" => Some(
+            "put the physical key fields directly on trigger_data: hidCode, page, and type",
+        ),
+        "hidCode" | "page" | "type" | "direction" | "key" if kind == "chord" => {
+            Some("put chord keys in the `keys` array; `timeout_ms` sets the press window")
+        }
+        "key" if kind == "key" => {
+            Some("a plain key trigger uses hidCode/page/type/direction; a tap-hold trigger uses kind `tap_hold` with tapping_term_ms, tap, and hold")
+        }
         _ => None,
     }
 }
@@ -247,13 +293,7 @@ pub fn check_profile_value(root: &Value) -> Vec<Finding> {
             let base = format!("bindings[{i}]");
             check_fields(binding, &base, BINDING_FIELDS, true, &mut findings);
             if let Some(trigger) = binding.get("trigger_data") {
-                check_fields(
-                    trigger,
-                    &format!("{base}.trigger_data"),
-                    TRIGGER_FIELDS,
-                    true,
-                    &mut findings,
-                );
+                check_trigger_fields(trigger, &format!("{base}.trigger_data"), &mut findings);
             }
             if let Some(playback) = binding.get("playback_options_data") {
                 check_fields(
@@ -279,6 +319,279 @@ pub fn check_profile_value(root: &Value) -> Vec<Finding> {
         }
     }
     findings
+}
+
+fn missing_field(findings: &mut Vec<Finding>, path: &str, field: &str, suggestion: &str) {
+    findings.push(Finding {
+        path: child_path(path, field),
+        message: format!("missing required field `{field}`"),
+        suggestion: suggestion.to_string(),
+    });
+}
+
+fn check_integer_field(
+    object: &serde_json::Map<String, Value>,
+    field: &str,
+    path: &str,
+    findings: &mut Vec<Finding>,
+    min: i64,
+    max: i64,
+    suggestion: &str,
+) {
+    match object.get(field) {
+        None => missing_field(findings, path, field, suggestion),
+        Some(Value::Number(number)) => match number.as_i64() {
+            Some(value) if (min..=max).contains(&value) => {}
+            _ => findings.push(Finding {
+                path: child_path(path, field),
+                message: format!("`{field}` must be an integer {min}..={max}"),
+                suggestion: suggestion.to_string(),
+            }),
+        },
+        Some(_) => findings.push(Finding {
+            path: child_path(path, field),
+            message: format!("`{field}` must be an integer {min}..={max}"),
+            suggestion: suggestion.to_string(),
+        }),
+    }
+}
+
+fn check_trigger_key_shape(
+    object: &serde_json::Map<String, Value>,
+    path: &str,
+    findings: &mut Vec<Finding>,
+) {
+    check_integer_field(
+        object,
+        "hidCode",
+        path,
+        findings,
+        0,
+        65_535,
+        "provide a HID usage number such as 25 for V or 92 for Keypad 4",
+    );
+    check_integer_field(
+        object,
+        "page",
+        path,
+        findings,
+        0,
+        255,
+        "use page 1 for keyboard keys, 0 for mouse buttons, or 12 for consumer keys",
+    );
+    check_integer_field(
+        object,
+        "type",
+        path,
+        findings,
+        0,
+        255,
+        "use type 2 (keyboard), 0 (mouse button), or 13 (extra mouse button)",
+    );
+    if let Some(direction) = object.get("direction") {
+        let valid = direction
+            .as_i64()
+            .is_some_and(|value| (-128..=127).contains(&value));
+        if !valid {
+            findings.push(Finding {
+                path: child_path(path, "direction"),
+                message: "`direction` must be an integer".into(),
+                suggestion: "omit it or use 1 (or -1 for reverse wheel/tilt)".into(),
+            });
+        }
+    }
+}
+
+fn check_trigger_key_value(value: &Value, path: &str, findings: &mut Vec<Finding>) {
+    let Some(object) = value.as_object() else {
+        findings.push(Finding {
+            path: path.to_string(),
+            message: "trigger key must be an object".into(),
+            suggestion: "use {\"hidCode\": ..., \"page\": 1, \"type\": 2}".into(),
+        });
+        return;
+    };
+    check_fields(value, path, TRIGGER_FIELDS, true, findings);
+    check_trigger_key_shape(object, path, findings);
+}
+
+fn check_trigger_target_value(value: &Value, path: &str, findings: &mut Vec<Finding>) {
+    let Some(object) = value.as_object() else {
+        findings.push(Finding {
+            path: path.to_string(),
+            message: "tap/hold target must be an object".into(),
+            suggestion: "use either {\"macro_id\": \"...\"} or a key object {hidCode, page, type}"
+                .into(),
+        });
+        return;
+    };
+    let has_macro = object.contains_key("macro_id");
+    let has_key_fields = ["direction", "hidCode", "page", "type"]
+        .iter()
+        .any(|field| object.contains_key(*field));
+    if has_macro && has_key_fields {
+        findings.push(Finding {
+            path: path.to_string(),
+            message: "tap/hold target mixes `macro_id` with key fields".into(),
+            suggestion: "use either {\"macro_id\": \"...\"} or a key object {hidCode, page, type}"
+                .into(),
+        });
+        return;
+    }
+    if has_macro {
+        check_fields(value, path, &["macro_id"], false, findings);
+        match object.get("macro_id") {
+            Some(Value::String(id)) if !id.trim().is_empty() => {}
+            Some(Value::String(_)) => findings.push(Finding {
+                path: child_path(path, "macro_id"),
+                message: "macro_id must not be empty".into(),
+                suggestion: "name a macro in this profile".into(),
+            }),
+            Some(_) => findings.push(Finding {
+                path: child_path(path, "macro_id"),
+                message: "macro_id must be a string".into(),
+                suggestion: "name a macro in this profile".into(),
+            }),
+            None => {}
+        }
+        return;
+    }
+    if !has_key_fields {
+        findings.push(Finding {
+            path: path.to_string(),
+            message: "tap/hold target is empty or missing fields".into(),
+            suggestion: "use either {\"macro_id\": \"...\"} or a key object {hidCode, page, type}"
+                .into(),
+        });
+        return;
+    }
+    check_trigger_key_value(value, path, findings);
+}
+
+fn check_trigger_fields(value: &Value, path: &str, findings: &mut Vec<Finding>) {
+    let Some(object) = value.as_object() else {
+        return;
+    };
+    let kind = match object.get("kind") {
+        None => "key",
+        Some(Value::String(name)) => match name.as_str() {
+            "key" => "key",
+            "chord" => "chord",
+            "tap_hold" => "tap_hold",
+            other => {
+                findings.push(Finding {
+                    path: child_path(path, "kind"),
+                    message: format!("unknown trigger kind `{other}`"),
+                    suggestion: "use `key`, `chord`, or `tap_hold`".into(),
+                });
+                return;
+            }
+        },
+        Some(_) => {
+            findings.push(Finding {
+                path: child_path(path, "kind"),
+                message: "trigger kind must be a string".into(),
+                suggestion: "use `key`, `chord`, or `tap_hold`".into(),
+            });
+            return;
+        }
+    };
+    let allowed: &[&str] = match kind {
+        "key" => TRIGGER_KEY_KIND_FIELDS,
+        "chord" => CHORD_TRIGGER_FIELDS,
+        _ => TAP_HOLD_TRIGGER_FIELDS,
+    };
+    for key in object.keys() {
+        if allowed.contains(&key.as_str()) {
+            continue;
+        }
+        let field_path = child_path(path, key);
+        if let Some(fix) = trigger_kind_hint(key, kind) {
+            findings.push(Finding {
+                path: field_path,
+                message: format!("field `{key}` is not valid for a `{kind}` trigger"),
+                suggestion: fix.to_string(),
+            });
+            continue;
+        }
+        if let Some(fix) = unsupported_behavior_fix(key) {
+            findings.push(Finding {
+                path: field_path,
+                message: format!("unsupported field `{key}`"),
+                suggestion: fix.to_string(),
+            });
+            continue;
+        }
+        match nearest_field(key, allowed) {
+            Some(near) => findings.push(Finding {
+                path: field_path,
+                message: format!("unknown field `{key}`"),
+                suggestion: format!("did you mean `{near}`?"),
+            }),
+            None => findings.push(Finding {
+                path: field_path,
+                message: format!("unknown field `{key}`"),
+                suggestion: format!("remove it (allowed fields: {})", allowed.join(", ")),
+            }),
+        }
+    }
+    match kind {
+        "key" => check_trigger_key_shape(object, path, findings),
+        "chord" => {
+            match object.get("keys") {
+                None => missing_field(
+                    findings,
+                    path,
+                    "keys",
+                    "provide an array of 2 to 8 key objects",
+                ),
+                Some(Value::Array(keys)) => {
+                    for (index, key) in keys.iter().enumerate() {
+                        check_trigger_key_value(key, &format!("{}.keys[{index}]", path), findings);
+                    }
+                }
+                Some(_) => findings.push(Finding {
+                    path: child_path(path, "keys"),
+                    message: "`keys` must be an array of key objects".into(),
+                    suggestion: "provide an array of 2 to 8 key objects".into(),
+                }),
+            }
+            check_integer_field(
+                object,
+                "timeout_ms",
+                path,
+                findings,
+                0,
+                65_535,
+                "provide the chord press window in milliseconds (1..=1000)",
+            );
+        }
+        _ => {
+            check_trigger_key_shape(object, path, findings);
+            check_integer_field(
+                object,
+                "tapping_term_ms",
+                path,
+                findings,
+                0,
+                65_535,
+                "provide the tap-hold threshold in milliseconds (1..=5000)",
+            );
+            for field in ["tap", "hold"] {
+                match object.get(field) {
+                    None => missing_field(
+                        findings,
+                        path,
+                        field,
+                        "provide either {\"macro_id\": \"...\"} or a key object {hidCode, page, type}",
+                    ),
+                    Some(value) => {
+                        check_trigger_target_value(value, &child_path(path, field), findings)
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Parse and validate a daemon config through the shared preflight.
@@ -321,7 +634,78 @@ pub fn parse_profile_shape(text: &str, fallback_name: Option<&str>) -> Result<Pr
     Ok(file)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyUse {
+    Trigger,
+    Target,
+}
+
 /// Semantic findings for a typed profile: schema version, macro ids, macro references.
+fn check_semantic_trigger_key(
+    key: &TriggerKey,
+    base: &str,
+    key_use: KeyUse,
+    findings: &mut Vec<Finding>,
+) {
+    if !matches!(key.trigger_type, 0 | 2 | 13) {
+        findings.push(Finding {
+            path: format!("{base}.type"),
+            message: format!(
+                "trigger key type {} cannot be held as an interactive key",
+                key.trigger_type
+            ),
+            suggestion: "use type 2 (keyboard), 0 (mouse button), or 13 (extra mouse button)"
+                .into(),
+        });
+    }
+    if key.direction != 1 {
+        findings.push(Finding {
+            path: format!("{base}.direction"),
+            message: format!(
+                "direction {} is not valid for an interactive trigger key",
+                key.direction
+            ),
+            suggestion: "omit direction or set it to 1".into(),
+        });
+    }
+    match key.trigger_type {
+        2 => {
+            if key_use == KeyUse::Trigger && key.page != 1 {
+                findings.push(Finding {
+                    path: format!("{base}.page"),
+                    message: "keyboard trigger key requires page 1".into(),
+                    suggestion:
+                        "set page to 1; page 12 consumer keys are only valid as injection targets"
+                            .into(),
+                });
+            } else if key_use == KeyUse::Target && key.page == 0 {
+                findings.push(Finding {
+                    path: format!("{base}.page"),
+                    message: "keyboard key requires a HID usage page".into(),
+                    suggestion: "set page to 1 (keyboard) or 12 (consumer)".into(),
+                });
+            }
+        }
+        0 | 13 => {
+            if key.page != 0 {
+                findings.push(Finding {
+                    path: format!("{base}.page"),
+                    message: "mouse button requires page 0".into(),
+                    suggestion: "set page to 0".into(),
+                });
+            }
+            if !(1..=8).contains(&key.hid_code) {
+                findings.push(Finding {
+                    path: format!("{base}.hidCode"),
+                    message: format!("mouse button usage {} is outside 1..=8", key.hid_code),
+                    suggestion: "use a mouse button number from 1 to 8".into(),
+                });
+            }
+        }
+        _ => {}
+    }
+}
+
 pub fn profile_findings(file: &ProfileFile) -> Vec<Finding> {
     let mut findings = Vec::new();
     if file.version != CONFIG_VERSION {
@@ -355,9 +739,15 @@ pub fn profile_findings(file: &ProfileFile) -> Vec<Finding> {
             seen.insert(macro_row.id.as_str(), i);
         }
     }
+
+    let mut tap_keys: BTreeMap<(u8, u16), usize> = BTreeMap::new();
+    let mut plain_claims: Vec<(usize, (u8, u16))> = Vec::new();
+    let mut chord_claims: Vec<(usize, usize, (u8, u16))> = Vec::new();
+
     for (i, binding) in file.bindings.iter().enumerate() {
+        let tap_hold = matches!(binding.trigger_data, TriggerData::TapHold(_));
         if let Some(id) = &binding.macro_id {
-            if !file.macros.iter().any(|m| &m.id == id) {
+            if !tap_hold && !file.macros.iter().any(|m| &m.id == id) {
                 findings.push(Finding {
                     path: format!("bindings[{i}].macro_id"),
                     message: format!("references missing macro `{id}`"),
@@ -366,11 +756,169 @@ pub fn profile_findings(file: &ProfileFile) -> Vec<Finding> {
                 });
             }
         }
-        if binding.binding_type == binding_types::CUSTOM_ACTION && binding.macro_id.is_none() {
+        if binding.binding_type == binding_types::CUSTOM_ACTION
+            && binding.macro_id.is_none()
+            && !tap_hold
+        {
             findings.push(Finding {
                 path: format!("bindings[{i}].macro_id"),
                 message: "customAction binding without macro_id".into(),
                 suggestion: "set macro_id to a macro in this profile".into(),
+            });
+        }
+
+        match &binding.trigger_data {
+            TriggerData::Key(key) => {
+                if matches!(key.trigger_type, 0 | 2 | 13) {
+                    plain_claims.push((i, (key.page, key.hid_code)));
+                }
+            }
+            TriggerData::Chord(chord) => {
+                let base = format!("bindings[{i}].trigger_data");
+                if !(CHORD_MIN_KEYS..=CHORD_MAX_KEYS).contains(&chord.keys.len()) {
+                    findings.push(Finding {
+                        path: format!("{base}.keys"),
+                        message: format!(
+                            "chord has {} keys; expected {} to {}",
+                            chord.keys.len(),
+                            CHORD_MIN_KEYS,
+                            CHORD_MAX_KEYS
+                        ),
+                        suggestion: "list 2 to 8 distinct keyboard or mouse-button keys".into(),
+                    });
+                }
+                if !(CHORD_TIMEOUT_MIN_MS..=CHORD_TIMEOUT_MAX_MS).contains(&chord.timeout_ms) {
+                    findings.push(Finding {
+                        path: format!("{base}.timeout_ms"),
+                        message: format!(
+                            "timeout_ms {} is outside {}..={}",
+                            chord.timeout_ms, CHORD_TIMEOUT_MIN_MS, CHORD_TIMEOUT_MAX_MS
+                        ),
+                        suggestion: "use a chord window between 1 and 1000 ms".into(),
+                    });
+                }
+                let mut seen_keys: BTreeMap<(u8, u16), usize> = BTreeMap::new();
+                for (j, key) in chord.keys.iter().enumerate() {
+                    check_semantic_trigger_key(
+                        key,
+                        &format!("{base}.keys[{j}]"),
+                        KeyUse::Trigger,
+                        &mut findings,
+                    );
+                    let id = (key.page, key.hid_code);
+                    if let Some(first) = seen_keys.get(&id) {
+                        findings.push(Finding {
+                            path: format!("{base}.keys[{j}]"),
+                            message: format!("duplicate key in chord (first at keys[{first}])"),
+                            suggestion: "list each key once; chord matching is order-independent"
+                                .into(),
+                        });
+                    } else {
+                        seen_keys.insert(id, j);
+                    }
+                    chord_claims.push((i, j, id));
+                }
+            }
+            TriggerData::TapHold(tap_hold) => {
+                let base = format!("bindings[{i}].trigger_data");
+                if binding.binding_type != binding_types::CUSTOM_ACTION {
+                    findings.push(Finding {
+                        path: format!("bindings[{i}].type"),
+                        message: format!(
+                            "tap_hold trigger requires binding type `{}` (found `{}`)",
+                            binding_types::CUSTOM_ACTION,
+                            binding.binding_type
+                        ),
+                        suggestion: format!("set `type` to `{}`", binding_types::CUSTOM_ACTION),
+                    });
+                }
+                if binding.macro_id.is_some() {
+                    findings.push(Finding {
+                        path: format!("bindings[{i}].macro_id"),
+                        message: "tap_hold trigger defines its own tap and hold targets; remove macro_id"
+                            .into(),
+                        suggestion: "omit macro_id; tap and hold targets live in trigger_data.tap and trigger_data.hold"
+                            .into(),
+                    });
+                }
+                let key = tap_hold.key();
+                check_semantic_trigger_key(&key, &base, KeyUse::Trigger, &mut findings);
+                let id = (key.page, key.hid_code);
+                if let Some(first) = tap_keys.get(&id) {
+                    findings.push(Finding {
+                        path: base.clone(),
+                        message: format!(
+                            "duplicate tap_hold trigger for this key (first at bindings[{first}].trigger_data)"
+                        ),
+                        suggestion: "use one tap_hold trigger per key".into(),
+                    });
+                } else {
+                    tap_keys.insert(id, i);
+                }
+                if !(TAPPING_TERM_MIN_MS..=TAPPING_TERM_MAX_MS).contains(&tap_hold.tapping_term_ms)
+                {
+                    findings.push(Finding {
+                        path: format!("{base}.tapping_term_ms"),
+                        message: format!(
+                            "tapping_term_ms {} is outside {}..={}",
+                            tap_hold.tapping_term_ms, TAPPING_TERM_MIN_MS, TAPPING_TERM_MAX_MS
+                        ),
+                        suggestion: "use a tap-hold threshold between 1 and 5000 ms".into(),
+                    });
+                }
+                for (name, target) in [("tap", &tap_hold.tap), ("hold", &tap_hold.hold)] {
+                    match target {
+                        TriggerTarget::Key(key) => check_semantic_trigger_key(
+                            key,
+                            &format!("{base}.{name}"),
+                            KeyUse::Target,
+                            &mut findings,
+                        ),
+                        TriggerTarget::Macro(target) => {
+                            if target.macro_id.trim().is_empty() {
+                                findings.push(Finding {
+                                    path: format!("{base}.{name}.macro_id"),
+                                    message: "macro_id must not be empty".into(),
+                                    suggestion: "name a macro in this profile".into(),
+                                });
+                            } else if file.macro_by_id(&target.macro_id).is_none() {
+                                findings.push(Finding {
+                                    path: format!("{base}.{name}.macro_id"),
+                                    message: format!(
+                                        "references missing macro `{}`",
+                                        target.macro_id
+                                    ),
+                                    suggestion:
+                                        "add that macro id or point the target at an existing macro"
+                                            .into(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for (binding_index, id) in &plain_claims {
+        if let Some(first) = tap_keys.get(id) {
+            findings.push(Finding {
+                path: format!("bindings[{binding_index}].trigger_data"),
+                message: format!(
+                    "single-key trigger conflicts with tap_hold trigger on the same key at bindings[{first}].trigger_data"
+                ),
+                suggestion: "use distinct keys for tap_hold and single-key triggers".into(),
+            });
+        }
+    }
+    for (binding_index, key_index, id) in &chord_claims {
+        if let Some(first) = tap_keys.get(id) {
+            findings.push(Finding {
+                path: format!("bindings[{binding_index}].trigger_data.keys[{key_index}]"),
+                message: format!(
+                    "chord key conflicts with tap_hold trigger on the same key at bindings[{first}].trigger_data"
+                ),
+                suggestion: "use distinct keys for tap_hold and chord triggers".into(),
             });
         }
     }

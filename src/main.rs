@@ -12,20 +12,21 @@ use clap::Parser;
 use macro_daemon::apprule;
 use macro_daemon::clock::{CancelToken, Jitter, RealWait};
 use macro_daemon::config::{
-    binding_types, Binding, DaemonConfig, MacroEvent, PlaybackOptions, PlaybackType, ProfileSet,
-    TriggerData,
+    binding_types, Binding, DaemonConfig, MacroEvent, PlaybackOptions, PlaybackType, ProfileFile,
+    ProfileSet, TriggerData, TriggerTarget,
 };
 use macro_daemon::diagnostics::{
     EngineObservation, ReceiverTiming, RunFinish, RunMeta, RunMonitor, TimingPlan,
 };
-use macro_daemon::engine::Runner;
+use macro_daemon::engine::{unmatched_presses, PressKind, Runner, UnmatchedPress};
 use macro_daemon::init;
-use macro_daemon::inject::{Injector, MockInjector, SharedInjector, UinputInjector};
-use macro_daemon::keymap::Keymap;
+use macro_daemon::inject::{Injector, MockInjector, RunInjector, SharedInjector, UinputInjector};
+use macro_daemon::keymap::{Key, KeySearchError, Keymap};
 use macro_daemon::preflight;
 use macro_daemon::readiness;
+use macro_daemon::resolver::{TriggerAction, TriggerPlan, TriggerResolver};
 use macro_daemon::runtime::{ConfigSource, RuntimeState};
-use macro_daemon::trigger::{self, InputSample};
+use macro_daemon::trigger::{self};
 
 const MAX_CONCURRENT_MACROS: usize = 4;
 
@@ -48,6 +49,7 @@ struct Cli {
     #[arg(
         long,
         conflicts_with_all = [
+            "key",
             "validate",
             "list_devices",
             "dry_run",
@@ -58,6 +60,24 @@ struct Cli {
         ]
     )]
     init: bool,
+
+    /// Look up a key in the embedded keymap by label, name, or HID usage, then exit.
+    #[arg(
+        long,
+        visible_alias = "lookup-key",
+        value_name = "QUERY",
+        conflicts_with_all = [
+            "init",
+            "validate",
+            "list_devices",
+            "dry_run",
+            "doctor",
+            "trace",
+            "explain_app",
+            "devices",
+        ]
+    )]
+    key: Option<String>,
 
     /// evdev device nodes to read triggers from (repeatable). Overrides the config.
     #[arg(short = 'd', long = "device")]
@@ -125,6 +145,10 @@ fn main() -> Result<()> {
             .init();
     }
 
+    if let Some(query) = &cli.key {
+        return lookup_key(query);
+    }
+
     if cli.init {
         return run_init(&cli);
     }
@@ -184,6 +208,39 @@ fn config_source(cli: &Cli) -> ConfigSource {
         cli.config.clone(),
         cli.profiles.clone(),
         cli.devices.clone(),
+    )
+}
+
+fn lookup_key(query: &str) -> Result<()> {
+    let keymap = Keymap::load_embedded()?;
+    match keymap.search(query) {
+        Ok(key) => {
+            println!("{}", describe_key(&key));
+            Ok(())
+        }
+        Err(KeySearchError::Ambiguous(keys)) => {
+            let mut message = format!(
+                "key `{}` matches {} keys; use a more specific name:",
+                query.trim(),
+                keys.len()
+            );
+            for key in &keys {
+                message.push_str(&format!("\n  {}", describe_key(key)));
+            }
+            bail!("{message}");
+        }
+        Err(KeySearchError::Unknown) => bail!(
+            "unknown key `{}`; try a label or name (`Numpad 4`, `4`, `E`, `LeftCtrl`, `KEY_KP4`) or a HID usage (`0x5c`, `92`)",
+            query.trim()
+        ),
+    }
+}
+
+fn describe_key(key: &Key) -> String {
+    let label = key.label.as_deref().unwrap_or(&key.name);
+    format!(
+        "{label}: hid=0x{:02x} ({}), page={}, evdev={} ({})",
+        key.code, key.code, key.page, key.name, key.evdev
     )
 }
 
@@ -253,7 +310,6 @@ fn validate_report(cfg: &DaemonConfig, profiles: &ProfileSet) -> Result<()> {
         eprintln!("warning: {warning}");
     }
     println!("profiles dir: {}", cfg.profiles_dir.display());
-    let keymap = Keymap::load_embedded().ok();
     for (name, prof) in &profiles.profiles {
         let apps = if prof.profile.apps.is_empty() {
             String::from("-")
@@ -269,13 +325,11 @@ fn validate_report(cfg: &DaemonConfig, profiles: &ProfileSet) -> Result<()> {
         );
         for b in &prof.bindings {
             let opts = &b.playback_options_data;
+            let trigger_label = describe_trigger(&b.trigger_data, &keymap);
             println!(
-                "      {:<22} trigger hid=0x{:02x} page={} type={} dir={:<2}  playback={} (client {} / wire {}) repeats={} delay={}ms",
+                "      {:<22} trigger {}  playback={} (client {} / wire {}) repeats={} delay={}ms",
                 b.binding_type,
-                b.trigger_data.hid_code,
-                b.trigger_data.page,
-                b.trigger_data.trigger_type,
-                b.trigger_data.direction,
+                trigger_label,
                 opts.playback_type,
                 opts.playback_type.to_client(),
                 opts.playback_type.to_wire(),
@@ -283,17 +337,15 @@ fn validate_report(cfg: &DaemonConfig, profiles: &ProfileSet) -> Result<()> {
                 opts.repeat_delay
             );
         }
-        if let Some(keymap) = &keymap {
-            for macro_def in &prof.macros {
-                if macro_def.is_deleted != 0 {
-                    continue;
-                }
-                for press in macro_daemon::engine::unmatched_presses(&macro_def.events, keymap) {
-                    println!(
-                        "      warning: macro `{}` ({}) leaves {} pressed at end; intentional holds are kept and released on error, cancel, disable, reload, or shutdown",
-                        macro_def.id, macro_def.name, press
-                    );
-                }
+        for macro_def in &prof.macros {
+            if macro_def.is_deleted != 0 {
+                continue;
+            }
+            for press in macro_daemon::engine::unmatched_presses(&macro_def.events, &keymap) {
+                println!(
+                    "      warning: macro `{}` ({}) leaves {} pressed at end; intentional holds are kept and released on error, cancel, disable, reload, or shutdown",
+                    macro_def.id, macro_def.name, press
+                );
             }
         }
     }
@@ -614,6 +666,55 @@ fn trace_macro_inner(profiles: &ProfileSet, spec: &str, execute: bool, json: boo
     Ok(())
 }
 
+fn describe_trigger_key(key: &macro_daemon::config::TriggerKey, km: &Keymap) -> String {
+    if key.trigger_type == macro_daemon::trigger::TRIGGER_KEYBOARD {
+        match km.lookup(key.page, key.hid_code) {
+            Some(k) => k.name.clone(),
+            None => format!("usage({},{})", key.page, key.hid_code),
+        }
+    } else if matches!(
+        key.trigger_type,
+        macro_daemon::trigger::TRIGGER_MOUSE_BUTTON | macro_daemon::trigger::TRIGGER_EXTRA_BUTTON
+    ) {
+        format!("mouse{}", key.hid_code)
+    } else {
+        format!("type{}:{}:{}", key.trigger_type, key.page, key.hid_code)
+    }
+}
+
+fn describe_target(target: &TriggerTarget, km: &Keymap) -> String {
+    match target {
+        TriggerTarget::Key(key) => describe_trigger_key(key, km),
+        TriggerTarget::Macro(target) => format!("macro:{}", target.macro_id),
+    }
+}
+
+fn describe_trigger(trigger: &TriggerData, km: &Keymap) -> String {
+    match trigger {
+        TriggerData::Key(key) => format!(
+            "hid=0x{:02x} page={} type={} dir={:<2}",
+            key.hid_code, key.page, key.trigger_type, key.direction
+        ),
+        TriggerData::Chord(chord) => format!(
+            "kind=chord keys=[{}] timeout={}ms",
+            chord
+                .keys
+                .iter()
+                .map(|key| describe_trigger_key(key, km))
+                .collect::<Vec<_>>()
+                .join("+"),
+            chord.timeout_ms
+        ),
+        TriggerData::TapHold(tap_hold) => format!(
+            "kind=tap_hold key={} term={}ms tap={} hold={}",
+            describe_trigger_key(&tap_hold.key(), km),
+            tap_hold.tapping_term_ms,
+            describe_target(&tap_hold.tap, km),
+            describe_target(&tap_hold.hold, km)
+        ),
+    }
+}
+
 fn describe_event(km: &Keymap, ev: &MacroEvent) -> String {
     use macro_daemon::config::EventType;
     match ev.event_type {
@@ -661,6 +762,37 @@ fn signed_tiny(v: u32) -> i32 {
 // ---------------------------------------------------------------------------
 // Daemon
 // ---------------------------------------------------------------------------
+
+enum TriggerStep {
+    Actions(Vec<TriggerAction>),
+    Sample(trigger::TimedSample),
+    Wait(Duration),
+    Disconnected,
+}
+
+fn next_trigger_step(
+    rx: &std::sync::mpsc::Receiver<trigger::TimedSample>,
+    triggers: &mut TriggerResolver,
+    wall_ms: u64,
+    logical_ms: &mut u64,
+) -> TriggerStep {
+    match rx.try_recv() {
+        Ok(sample) => return TriggerStep::Sample(sample),
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => return TriggerStep::Disconnected,
+        Err(std::sync::mpsc::TryRecvError::Empty) => {}
+    }
+    if let Some(deadline) = triggers.next_deadline_ms() {
+        let now = wall_ms.max(*logical_ms);
+        if deadline <= now {
+            *logical_ms = now;
+            return TriggerStep::Actions(triggers.advance(now));
+        }
+        let wait =
+            Duration::from_millis(deadline.saturating_sub(wall_ms)).min(Duration::from_millis(50));
+        return TriggerStep::Wait(wait);
+    }
+    TriggerStep::Wait(Duration::from_millis(50))
+}
 
 fn daemon(
     cfg: DaemonConfig,
@@ -739,12 +871,14 @@ fn daemon(
     let toggles: Arc<Mutex<HashMap<String, bool>>> = Arc::new(Mutex::new(HashMap::new()));
     let runs: RunRegistry = Arc::new(Mutex::new(HashMap::new()));
     let next_run = Arc::new(AtomicU64::new(1));
-    let last_fire: Arc<Mutex<HashMap<String, Instant>>> = Arc::new(Mutex::new(HashMap::new()));
     let inflight = Arc::new(AtomicUsize::new(0));
     let enabled = Arc::new(AtomicBool::new(true));
     let stop = Arc::new(AtomicBool::new(false));
     let reload = Arc::new(AtomicBool::new(false));
+    let holds: HoldRegistry = Arc::new(Mutex::new(HashMap::new()));
+    let started = Instant::now();
     let mut current_app: Option<PathBuf> = None;
+    let mut triggers = TriggerResolver::new(runtime.trigger_plan());
 
     spawn_signal_thread(stop.clone(), reload.clone())?;
 
@@ -755,13 +889,15 @@ fn daemon(
     apprule::spawn_watcher(focus_poll_ms.clone(), focus_wake_rx, focus_tx, stop.clone());
 
     // Trigger readers.
-    let (tx, rx) = std::sync::mpsc::channel::<InputSample>();
+    let (tx, rx) = std::sync::mpsc::channel::<trigger::TimedSample>();
     for dev in &devices {
         trigger::spawn_reader(dev.clone(), runtime.cfg.grab, (*keymap).clone(), tx.clone())?;
     }
     drop(tx);
 
     tracing::info!("running (SIGHUP reloads profiles, Ctrl-C stops)");
+    let now_ms = || started.elapsed().as_millis() as u64;
+    let mut logical_ms = 0u64;
 
     loop {
         if stop.load(Ordering::Relaxed) {
@@ -793,10 +929,16 @@ fn daemon(
                             "restart-only settings changed; keeping running values until restart"
                         );
                     }
+                    let cleanup = triggers.reset();
+                    apply_actions(
+                        &cleanup, &triggers, &runtime, &keymap, &injector, &inflight, &held,
+                        &toggles, &runs, &next_run, &holds, &monitor,
+                    );
+                    stop_active_macros(&held, &toggles, &runs, &injector, &monitor);
                     runtime = outcome.state;
                     focus_poll_ms.store(runtime.cfg.focus_poll_ms, Ordering::Relaxed);
                     let _ = focus_wake_tx.send(());
-                    stop_active_macros(&held, &toggles, &runs, &injector, &monitor);
+                    triggers = TriggerResolver::new(runtime.trigger_plan());
                 }
                 Err(e) => {
                     let error = format!("{e:#}");
@@ -821,16 +963,43 @@ fn daemon(
                     );
                     // Bindings from the profile we left are gone; close their loops now or they
                     // keep running until the iteration cap.
+                    let cleanup = triggers.reset();
+                    apply_actions(
+                        &cleanup, &triggers, &runtime, &keymap, &injector, &inflight, &held,
+                        &toggles, &runs, &next_run, &holds, &monitor,
+                    );
                     stop_active_macros(&held, &toggles, &runs, &injector, &monitor);
+                    triggers = TriggerResolver::new(runtime.trigger_plan());
                 }
             }
         }
 
-        let sample = match rx.recv_timeout(Duration::from_millis(50)) {
-            Ok(s) => s,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        let timed = match next_trigger_step(&rx, &mut triggers, now_ms(), &mut logical_ms) {
+            TriggerStep::Actions(actions) => {
+                apply_actions(
+                    &actions, &triggers, &runtime, &keymap, &injector, &inflight, &held, &toggles,
+                    &runs, &next_run, &holds, &monitor,
+                );
+                continue;
+            }
+            TriggerStep::Wait(wait) => match rx.recv_timeout(wait) {
+                Ok(timed) => timed,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    let now = now_ms().max(logical_ms);
+                    logical_ms = now;
+                    let actions = triggers.advance(now);
+                    apply_actions(
+                        &actions, &triggers, &runtime, &keymap, &injector, &inflight, &held,
+                        &toggles, &runs, &next_run, &holds, &monitor,
+                    );
+                    continue;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            },
+            TriggerStep::Sample(timed) => timed,
+            TriggerStep::Disconnected => break,
         };
+        let sample = timed.sample;
 
         if let Some((page, hid)) = runtime.hotkey {
             if sample.is_hotkey(page, hid) {
@@ -838,6 +1007,11 @@ fn daemon(
                 let now_enabled = !was;
                 tracing::warn!(enabled = now_enabled, "daemon toggled by hotkey");
                 if !now_enabled {
+                    let cleanup = triggers.reset();
+                    apply_actions(
+                        &cleanup, &triggers, &runtime, &keymap, &injector, &inflight, &held,
+                        &toggles, &runs, &next_run, &holds, &monitor,
+                    );
                     stop_active_macros(&held, &toggles, &runs, &injector, &monitor);
                 }
                 continue;
@@ -848,120 +1022,22 @@ fn daemon(
             continue;
         }
 
-        let Some(profile) = runtime.active_profile().cloned() else {
-            continue;
-        };
-
-        for matched in runtime.matching_bindings(&sample) {
-            let idx = matched.index;
-            let binding = matched.binding;
-            let key = matched.gate_key;
-
-            if !sample.pressed {
-                release_binding(&held, &runs, &key);
-                continue;
-            }
-
-            // Debounce: skip re-triggers inside the configured window.
-            {
-                let mut lf = last_fire.lock().unwrap();
-                let now = Instant::now();
-                if let Some(prev) = lf.get(&key) {
-                    if now.duration_since(*prev) < Duration::from_millis(runtime.cfg.debounce_ms) {
-                        continue;
-                    }
-                }
-                lf.insert(key.clone(), now);
-            }
-
-            match binding.binding_type.as_str() {
-                binding_types::CUSTOM_ACTION => {
-                    let Some(mac) = binding
-                        .macro_id
-                        .as_deref()
-                        .and_then(|id| profile.macro_by_id(id))
-                        .cloned()
-                    else {
-                        tracing::error!(binding = idx, "customAction without a resolvable macro");
-                        continue;
-                    };
-                    fire(
-                        &runtime.cfg,
-                        &keymap,
-                        &injector,
-                        &inflight,
-                        &held,
-                        &toggles,
-                        &runs,
-                        &next_run,
-                        &monitor,
-                        key,
-                        mac.events,
-                        binding.playback_options_data,
-                        mac.name,
-                    );
-                }
-                binding_types::TRANSPARENT_MACRO => {
-                    let Some(data) = binding.transparent_macro_data else {
-                        tracing::error!(binding = idx, "transparentMacro without data");
-                        continue;
-                    };
-                    let event_type = match data.macro_type {
-                        0 => macro_daemon::config::EventType::MouseButton,
-                        2 => macro_daemon::config::EventType::KeyboardKey,
-                        other => {
-                            tracing::warn!(kind = other, "unsupported transparent macro kind");
-                            continue;
-                        }
-                    };
-                    let pressed = MacroEvent {
-                        event_type,
-                        page: data.page,
-                        code: data.hid_code,
-                        extra_data: 1,
-                        timestamp: 0,
-                    };
-                    let release = MacroEvent {
-                        extra_data: 0,
-                        ..pressed
-                    };
-                    fire(
-                        &runtime.cfg,
-                        &keymap,
-                        &injector,
-                        &inflight,
-                        &held,
-                        &toggles,
-                        &runs,
-                        &next_run,
-                        &monitor,
-                        key,
-                        vec![pressed, release],
-                        PlaybackOptions {
-                            playback_type: PlaybackType::PlayOnce,
-                            ..Default::default()
-                        },
-                        format!("transparent#{idx}"),
-                    );
-                }
-                binding_types::OS_MACRO_ACTION | binding_types::TEXT_MACRO => {
-                    // §D.3: the original converts these into HID events. We have no
-                    // text→HID mapping (that needs a Windows keyboard layout), so refuse
-                    // loudly rather than silently doing nothing.
-                    tracing::warn!(
-                        binding = idx,
-                        kind = %binding.binding_type,
-                        "[SPEC-GAP] MACRO_SPEC.md §B.1: text/OS macro expansion not implemented"
-                    );
-                }
-                other => {
-                    tracing::debug!(binding = idx, kind = other, "unhandled binding type");
-                }
-            }
-        }
+        let sample_ms =
+            (timed.at.saturating_duration_since(started).as_millis() as u64).max(logical_ms);
+        logical_ms = sample_ms;
+        let actions = triggers.handle(&sample, sample_ms);
+        apply_actions(
+            &actions, &triggers, &runtime, &keymap, &injector, &inflight, &held, &toggles, &runs,
+            &next_run, &holds, &monitor,
+        );
     }
 
     tracing::info!("shutting down");
+    let cleanup = triggers.reset();
+    apply_actions(
+        &cleanup, &triggers, &runtime, &keymap, &injector, &inflight, &held, &toggles, &runs,
+        &next_run, &holds, &monitor,
+    );
     stop_active_macros(&held, &toggles, &runs, &injector, &monitor);
     monitor.flush_status();
     if let Err(error) = monitor.write_snapshot() {
@@ -979,6 +1055,26 @@ struct ActiveRun {
 }
 
 type RunRegistry = Arc<Mutex<HashMap<u64, ActiveRun>>>;
+
+struct HoldMacroState {
+    stop_requested: bool,
+    finished: bool,
+    cancel: CancelToken,
+    unmatched: Vec<UnmatchedPress>,
+    retained: Option<RunInjector>,
+}
+
+struct HoldKeyState {
+    run: RunInjector,
+    input: trigger::TargetInput,
+}
+
+enum HoldEntry {
+    Key(HoldKeyState),
+    Macro(Arc<Mutex<HoldMacroState>>),
+}
+
+type HoldRegistry = Arc<Mutex<HashMap<usize, HoldEntry>>>;
 
 fn display_app(app: Option<&std::path::Path>) -> String {
     app.map(|path| path.display().to_string())
@@ -1264,6 +1360,575 @@ fn remove_own_gate(
         .is_some_and(|current| Arc::ptr_eq(current, flag))
     {
         map.remove(key);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_actions(
+    actions: &[TriggerAction],
+    triggers: &TriggerResolver,
+    runtime: &RuntimeState,
+    keymap: &Arc<Keymap>,
+    injector: &Arc<SharedInjector>,
+    inflight: &Arc<AtomicUsize>,
+    held: &Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    toggles: &Arc<Mutex<HashMap<String, bool>>>,
+    runs: &RunRegistry,
+    next_run: &Arc<AtomicU64>,
+    holds: &HoldRegistry,
+    monitor: &RunMonitor,
+) {
+    if actions.is_empty() {
+        return;
+    }
+    let profile = runtime.active_profile().cloned();
+    execute_trigger_actions(
+        actions,
+        triggers.plan(),
+        profile.as_ref(),
+        &runtime.cfg,
+        keymap,
+        injector,
+        inflight,
+        held,
+        toggles,
+        runs,
+        next_run,
+        holds,
+        monitor,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_trigger_actions(
+    actions: &[TriggerAction],
+    plan: &TriggerPlan,
+    profile: Option<&ProfileFile>,
+    cfg: &DaemonConfig,
+    keymap: &Arc<Keymap>,
+    injector: &Arc<SharedInjector>,
+    inflight: &Arc<AtomicUsize>,
+    held: &Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    toggles: &Arc<Mutex<HashMap<String, bool>>>,
+    runs: &RunRegistry,
+    next_run: &Arc<AtomicU64>,
+    holds: &HoldRegistry,
+    monitor: &RunMonitor,
+) {
+    for action in actions {
+        match action {
+            TriggerAction::FireBinding { binding_index } => {
+                let Some(profile) = profile else {
+                    tracing::warn!(
+                        binding = *binding_index,
+                        "trigger fired with no active profile"
+                    );
+                    continue;
+                };
+                let Some(binding) = profile.bindings.get(*binding_index) else {
+                    tracing::error!(
+                        binding = *binding_index,
+                        "trigger references a missing binding"
+                    );
+                    continue;
+                };
+                let Some(gate) = plan.gate_key(*binding_index) else {
+                    tracing::error!(
+                        binding = *binding_index,
+                        "trigger has no compiled binding gate"
+                    );
+                    continue;
+                };
+                dispatch_binding(
+                    binding,
+                    *binding_index,
+                    profile,
+                    gate.to_string(),
+                    cfg,
+                    keymap,
+                    injector,
+                    inflight,
+                    held,
+                    toggles,
+                    runs,
+                    next_run,
+                    monitor,
+                );
+            }
+            TriggerAction::ReleaseBinding { binding_index } => {
+                if let Some(gate) = plan.gate_key(*binding_index) {
+                    release_binding(held, runs, gate);
+                }
+            }
+            TriggerAction::TapKey { key, .. } => {
+                if trigger::emit_key_target(injector, keymap, key, true) {
+                    trigger::emit_key_target(injector, keymap, key, false);
+                }
+            }
+            TriggerAction::HoldKeyDown { binding_index, key } => {
+                start_hold_key(keymap, injector, holds, *binding_index, key);
+            }
+            TriggerAction::HoldKeyUp { binding_index, .. } => {
+                stop_hold_key(holds, *binding_index);
+            }
+            TriggerAction::TapMacro {
+                binding_index,
+                macro_id,
+            } => {
+                let Some(profile) = profile else {
+                    tracing::warn!(
+                        binding = *binding_index,
+                        macro_id = %macro_id,
+                        "tap target fired with no active profile"
+                    );
+                    continue;
+                };
+                let Some(mac) = profile.macro_by_id(macro_id) else {
+                    tracing::error!(
+                        binding = *binding_index,
+                        macro_id = %macro_id,
+                        "tap target references a missing macro"
+                    );
+                    continue;
+                };
+                let gate = plan
+                    .gate_key(*binding_index)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| macro_id.clone());
+                fire(
+                    cfg,
+                    keymap,
+                    injector,
+                    inflight,
+                    held,
+                    toggles,
+                    runs,
+                    next_run,
+                    monitor,
+                    gate,
+                    mac.events.clone(),
+                    PlaybackOptions::default(),
+                    mac.name.clone(),
+                );
+            }
+            TriggerAction::HoldMacroStart {
+                binding_index,
+                macro_id,
+            } => {
+                let Some(profile) = profile else {
+                    tracing::warn!(
+                        binding = *binding_index,
+                        macro_id = %macro_id,
+                        "hold target started with no active profile"
+                    );
+                    continue;
+                };
+                let Some(mac) = profile.macro_by_id(macro_id) else {
+                    tracing::error!(
+                        binding = *binding_index,
+                        macro_id = %macro_id,
+                        "hold target references a missing macro"
+                    );
+                    continue;
+                };
+                let gate = plan
+                    .gate_key(*binding_index)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| macro_id.clone());
+                start_hold_macro(
+                    cfg,
+                    keymap,
+                    injector,
+                    inflight,
+                    runs,
+                    next_run,
+                    holds,
+                    *binding_index,
+                    gate,
+                    mac.events.clone(),
+                    mac.name.clone(),
+                    monitor,
+                );
+            }
+            TriggerAction::HoldMacroStop { binding_index } => {
+                stop_hold_macro(holds, *binding_index, monitor);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dispatch_binding(
+    binding: &Binding,
+    idx: usize,
+    profile: &ProfileFile,
+    key: String,
+    cfg: &DaemonConfig,
+    keymap: &Arc<Keymap>,
+    injector: &Arc<SharedInjector>,
+    inflight: &Arc<AtomicUsize>,
+    held: &Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    toggles: &Arc<Mutex<HashMap<String, bool>>>,
+    runs: &RunRegistry,
+    next_run: &Arc<AtomicU64>,
+    monitor: &RunMonitor,
+) {
+    match binding.binding_type.as_str() {
+        binding_types::CUSTOM_ACTION => {
+            let Some(mac) = binding
+                .macro_id
+                .as_deref()
+                .and_then(|id| profile.macro_by_id(id))
+                .cloned()
+            else {
+                tracing::error!(binding = idx, "customAction without a resolvable macro");
+                return;
+            };
+            fire(
+                cfg,
+                keymap,
+                injector,
+                inflight,
+                held,
+                toggles,
+                runs,
+                next_run,
+                monitor,
+                key,
+                mac.events,
+                binding.playback_options_data,
+                mac.name,
+            );
+        }
+        binding_types::TRANSPARENT_MACRO => {
+            let Some(data) = binding.transparent_macro_data else {
+                tracing::error!(binding = idx, "transparentMacro without data");
+                return;
+            };
+            let event_type = match data.macro_type {
+                0 => macro_daemon::config::EventType::MouseButton,
+                2 => macro_daemon::config::EventType::KeyboardKey,
+                other => {
+                    tracing::warn!(kind = other, "unsupported transparent macro kind");
+                    return;
+                }
+            };
+            let pressed = MacroEvent {
+                event_type,
+                page: data.page,
+                code: data.hid_code,
+                extra_data: 1,
+                timestamp: 0,
+            };
+            let release = MacroEvent {
+                extra_data: 0,
+                ..pressed
+            };
+            fire(
+                cfg,
+                keymap,
+                injector,
+                inflight,
+                held,
+                toggles,
+                runs,
+                next_run,
+                monitor,
+                key,
+                vec![pressed, release],
+                PlaybackOptions {
+                    playback_type: PlaybackType::PlayOnce,
+                    ..Default::default()
+                },
+                format!("transparent#{idx}"),
+            );
+        }
+        binding_types::OS_MACRO_ACTION | binding_types::TEXT_MACRO => {
+            // §D.3: the original converts these into HID events. We have no
+            // text→HID mapping (that needs a Windows keyboard layout), so refuse
+            // loudly rather than silently doing nothing.
+            tracing::warn!(
+                binding = idx,
+                kind = %binding.binding_type,
+                "[SPEC-GAP] MACRO_SPEC.md §B.1: text/OS macro expansion not implemented"
+            );
+        }
+        other => {
+            tracing::debug!(binding = idx, kind = other, "unhandled binding type");
+        }
+    }
+}
+
+fn release_unmatched_with(
+    injector: &mut dyn Injector,
+    unmatched: &[UnmatchedPress],
+) -> Vec<macro_daemon::diagnostics::HeldInput> {
+    let mut released = Vec::new();
+    for press in unmatched.iter().rev() {
+        let result = match press.kind {
+            PressKind::Key => injector.key(press.evdev, false),
+            PressKind::Button => injector.button(press.evdev, false),
+        };
+        match result {
+            Ok(()) => {
+                if let Err(error) = injector.sync() {
+                    tracing::warn!(%error, "failed to sync hold target release");
+                }
+                released.push(match press.kind {
+                    PressKind::Key => macro_daemon::diagnostics::HeldInput::Key {
+                        evdev: press.evdev,
+                    },
+                    PressKind::Button => macro_daemon::diagnostics::HeldInput::Button {
+                        evdev: press.evdev,
+                    },
+                });
+            }
+            Err(error) => {
+                tracing::warn!(
+                    name = %press.name,
+                    %error,
+                    "failed to release hold target key"
+                );
+            }
+        }
+    }
+    released
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_hold_macro(
+    cfg: &DaemonConfig,
+    keymap: &Arc<Keymap>,
+    injector: &Arc<SharedInjector>,
+    inflight: &Arc<AtomicUsize>,
+    runs: &RunRegistry,
+    next_run: &Arc<AtomicU64>,
+    holds: &HoldRegistry,
+    binding_index: usize,
+    gate_key: String,
+    events: Vec<MacroEvent>,
+    label: String,
+    monitor: &RunMonitor,
+) {
+    if inflight.fetch_add(1, Ordering::SeqCst) >= MAX_CONCURRENT_MACROS {
+        inflight.fetch_sub(1, Ordering::SeqCst);
+        tracing::warn!(macro = %label, "too many concurrent macros; hold target ignored");
+        return;
+    }
+    let cancel = CancelToken::new();
+    let unmatched = unmatched_presses(&events, keymap);
+    let opts = PlaybackOptions {
+        playback_type: PlaybackType::PlayOnce,
+        ..Default::default()
+    };
+    let planned_ms = TimingPlan::from_events(&events, &opts).total_ms;
+    let tracker = monitor.start_run(RunMeta {
+        label: label.clone(),
+        binding_key: gate_key.clone(),
+        playback: PlaybackType::PlayOnce,
+        planned_ms,
+    });
+    let tracker_worker = tracker.clone();
+    let state = Arc::new(Mutex::new(HoldMacroState {
+        stop_requested: false,
+        finished: false,
+        cancel: cancel.clone(),
+        unmatched,
+        retained: None,
+    }));
+    holds
+        .lock()
+        .unwrap()
+        .insert(binding_index, HoldEntry::Macro(state.clone()));
+    let run_id = next_run.fetch_add(1, Ordering::Relaxed);
+    runs.lock().unwrap().insert(
+        run_id,
+        ActiveRun {
+            key: gate_key,
+            gate: None,
+            interrupt_on_release: false,
+            cancel: cancel.clone(),
+        },
+    );
+
+    let keymap_worker = keymap.clone();
+    let injector_worker = injector.clone();
+    let runs_worker = runs.clone();
+    let inflight_worker = inflight.clone();
+    let state_worker = state;
+    let monitor_worker = monitor.clone();
+    let jitter = Jitter {
+        max_ms: cfg.jitter_ms,
+    };
+    let label_worker = label.clone();
+    let cancel_worker = cancel;
+    let spawn = thread::Builder::new()
+        .name(format!("hold:{}", label))
+        .spawn(move || {
+            let mut injection = injector_worker.run();
+            let mut wait = RealWait;
+            let (result, observation) = {
+                let mut runner = Runner::new(&mut injection, &keymap_worker, &mut wait)
+                    .with_jitter(jitter)
+                    .with_cancel(cancel_worker)
+                    .with_monitor(tracker_worker);
+                let mut gate = |_iteration: u32| false;
+                let result = runner.execute(&events, &opts, &mut gate);
+                let observation = runner.last_observation().cloned();
+                (result, observation)
+            };
+            match &result {
+                Ok(stats) => {
+                    if let Some(observation) = &observation {
+                        tracing::info!(
+                            macro = %label_worker,
+                            iterations = stats.iterations,
+                            injected = stats.injected,
+                            skipped = stats.skipped,
+                            planned_ms = observation.planned_ms,
+                            observed_ms = observation.elapsed_ms,
+                            observed_holds = %describe_holds(&keymap_worker, observation),
+                            cancelled = stats.cancelled,
+                            held_at_end = %describe_held_at_end(&keymap_worker, observation),
+                            "hold target finished"
+                        );
+                    } else {
+                        tracing::info!(
+                            macro = %label_worker,
+                            iterations = stats.iterations,
+                            injected = stats.injected,
+                            skipped = stats.skipped,
+                            planned_ms = stats.planned_ms,
+                            cancelled = stats.cancelled,
+                            "hold target finished"
+                        );
+                    }
+                }
+                Err(error) => {
+                    if let Some(observation) = &observation {
+                        tracing::error!(
+                            macro = %label_worker,
+                            error = %error,
+                            observed_ms = observation.elapsed_ms,
+                            held_at_end = %describe_held_at_end(&keymap_worker, observation),
+                            "hold target failed"
+                        );
+                    } else {
+                        tracing::error!(macro = %label_worker, %error, "hold target failed");
+                    }
+                }
+            }
+            {
+                let mut guard = state_worker.lock().unwrap();
+                if guard.stop_requested {
+                    if result.as_ref().is_ok_and(|stats| !stats.cancelled) {
+                        let released = release_unmatched_with(&mut injection, &guard.unmatched);
+                        monitor_worker.release_inputs(&released);
+                    }
+                    drop(injection);
+                } else if result.as_ref().is_ok_and(|stats| !stats.cancelled)
+                    && !guard.unmatched.is_empty()
+                {
+                    guard.retained = Some(injection);
+                } else {
+                    drop(injection);
+                }
+                guard.finished = true;
+            }
+            remove_own_run(&runs_worker, run_id);
+            inflight_worker.fetch_sub(1, Ordering::SeqCst);
+        });
+    if let Err(error) = spawn {
+        let _ = tracker.finish(
+            RunFinish {
+                cancelled: true,
+                ..RunFinish::default()
+            },
+            Some(format!("could not spawn hold target thread: {error}")),
+        );
+        holds.lock().unwrap().remove(&binding_index);
+        remove_own_run(runs, run_id);
+        inflight.fetch_sub(1, Ordering::SeqCst);
+        tracing::error!(macro = %label, %error, "could not spawn hold target thread");
+    }
+}
+
+fn emit_hold_key(run: &mut RunInjector, target: trigger::TargetInput, pressed: bool) -> Result<()> {
+    match target {
+        trigger::TargetInput::Key(code) => run.key(code, pressed)?,
+        trigger::TargetInput::Button(code) => run.button(code, pressed)?,
+    }
+    run.sync()
+}
+
+fn start_hold_key(
+    keymap: &Keymap,
+    injector: &Arc<SharedInjector>,
+    holds: &HoldRegistry,
+    binding_index: usize,
+    key: &macro_daemon::config::TriggerKey,
+) {
+    if holds.lock().unwrap().contains_key(&binding_index) {
+        tracing::warn!(
+            binding = binding_index,
+            "hold target already active; ignoring duplicate start"
+        );
+        return;
+    }
+    let Some(target) = trigger::resolve_target_input(keymap, key) else {
+        tracing::warn!(
+            page = key.page,
+            code = format!("0x{:02x}", key.hid_code),
+            "no evdev equivalent for tap-hold target key; skipped (MACRO_SPEC.md §C.3)"
+        );
+        return;
+    };
+    let mut run = injector.run();
+    if let Err(error) = emit_hold_key(&mut run, target, true) {
+        let _ = emit_hold_key(&mut run, target, false);
+        tracing::warn!(?target, %error, "failed to emit tap-hold target key");
+        return;
+    }
+    holds.lock().unwrap().insert(
+        binding_index,
+        HoldEntry::Key(HoldKeyState { run, input: target }),
+    );
+}
+
+fn stop_hold_key(holds: &HoldRegistry, binding_index: usize) {
+    let Some(entry) = holds.lock().unwrap().remove(&binding_index) else {
+        return;
+    };
+    let HoldEntry::Key(mut held) = entry else {
+        return;
+    };
+    if let Err(error) = emit_hold_key(&mut held.run, held.input, false) {
+        tracing::warn!(?held.input, %error, "failed to release tap-hold target key");
+    }
+}
+
+fn stop_hold_macro(holds: &HoldRegistry, binding_index: usize, monitor: &RunMonitor) {
+    let Some(entry) = holds.lock().unwrap().remove(&binding_index) else {
+        return;
+    };
+    let HoldEntry::Macro(state) = entry else {
+        return;
+    };
+    let (finished, retained, unmatched) = {
+        let mut guard = state.lock().unwrap();
+        guard.stop_requested = true;
+        guard.cancel.cancel();
+        (
+            guard.finished,
+            guard.retained.take(),
+            guard.unmatched.clone(),
+        )
+    };
+    if finished {
+        if let Some(mut run) = retained {
+            let released = release_unmatched_with(&mut run, &unmatched);
+            monitor.release_inputs(&released);
+        }
     }
 }
 
@@ -1870,6 +2535,408 @@ mod tests {
         assert_eq!(runs.lock().unwrap().len(), 3);
     }
 
+    #[test]
+    fn hold_macro_target_keeps_unmatched_key_until_stop_releases_it() {
+        let fixture = FireFixture::new();
+        let holds: HoldRegistry = Arc::new(Mutex::new(HashMap::new()));
+        start_hold_macro(
+            &fixture.cfg,
+            &fixture.keymap,
+            &fixture.injector,
+            &fixture.inflight,
+            &fixture.runs,
+            &fixture.next_run,
+            &holds,
+            0,
+            "b-hold".into(),
+            vec![MacroEvent::key(4, true)],
+            "hold-ctrl".into(),
+            &fixture.monitor,
+        );
+        fixture.recorder.wait_for_down(30, Duration::from_secs(2));
+        fixture.wait_for_idle(Duration::from_secs(2));
+        assert_eq!(
+            fixture.recorder.down_keys(),
+            vec![30],
+            "a completed hold macro leaves its intentional press down"
+        );
+
+        let stop_at = Instant::now();
+        stop_hold_macro(&holds, 0, &fixture.monitor);
+        fixture
+            .recorder
+            .wait_for_up(30, stop_at, Duration::from_millis(100));
+        assert!(fixture.recorder.down_keys().is_empty());
+        assert!(holds.lock().unwrap().is_empty());
+        assert!(fixture.runs.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn hold_macro_target_stop_during_delay_cancels_before_later_events() {
+        let fixture = FireFixture::new();
+        let holds: HoldRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let events = vec![
+            MacroEvent::key(4, true),
+            MacroEvent::delay(2000),
+            MacroEvent::key(4, false),
+            MacroEvent::key(5, true),
+        ];
+        start_hold_macro(
+            &fixture.cfg,
+            &fixture.keymap,
+            &fixture.injector,
+            &fixture.inflight,
+            &fixture.runs,
+            &fixture.next_run,
+            &holds,
+            0,
+            "b-hold".into(),
+            events,
+            "hold-long".into(),
+            &fixture.monitor,
+        );
+        fixture.recorder.wait_for_down(30, Duration::from_secs(2));
+        thread::sleep(Duration::from_millis(20));
+        let stop_at = Instant::now();
+        stop_hold_macro(&holds, 0, &fixture.monitor);
+        fixture
+            .recorder
+            .wait_for_up(30, stop_at, Duration::from_millis(100));
+        fixture.wait_for_idle(Duration::from_millis(500));
+        assert!(fixture.recorder.down_keys().is_empty());
+        assert!(
+            fixture
+                .recorder
+                .events()
+                .into_iter()
+                .filter(|(at, _)| *at > stop_at)
+                .all(|(_, event)| !matches!(
+                    event,
+                    MockEvent::Key {
+                        code: 48,
+                        pressed: true
+                    }
+                )),
+            "stopping the hold target emits no later presses"
+        );
+        assert!(holds.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn stop_active_macros_stops_an_active_hold_target_and_releases_its_key() {
+        let fixture = FireFixture::new();
+        let holds: HoldRegistry = Arc::new(Mutex::new(HashMap::new()));
+        start_hold_macro(
+            &fixture.cfg,
+            &fixture.keymap,
+            &fixture.injector,
+            &fixture.inflight,
+            &fixture.runs,
+            &fixture.next_run,
+            &holds,
+            0,
+            "b-hold".into(),
+            key_a_wait_events(),
+            "hold-long".into(),
+            &fixture.monitor,
+        );
+        fixture.recorder.wait_for_down(30, Duration::from_secs(2));
+        thread::sleep(Duration::from_millis(20));
+        let stop_at = Instant::now();
+        stop_active_macros(
+            &fixture.held,
+            &fixture.toggles,
+            &fixture.runs,
+            &fixture.injector,
+            &fixture.monitor,
+        );
+        fixture
+            .recorder
+            .wait_for_up(30, stop_at, Duration::from_millis(100));
+        fixture.wait_for_idle(Duration::from_millis(500));
+        assert!(fixture.recorder.down_keys().is_empty());
+        assert!(fixture.runs.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn hold_key_targets_share_ownership_until_both_release() {
+        let fixture = FireFixture::new();
+        let holds: HoldRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let ctrl = macro_daemon::config::TriggerKey::key(224);
+        start_hold_key(&fixture.keymap, &fixture.injector, &holds, 0, &ctrl);
+        start_hold_key(&fixture.keymap, &fixture.injector, &holds, 1, &ctrl);
+        assert_eq!(fixture.recorder.down_keys(), vec![29]);
+
+        stop_hold_key(&holds, 0);
+        assert_eq!(
+            fixture.recorder.down_keys(),
+            vec![29],
+            "the remaining hold target still owns the key"
+        );
+        let ups = |recorder: &ThreadRecorder| {
+            recorder
+                .events()
+                .into_iter()
+                .filter(|(_, event)| {
+                    matches!(
+                        event,
+                        MockEvent::Key {
+                            code: 29,
+                            pressed: false
+                        }
+                    )
+                })
+                .count()
+        };
+        assert_eq!(
+            ups(&fixture.recorder),
+            0,
+            "first release must not emit key-up"
+        );
+
+        stop_hold_key(&holds, 1);
+        assert!(fixture.recorder.down_keys().is_empty());
+        assert_eq!(ups(&fixture.recorder), 1);
+        assert!(holds.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn completed_hold_macro_keeps_ownership_until_stop() {
+        let fixture = FireFixture::new();
+        let holds: HoldRegistry = Arc::new(Mutex::new(HashMap::new()));
+        start_hold_macro(
+            &fixture.cfg,
+            &fixture.keymap,
+            &fixture.injector,
+            &fixture.inflight,
+            &fixture.runs,
+            &fixture.next_run,
+            &holds,
+            0,
+            "b-hold".into(),
+            vec![MacroEvent::key(224, true)],
+            "hold-ctrl".into(),
+            &fixture.monitor,
+        );
+        fixture.recorder.wait_for_down(29, Duration::from_secs(2));
+        fixture.wait_for_idle(Duration::from_secs(2));
+
+        let ctrl = macro_daemon::config::TriggerKey::key(224);
+        start_hold_key(&fixture.keymap, &fixture.injector, &holds, 1, &ctrl);
+        stop_hold_key(&holds, 1);
+        assert_eq!(
+            fixture.recorder.down_keys(),
+            vec![29],
+            "stopping the key hold must not release the completed macro's retained press"
+        );
+        assert!(
+            fixture
+                .recorder
+                .events()
+                .into_iter()
+                .all(|(_, event)| !matches!(
+                    event,
+                    MockEvent::Key {
+                        code: 29,
+                        pressed: false
+                    }
+                )),
+            "no key-up while the retained hold macro still owns the key"
+        );
+
+        stop_hold_macro(&holds, 0, &fixture.monitor);
+        assert!(fixture.recorder.down_keys().is_empty());
+        assert_eq!(
+            fixture
+                .recorder
+                .events()
+                .into_iter()
+                .filter(|(_, event)| matches!(
+                    event,
+                    MockEvent::Key {
+                        code: 29,
+                        pressed: false
+                    }
+                ))
+                .count(),
+            1
+        );
+        assert!(holds.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn queued_release_before_deadline_taps_instead_of_holding() {
+        let tap_hold = macro_daemon::config::TapHoldTrigger::new(
+            macro_daemon::config::TriggerKey::key(57),
+            400,
+            TriggerTarget::Key(macro_daemon::config::TriggerKey::key(41)),
+            TriggerTarget::Key(macro_daemon::config::TriggerKey::key(224)),
+        );
+        let binding = Binding {
+            binding_type: binding_types::CUSTOM_ACTION.to_string(),
+            id: Some("b-caps".to_string()),
+            config_id: None,
+            macro_id: None,
+            trigger_data: TriggerData::TapHold(tap_hold),
+            playback_options_data: PlaybackOptions::default(),
+            os_macro_type: String::new(),
+            transparent_macro_data: None,
+            is_passthrough: false,
+        };
+        let mut resolver = TriggerResolver::new(TriggerPlan::from_bindings(&[binding], 0));
+        let press = trigger::InputSample {
+            page: 1,
+            hid_code: 57,
+            trigger_type: 2,
+            pressed: true,
+            direction: 1,
+        };
+        let release = trigger::InputSample {
+            pressed: false,
+            ..press
+        };
+        assert!(resolver.handle(&press, 0).is_empty());
+
+        let started = Instant::now();
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(trigger::TimedSample {
+            sample: release,
+            at: started + Duration::from_millis(399),
+        })
+        .unwrap();
+        let mut logical_ms = 0u64;
+        let timed = match next_trigger_step(&rx, &mut resolver, 403, &mut logical_ms) {
+            TriggerStep::Sample(timed) => timed,
+            _ => panic!("queued release must be processed before the 400 ms deadline"),
+        };
+        let sample_ms =
+            (timed.at.saturating_duration_since(started).as_millis() as u64).max(logical_ms);
+        assert!(sample_ms < 400);
+        let actions = resolver.handle(&timed.sample, sample_ms);
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                TriggerAction::TapKey { key, .. } if key.hid_code == 41
+            )),
+            "expected a tap, got {actions:?}"
+        );
+    }
+
+    #[test]
+    fn execute_trigger_actions_dispatches_tap_and_hold_macro_targets() {
+        let fixture = FireFixture::new();
+        let profile = macro_daemon::preflight::parse_profile(
+            &serde_json::json!({
+                "version": 1,
+                "profile": {"name": "targets", "apps": []},
+                "macros": [
+                    {
+                        "id": "m-tap", "name": "tap",
+                        "events": [
+                            {"type": 2, "page": 1, "code": 41, "extraData": 1, "timestamp": 0},
+                            {"type": 2, "page": 1, "code": 41, "extraData": 0, "timestamp": 0}
+                        ]
+                    },
+                    {
+                        "id": "m-hold", "name": "hold",
+                        "events": [
+                            {"type": 2, "page": 1, "code": 224, "extraData": 1, "timestamp": 0}
+                        ]
+                    }
+                ],
+                "bindings": [{
+                    "type": "customAction",
+                    "id": "b-caps",
+                    "trigger_data": {
+                        "kind": "tap_hold", "hidCode": 57, "page": 1, "type": 2,
+                        "tapping_term_ms": 400,
+                        "tap": {"macro_id": "m-tap"},
+                        "hold": {"macro_id": "m-hold"}
+                    },
+                    "playback_options_data": {"type": 0, "num_repeat": 1, "repeat_delay": 15}
+                }]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let plan = TriggerPlan::from_profile(Some(&profile), 0);
+        let holds: HoldRegistry = Arc::new(Mutex::new(HashMap::new()));
+        let esc = fixture.keymap.lookup(1, 41).unwrap().evdev;
+        let ctrl = fixture.keymap.lookup(1, 224).unwrap().evdev;
+
+        execute_trigger_actions(
+            &[TriggerAction::TapMacro {
+                binding_index: 0,
+                macro_id: "m-tap".to_string(),
+            }],
+            &plan,
+            Some(&profile),
+            &fixture.cfg,
+            &fixture.keymap,
+            &fixture.injector,
+            &fixture.inflight,
+            &fixture.held,
+            &fixture.toggles,
+            &fixture.runs,
+            &fixture.next_run,
+            &holds,
+            &fixture.monitor,
+        );
+        fixture.wait_for_idle(Duration::from_secs(2));
+        let keys: Vec<(i32, bool)> = fixture
+            .recorder
+            .events()
+            .into_iter()
+            .filter_map(|(_, event)| match event {
+                MockEvent::Key { code, pressed } => Some((code, pressed)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(keys, vec![(esc, true), (esc, false)]);
+
+        execute_trigger_actions(
+            &[TriggerAction::HoldMacroStart {
+                binding_index: 0,
+                macro_id: "m-hold".to_string(),
+            }],
+            &plan,
+            Some(&profile),
+            &fixture.cfg,
+            &fixture.keymap,
+            &fixture.injector,
+            &fixture.inflight,
+            &fixture.held,
+            &fixture.toggles,
+            &fixture.runs,
+            &fixture.next_run,
+            &holds,
+            &fixture.monitor,
+        );
+        fixture.recorder.wait_for_down(ctrl, Duration::from_secs(2));
+        fixture.wait_for_idle(Duration::from_secs(2));
+        assert_eq!(fixture.recorder.down_keys(), vec![ctrl]);
+        assert!(!holds.lock().unwrap().is_empty());
+
+        execute_trigger_actions(
+            &[TriggerAction::HoldMacroStop { binding_index: 0 }],
+            &plan,
+            Some(&profile),
+            &fixture.cfg,
+            &fixture.keymap,
+            &fixture.injector,
+            &fixture.inflight,
+            &fixture.held,
+            &fixture.toggles,
+            &fixture.runs,
+            &fixture.next_run,
+            &holds,
+            &fixture.monitor,
+        );
+        assert!(fixture.recorder.down_keys().is_empty());
+        assert!(holds.lock().unwrap().is_empty());
+
+    }
+
     fn read_status(path: &std::path::Path) -> serde_json::Value {
         serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
     }
@@ -2144,5 +3211,6 @@ mod tests {
         assert_eq!(after.held_inputs.len(), 1);
         assert_eq!(after.held_inputs[0].input, HeldInput::Key { evdev: 30 });
         assert!(after.held_inputs[0].intentional);
+
     }
 }

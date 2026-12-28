@@ -5,11 +5,11 @@ use anyhow::{bail, Context, Result};
 use macro_daemon::clock::RealWait;
 use macro_daemon::config::{
     binding_types, Binding, EventType, Macro, MacroEvent, PlaybackOptions, PlaybackType,
-    ProfileFile, ProfileMeta, ProfileSet, TriggerData, CONFIG_VERSION,
+    ProfileFile, ProfileMeta, ProfileSet, TriggerData, TriggerKey, CONFIG_VERSION,
 };
 use macro_daemon::engine::Runner;
 use macro_daemon::inject::{MockEvent, MockInjector};
-use macro_daemon::keymap::Keymap;
+use macro_daemon::keymap::{KeySearchError, Keymap};
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -30,84 +30,22 @@ pub struct ResolvedKey {
 
 pub fn resolve_key(name: &str) -> Result<ResolvedKey> {
     let keymap = Keymap::load_embedded().context("loading embedded keymap")?;
-    resolve_with(&keymap, name)
-}
-
-fn resolve_with(keymap: &Keymap, name: &str) -> Result<ResolvedKey> {
     let query = name.trim();
-    if query.is_empty() {
-        bail!("unknown key `{name}`");
-    }
-    let mut hits: Vec<ResolvedKey> = Vec::new();
-    for candidate in candidate_evdev_names(query) {
-        let Some(evdev) = keymap.by_name(&candidate) else {
-            continue;
-        };
-        let Some((page, code)) = keymap.reverse(evdev) else {
-            continue;
-        };
-        let Some(key) = keymap.lookup(page, code) else {
-            continue;
-        };
-        if hits
-            .iter()
-            .any(|hit| hit.evdev == key.evdev && hit.hid_usage == key.code)
-        {
-            continue;
-        }
-        hits.push(ResolvedKey {
-            query: query.to_string(),
-            evdev_name: key.name.clone(),
-            page: key.page,
-            hid_usage: key.code,
-            evdev: key.evdev,
-        });
-    }
-    match hits.len() {
-        0 => bail!("unknown key `{query}`"),
-        1 => Ok(hits.remove(0)),
-        _ => {
-            let names: Vec<&str> = hits.iter().map(|hit| hit.evdev_name.as_str()).collect();
+    let key = match keymap.search(query) {
+        Ok(key) => key,
+        Err(KeySearchError::Unknown) => bail!("unknown key `{name}`"),
+        Err(KeySearchError::Ambiguous(keys)) => {
+            let names: Vec<&str> = keys.iter().map(|key| key.name.as_str()).collect();
             bail!("ambiguous key `{query}`: {}", names.join(", "));
         }
-    }
-}
-
-fn candidate_evdev_names(query: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let upper = query.to_ascii_uppercase();
-    push_unique(&mut out, upper.clone());
-    if !upper.starts_with("KEY_") {
-        push_unique(&mut out, format!("KEY_{upper}"));
-    }
-
-    let mut body = query.to_ascii_lowercase();
-    if let Some(rest) = body.strip_prefix("key_") {
-        body = rest.to_string();
-    } else if let Some(rest) = body.strip_prefix("key ") {
-        body = rest.to_string();
-    }
-    body = body.replace("numpad", "kp").replace("keypad", "kp");
-    let squashed: String = body
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .collect::<String>()
-        .to_ascii_uppercase();
-    if !squashed.is_empty() {
-        let named = if squashed.starts_with("KEY_") {
-            squashed
-        } else {
-            format!("KEY_{squashed}")
-        };
-        push_unique(&mut out, named);
-    }
-    out
-}
-
-fn push_unique(out: &mut Vec<String>, value: String) {
-    if !value.is_empty() && !out.iter().any(|existing| existing == &value) {
-        out.push(value);
-    }
+    };
+    Ok(ResolvedKey {
+        query: query.to_string(),
+        evdev_name: key.name,
+        page: key.page,
+        hid_usage: key.code,
+        evdev: key.evdev,
+    })
 }
 
 pub struct BindHold {
@@ -592,12 +530,12 @@ fn build_plan(
         id: Some(binding_id.clone()),
         config_id: None,
         macro_id: Some(macro_id.clone()),
-        trigger_data: TriggerData {
+        trigger_data: TriggerData::Key(TriggerKey {
             hid_code: trigger.hid_usage,
             page: trigger.page,
             trigger_type: 2,
             direction: 1,
-        },
+        }),
         playback_options_data: PlaybackOptions {
             playback_type: PlaybackType::PlayOnce,
             ..PlaybackOptions::default()
@@ -712,7 +650,7 @@ fn build_plan(
         let still_referenced = file
             .bindings
             .iter()
-            .any(|binding| binding.macro_id.as_deref() == Some(id.as_str()));
+            .any(|binding| binding.references_macro(id.as_str()));
         if still_referenced {
             affected_macros.push(AffectedMacro {
                 id: original.id.clone(),
@@ -813,9 +751,16 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 }
 
 fn same_trigger(binding: &Binding, trigger: &ResolvedKey) -> bool {
-    binding.trigger_data.hid_code == trigger.hid_usage
-        && binding.trigger_data.page == trigger.page
-        && binding.trigger_data.direction == 1
+    match &binding.trigger_data {
+        TriggerData::Key(key) => {
+            key.hid_code == trigger.hid_usage && key.page == trigger.page && key.direction == 1
+        }
+        TriggerData::TapHold(tap_hold) => {
+            let key = tap_hold.key();
+            key.hid_code == trigger.hid_usage && key.page == trigger.page && key.direction == 1
+        }
+        TriggerData::Chord(_) => false,
+    }
 }
 
 fn profile_path(dir: &Path, name: &str) -> Result<PathBuf> {
@@ -1418,6 +1363,28 @@ mod tests {
     }
 
     #[test]
+    fn keycap_labels_and_aliases_resolve_like_the_cli() {
+        for (query, name, code) in [
+            ("Spacebar", "KEY_SPACE", 44),
+            ("Return", "KEY_ENTER", 40),
+            ("LeftControl", "KEY_LEFTCTRL", 224),
+            ("Keypad /", "KEY_KPPSLASH", 84),
+            ("0x42", "KEY_F9", 66),
+        ] {
+            let key = resolve_key(query).unwrap();
+            assert_eq!(
+                (key.evdev_name.as_str(), key.hid_usage),
+                (name, code),
+                "query {query}"
+            );
+        }
+        let err = resolve_key("Ctrl").unwrap_err().to_string();
+        assert!(err.contains("ambiguous key `Ctrl`"), "{err}");
+        assert!(err.contains("KEY_LEFTCTRL"), "{err}");
+        assert!(err.contains("KEY_RIGHTCTRL"), "{err}");
+    }
+
+    #[test]
     fn bind_hold_is_idempotent_and_validates() {
         let dir = tempfile::tempdir().unwrap();
         let args = BindHold {
@@ -1448,7 +1415,13 @@ mod tests {
         file.validate().unwrap();
         assert_eq!(file.bindings.len(), 1);
         assert_eq!(file.macros.len(), 1);
-        assert_eq!(file.bindings[0].trigger_data.direction, 1);
+        assert_eq!(
+            file.bindings[0]
+                .trigger_data
+                .as_key()
+                .map(|key| key.direction),
+            Some(1)
+        );
         assert_eq!(
             file.bindings[0].playback_options_data.playback_type,
             PlaybackType::PlayOnce

@@ -806,7 +806,14 @@ fn recording_into_a_draft_then_completing_trigger_materializes_and_saves() {
         saved.bindings[0].macro_id.as_deref(),
         Some(saved_macro.id.as_str())
     );
-    assert_eq!(saved.bindings[0].trigger_data.hid_code, 92);
+    assert_eq!(
+        saved.bindings[0]
+            .trigger_data
+            .as_key()
+            .expect("saved trigger is a plain key")
+            .hid_code,
+        92
+    );
 }
 
 #[test]

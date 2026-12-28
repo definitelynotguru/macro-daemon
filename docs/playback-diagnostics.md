@@ -220,6 +220,9 @@ engine value.
   block injection. Startup fails if the initial snapshot cannot be written.
 - An observation retains at most 512 events and 512 holds with exact totals;
   `--trace --execute` on a huge macro shows the retained prefix and totals.
+- Hold-target macro runs feed the same monitor and logs. Direct tap-hold target
+  keys held by the trigger resolver are not Runner runs and are not included in
+  the status snapshot.
 - `--trace --execute` rejects looping playback modes because there is no
   trigger in a one-shot trace.
 - Receiver samples are optional and only exist when a receiver recorded them.

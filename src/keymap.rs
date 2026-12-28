@@ -42,9 +42,7 @@ struct RawKey {
     hid_usage: u16,
     evdev_code: Option<i32>,
     evdev_name: Option<String>,
-    /// Regional keycap labels; kept for documentation even though replay never renders them.
     #[serde(default)]
-    #[allow(dead_code)]
     labels: HashMap<String, String>,
 }
 
@@ -60,6 +58,15 @@ pub struct Key {
     pub code: u16,
     pub evdev: i32,
     pub name: String,
+    /// US keycap label from keymap.json, when the table has one.
+    pub label: Option<String>,
+}
+
+/// Why a key lookup did not resolve to one key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeySearchError {
+    Unknown,
+    Ambiguous(Vec<Key>),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -86,11 +93,17 @@ impl Keymap {
                 // means "no Linux equivalent", which the spec says to log and skip.
                 continue;
             };
+            let label = raw
+                .labels
+                .get("us")
+                .filter(|label| !label.is_empty())
+                .cloned();
             let key = Key {
                 page: raw.usage_page,
                 code: raw.hid_usage,
                 evdev,
                 name,
+                label,
             };
             by_name.insert(key.name.clone(), key.evdev);
             forward.insert((key.page, key.code), key.clone());
@@ -126,6 +139,62 @@ impl Keymap {
     /// Every resolved key in the table, across usage pages.
     pub fn keys(&self) -> impl Iterator<Item = &Key> {
         self.forward.values()
+    }
+
+    /// Resolve a key from a label, evdev name, or HID usage.
+    ///
+    /// An exact name wins over a partial one, so `4` is the top-row key and `Numpad 4` is
+    /// the keypad key. More than one match is ambiguous and none is unknown, never guessed.
+    pub fn search(&self, query: &str) -> Result<Key, KeySearchError> {
+        let query = query.trim();
+        let variants = query_variants(query);
+        if variants.is_empty() {
+            return Err(KeySearchError::Unknown);
+        }
+
+        let exact = self.matching_keys(&variants, false);
+        match exact.len() {
+            1 => return Ok(exact.into_iter().next().unwrap()),
+            n if n > 1 => return Err(KeySearchError::Ambiguous(exact)),
+            _ => {}
+        }
+
+        if let Some(code) = parse_hid_usage(query) {
+            return self
+                .lookup(PAGE_KEYBOARD, code)
+                .cloned()
+                .ok_or(KeySearchError::Unknown);
+        }
+
+        let partial = self.matching_keys(&variants, true);
+        match partial.len() {
+            1 => Ok(partial.into_iter().next().unwrap()),
+            n if n > 1 => Err(KeySearchError::Ambiguous(partial)),
+            _ => Err(KeySearchError::Unknown),
+        }
+    }
+
+    fn matching_keys(&self, variants: &[String], substring: bool) -> Vec<Key> {
+        let mut found: Vec<Key> = self
+            .forward
+            .values()
+            .filter(|key| {
+                let terms = key_terms(key);
+                let terms = if substring { &terms[1..] } else { &terms[..] };
+                terms.iter().any(|term| {
+                    variants.iter().any(|variant| {
+                        if substring {
+                            term.contains(variant.as_str())
+                        } else {
+                            term == variant
+                        }
+                    })
+                })
+            })
+            .cloned()
+            .collect();
+        found.sort_by_key(|key| (key.page, key.code));
+        found
     }
 
     /// evdev key → HID (page, code), used to turn a physical press into a trigger match.
@@ -165,6 +234,79 @@ impl Keymap {
             EventType::MouseTilt => None, // horizontal axis, injected as REL_HWHEEL
         }
     }
+}
+
+const KEY_NAME_ALIASES: &[(&str, &str)] = &[
+    ("lctrl", "leftctrl"),
+    ("rctrl", "rightctrl"),
+    ("lshift", "leftshift"),
+    ("rshift", "rightshift"),
+    ("lalt", "leftalt"),
+    ("ralt", "rightalt"),
+    ("lmeta", "leftmeta"),
+    ("rmeta", "rightmeta"),
+    ("lgui", "leftgui"),
+    ("rgui", "rightgui"),
+];
+
+fn normalize_key_text(raw: &str) -> String {
+    let compact: String = raw
+        .to_lowercase()
+        .chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '_' | '(' | ')'))
+        .collect();
+    compact.replace("numpad", "keypad")
+}
+
+fn query_variants(query: &str) -> Vec<String> {
+    let normalized = normalize_key_text(query);
+    if normalized.is_empty() {
+        return Vec::new();
+    }
+    let mut variants = vec![normalized.clone()];
+    push_unique(&mut variants, normalized.replace("keypad", "kp"));
+    for variant in variants.clone() {
+        if let Some((_, alias)) = KEY_NAME_ALIASES
+            .iter()
+            .find(|(name, _)| *name == variant.as_str())
+        {
+            push_unique(&mut variants, (*alias).to_string());
+        }
+    }
+    variants
+}
+
+/// Match terms for a key: its full evdev name first, then the short name and keycap label.
+fn key_terms(key: &Key) -> Vec<String> {
+    let name = key.name.to_lowercase();
+    let mut terms = vec![normalize_key_text(&name)];
+    if let Some(body) = name.strip_prefix("key_") {
+        push_unique(&mut terms, normalize_key_text(body));
+    }
+    if let Some(label) = &key.label {
+        push_unique(&mut terms, normalize_key_text(label));
+    }
+    terms.retain(|term| !term.is_empty());
+    terms
+}
+
+fn push_unique(out: &mut Vec<String>, value: String) {
+    if !value.is_empty() && !out.contains(&value) {
+        out.push(value);
+    }
+}
+
+fn parse_hid_usage(query: &str) -> Option<u16> {
+    if let Some(hex) = query
+        .strip_prefix("0x")
+        .or_else(|| query.strip_prefix("0X"))
+    {
+        return u16::from_str_radix(hex, 16).ok();
+    }
+    if query.chars().all(|c| c.is_ascii_digit()) {
+        return query.parse::<u16>().ok();
+    }
+    None
 }
 
 /// `code 1..8` → BTN_LEFT..BTN_TASK. The order is the one the macro editor exposes
@@ -273,5 +415,90 @@ mod tests {
         }
         assert!(mouse_button_code(0).is_none());
         assert!(mouse_button_code(9).is_none());
+    }
+
+    #[test]
+    fn search_prefers_exact_names_and_resolves_hid_usages() {
+        let km = Keymap::load_embedded().unwrap();
+        let top_row = km.search("4").unwrap();
+        assert_eq!(
+            (top_row.name.as_str(), top_row.code, top_row.evdev),
+            ("KEY_4", 33, 5)
+        );
+        for query in [
+            "Numpad 4",
+            "Num Pad 4",
+            "Keypad 4",
+            "KP4",
+            "KEY_KP4",
+            "0x5c",
+            "92",
+        ] {
+            let key = km.search(query).unwrap();
+            assert_eq!(
+                (key.name.as_str(), key.code, key.evdev),
+                ("KEY_KP4", 92, 75),
+                "query {query}"
+            );
+            assert_eq!(key.label.as_deref(), Some("Keypad 4"));
+        }
+        let e = km.search("0x08").unwrap();
+        assert_eq!((e.name.as_str(), e.code, e.evdev), ("KEY_E", 8, 18));
+        let eight = km.search("8").unwrap();
+        assert_eq!((eight.name.as_str(), eight.code), ("KEY_8", 37));
+        let f9 = km.search("0x42").unwrap();
+        assert_eq!((f9.name.as_str(), f9.code), ("KEY_F9", 66));
+        assert_eq!(km.search("66").unwrap(), f9);
+        let ret = km.search("Return").unwrap();
+        assert_eq!((ret.name.as_str(), ret.code), ("KEY_ENTER", 40));
+    }
+
+    #[test]
+    fn search_resolves_modifier_spellings() {
+        let km = Keymap::load_embedded().unwrap();
+        for query in [
+            "LeftCtrl",
+            "Left Ctrl",
+            "LeftControl",
+            "L Ctrl",
+            "KEY_LEFTCTRL",
+        ] {
+            let key = km.search(query).unwrap();
+            assert_eq!(
+                (key.name.as_str(), key.code, key.evdev),
+                ("KEY_LEFTCTRL", 224, 29),
+                "query {query}"
+            );
+        }
+        let shift = km.search("Right Shift").unwrap();
+        assert_eq!((shift.name.as_str(), shift.code), ("KEY_RIGHTSHIFT", 229));
+        let gui = km.search("lgui").unwrap();
+        assert_eq!((gui.name.as_str(), gui.code), ("KEY_LEFTMETA", 227));
+    }
+
+    #[test]
+    fn search_reports_ambiguous_and_unknown_input() {
+        let km = Keymap::load_embedded().unwrap();
+        let error = km.search("Ctrl").unwrap_err();
+        let KeySearchError::Ambiguous(keys) = error else {
+            panic!("expected ambiguous, got {error:?}");
+        };
+        let names: Vec<&str> = keys.iter().map(|key| key.name.as_str()).collect();
+        assert_eq!(names, ["KEY_LEFTCTRL", "KEY_RIGHTCTRL"]);
+
+        let error = km.search("Shift").unwrap_err();
+        let KeySearchError::Ambiguous(keys) = error else {
+            panic!("expected ambiguous, got {error:?}");
+        };
+        let names: Vec<&str> = keys.iter().map(|key| key.name.as_str()).collect();
+        assert_eq!(names, ["KEY_LEFTSHIFT", "KEY_RIGHTSHIFT"]);
+
+        for query in ["NotAKey", "", "   ", "0xFE", "0x00"] {
+            assert_eq!(
+                km.search(query).unwrap_err(),
+                KeySearchError::Unknown,
+                "query {query:?}"
+            );
+        }
     }
 }

@@ -68,7 +68,7 @@ Numpad 4 holds E for 400 ms.
 
 The tools are `resolve_key`, `bind_hold`, `bind_sequence`, `validate`, `hold_proof`, and `saved_hold_proof`. `hold_proof` reports a synthetic engine-level hold of `KEY_E`. `saved_hold_proof` loads a saved profile and measures the stored macro's real key and events through the same engine: pass `profiles_dir`, `profile`, `macro_id`, and `iters`. The macro must have a `playOnce` `customAction` binding (the first in file order is measured), and its stored events must hold exactly one keyboard key as `[key down, delay, key up]` or timestamped `[key down, key up]`; it rejects other shapes, profiles with no play-once binding, mixed timing, and calls over 60000 ms total. Neither proof opens `/dev/uinput`.
 
-`bind_hold` writes one key held for a duration. `bind_sequence` writes an ordered list of steps: `{"key":"E","action":"down"}` (also `up` and `tap`) or `{"delay_ms":400}`. Keys resolve through the embedded keymap; there is no command execution or raw code input. A sequence is bounded to 32 steps and 60000 ms of total delay, and every pressed key must be released, so invalid, oversized, and unbalanced sequences are rejected without writing. For example, trigger `Numpad 4` with steps `LeftCtrl down`, `C tap`, `LeftCtrl up` plays a copy chord; `E down`, `delay_ms: 400`, `E up` holds E for 400 ms.
+`bind_hold` writes one key held for a duration. `bind_sequence` writes an ordered list of steps: `{"key":"E","action":"down"}` (also `up` and `tap`) or `{"delay_ms":400}`. Keys resolve through the embedded keymap by label, evdev name, alias, or HID usage, the same as `--key`; there is no command execution. A sequence is bounded to 32 steps and 60000 ms of total delay, and every pressed key must be released, so invalid, oversized, and unbalanced sequences are rejected without writing. For example, trigger `Numpad 4` with steps `LeftCtrl down`, `C tap`, `LeftCtrl up` plays a copy chord; `E down`, `delay_ms: 400`, `E up` holds E for 400 ms.
 
 `bind_hold` and `bind_sequence` reject unknown arguments and wrong types, and share the same preview, replacement, stale-token, locking, and profile-collision checks. Add `preview:true` to see the proposed file, old binding, new events, affected macros, and a `preview_token` without writing. A conflicting binding without `replace:true` returns `requires_replace` and the replacement plan. Replacing a different binding on the same trigger requires `replace:true`, which removes the displaced binding and any macro left unreferenced; preview with `replace:true` returns a confirmable token. Passing `preview_token` back rejects the request as stale when the file or request changed since the preview. Editor SAVE and `bind_hold` share the same profile lock and atomic replace, so an editor with stale edits pauses for a conflict instead of overwriting a concurrent MCP write. The profile loader rejects two files that declare the same internal profile name and names both files.
 
@@ -107,13 +107,13 @@ The opt-in browser receiver example ([docs/browser-hold-example.md](docs/browser
 - **Prompt stop.** Disabling the daemon, a `SIGHUP` reload, a profile switch, and shutdown cancel every active run, including `playOnce` and `repeatNTimes`, during waits. Held keys release in reverse order, stopped runs emit no new presses, and releasing a held trigger stops a while-pressed loop, while toggle loops finish the current pass before the gate closes. An unmatched press at normal completion remains an intentional hold. In the library, `Runner::with_cancel(CancelToken)` is the stop signal, separate from the loop gate, and `RunStats::cancelled` reports a stop.
 - **Playback diagnostics.** Each timing value names its source: authored `plan`, `simulated_preview` from editor START, `observed_engine` at the injector call boundary, and `observed_receiver` from a receiver's own clock. Engine and receiver values stay separate, and a missing receiver reports `unavailable` with a null verdict instead of a pass. `--trace --execute` adds observed engine timestamps to the plan, `--status-file` tracks live active runs and held keys with ownership, and the daemon log carries observed milliseconds, holds, and held keys. The stop barrier clears released held entries and keeps failed releases visible; a bounded background writer updates the status file without blocking injection. Observations retain up to 512 events and 512 holds with exact totals. No device-level timing is claimed on this machine.
 - **Self-exclusion.** The daemon's own virtual device is excluded from trigger discovery, so a macro that emits its own trigger key cannot retrigger itself.
-- **Tested without hardware.** 193 tests in the daemon package, including `macro-mcp`, run with no root and no input devices, so CI runs the suite anywhere. `cargo test --workspace` runs all 327.
+- **Tested without hardware.** 229 tests in the daemon package, including `macro-mcp`, run with no root and no input devices, so CI runs the suite anywhere. `cargo test --workspace` runs all 365.
 
 ## Build and install
 
 ```bash
 cargo build --release          # target/release/macro-daemon, macro-mcp, and macro-studio
-cargo test                     # 193 daemon-package tests, including macro-mcp, no root, no devices
+cargo test                     # 229 daemon-package tests, including macro-mcp, no root, no devices
 ```
 
 Rust 1.99 or newer for the workspace (`macro-e2e` sets `rust-version = "1.99"`). Building on Linux needs `libudev-dev`, `libxkbcommon-dev`, and `pkg-config`. Daemon dependencies are `evdev`, `uinput`, `serde`, `serde_json`, `clap`, `anyhow`, `tracing`, `tracing-subscriber`, and `signal-hook`. The `macro-studio` app adds Rune. A windowed run on Linux needs `libxkbcommon-x11-0`. A headless `--snap` run needs a Vulkan driver. On a machine with no GPU, install `mesa-vulkan-drivers` and point `VK_ICD_FILENAMES` at lavapipe. No network calls at run time. The Rune git pin is fetched at build time.
@@ -144,6 +144,7 @@ Error: /dev/uinput does not exist.
 
 ```bash
 macro-daemon --init                # create starter daemon.json and profiles/default.json
+macro-daemon --key "Numpad 4"      # look up a key's HID usage and evdev code, then exit
 macro-daemon                       # uses ./daemon.json if present
 macro-daemon --config /etc/macro-daemon/daemon.json
 macro-daemon --list-devices        # what can be read
@@ -160,9 +161,24 @@ macro-daemon --dry-run             # real triggers, logged injections, no /dev/u
 
 `--init` creates a starter `daemon.json` and `profiles/default.json` in the current directory. The profile contains one `Keypad 4` binding (HID 92) that holds `E` for 400 ms, and `--trace default:m-hold-e` prints its plan. Pass `--config` and `--profiles` to write to other paths. Paths are relative to the current directory. The command validates the generated files through the same preflight as `--validate`. If either target exists, including a dangling symlink, or if a target directory path crosses a symlink, `--init` exits nonzero and leaves every path unchanged. It also refuses when the profiles directory is not a directory or when an existing profile would collide with the starter profile. `--init` never starts the daemon or touches input devices. After it, run `macro-daemon --validate` to inspect the generated setup, or pass `--config <path>` if the config is not `./daemon.json`.
 
-`--validate` runs the same semantic checks as startup. Unknown fields in `daemon.json` or a profile fail with their JSON path and a suggested fix. Explicitly supported metadata (`recordingOptions`, `cloud_last_updated_at`, `is_deleted`, `is_new`, `config_id`, `os_macro_type`, `transparent_macro_data`) is kept. Unsupported chord, tap-hold, layer, and device-scoped fields are rejected instead of being discarded. `toggle_hotkey` must resolve through `keymap.json`, and `grab: true` refuses any profile with `is_passthrough` bindings. Hardware readiness (`/dev/uinput`, trigger devices, focus probe) is printed separately and does not change `--validate`'s exit code, so valid files pass on a machine with no devices. With `grab: true`, the trigger check also probes the exclusive grab and releases it. `--doctor` reports config validity and device readiness, and exits 0 only when the daemon could start.
+`--validate` runs the same semantic checks as startup. Unknown fields in `daemon.json` or a profile fail with their JSON path and a suggested fix. Explicitly supported metadata (`recordingOptions`, `cloud_last_updated_at`, `is_deleted`, `is_new`, `config_id`, `os_macro_type`, `transparent_macro_data`) is kept. Chord and tap-hold triggers are validated with explicit `kind` values: invalid key types or ranges, duplicate chord keys, conflicting trigger ownership, and missing target macros fail with their JSON path. Unsupported layer and device-scoped fields are still rejected instead of being discarded. `toggle_hotkey` must resolve through `keymap.json`, and `grab: true` refuses any profile with `is_passthrough` bindings. Hardware readiness (`/dev/uinput`, trigger devices, focus probe) is printed separately and does not change `--validate`'s exit code, so valid files pass on a machine with no devices. With `grab: true`, the trigger check also probes the exclusive grab and releases it. `--doctor` reports config validity and device readiness, and exits 0 only when the daemon could start.
 
 `SIGINT` and `SIGTERM` shut down cleanly. An optional hotkey in `daemon.json`, `"toggle_hotkey": "KEY_F11"`, suspends and resumes the daemon without stopping it. The event is swallowed and never reaches the macro engine. `SIGHUP` reloads `daemon.json` and profiles from disk, validating both as one atomic replacement before applying the winning app rule for the current focus. A failed reload keeps the previous working config and profiles. Suspending the daemon stops active playback before ignoring later triggers.
+
+### Key lookup
+
+`--key` (alias `--lookup-key`) searches the embedded keymap and exits. It does not read `daemon.json`, profiles, or input devices.
+
+```bash
+macro-daemon --key "Numpad 4"   # Keypad 4: hid=0x5c (92), page=1, evdev=KEY_KP4 (75)
+macro-daemon --key 4            # 4: hid=0x21 (33), page=1, evdev=KEY_4 (5)
+macro-daemon --key E            # E: hid=0x08 (8), page=1, evdev=KEY_E (18)
+macro-daemon --key LeftCtrl     # LeftControl: hid=0xe0 (224), page=1, evdev=KEY_LEFTCTRL (29)
+macro-daemon --key 0x42         # F9: hid=0x42 (66), page=1, evdev=KEY_F9 (67)
+macro-daemon --key Ctrl         # exits 1, listing LeftControl and RightControl
+```
+
+The `hid` field shows the HID usage in hex with its decimal `hidCode` in parentheses. `Numpad` is accepted as an alias for `Keypad`, so `Numpad 4`, `Keypad 4`, `KP4`, and `KEY_KP4` resolve to the keypad key. `4` resolves to the top row. Modifier spellings such as `Left Ctrl`, `LeftControl`, `L Ctrl`, and `KEY_LEFTCTRL` resolve to the same left-side key. A query that matches several keys, such as `Ctrl` or `Shift`, lists every candidate and exits 1. A query that matches no key, including a HID usage that is not in the embedded keymap, exits 1 with the supported forms. `Return`, `Escape`, `Spacebar`, and `Keypad /` resolve by keycap label or evdev name. MCP `resolve_key`, `bind_hold`, and `bind_sequence` use the same resolver, so a name printed by `--key` works in a binding.
 
 ## Configuration
 
@@ -198,7 +214,7 @@ Two layers. A daemon config, and a directory of profiles.
 
 ### `profiles/<name>.json`
 
-Field names are the recovered ones, so a config can be diffed against real engine data. `macros[].events[]` is `{type, page, code, extraData, timestamp}`. `bindings[].trigger_data` is `{hidCode, page, type, direction}`. `bindings[].playback_options_data` is `{type, num_repeat, repeat_delay}`.
+Field names are the recovered ones, so a config can be diffed against real engine data. `macros[].events[]` is `{type, page, code, extraData, timestamp}`. `bindings[].trigger_data` is a plain key `{hidCode, page, type, direction}`, a typed chord, or a typed tap-hold trigger. `bindings[].playback_options_data` is `{type, num_repeat, repeat_delay}`.
 
 ```json
 {
@@ -256,6 +272,56 @@ Worked example. `ctrl+shift+v`, once, bound to F9.
 
 `apps` entries are matched against the focused process's executable path by exact path or basename equality, never a window title, following `applications.path` (`MACRO_SPEC.md` §D.4). Exact path matches outrank basename matches. Ties within a kind break by profile name, then rule order, so file order never decides. `macro-daemon --explain-app /usr/bin/code` prints the selected profile, winning rule, and every matching rule in precedence order. If no focus source is available the daemon logs once and stays on the current profile.
 
+### Trigger kinds
+
+Plain key triggers keep the recovered four-field shape. Typed chord and tap-hold triggers require `kind`; stray fields from another kind fail validation rather than being ignored. `"kind": "key"` is also accepted for an explicit plain trigger.
+
+```json
+{
+  "type": "customAction",
+  "id": "b-copy-chord",
+  "macro_id": "m-e",
+  "trigger_data": {
+    "kind": "chord",
+    "keys": [
+      { "hidCode": 224, "page": 1, "type": 2 },
+      { "hidCode": 25, "page": 1, "type": 2 }
+    ],
+    "timeout_ms": 100
+  },
+  "playback_options_data": { "type": 0, "num_repeat": 1, "repeat_delay": 15 }
+}
+```
+
+A chord lists 2 to 8 distinct keyboard (`type: 2`, `page: 1`) or mouse-button (`type: 0` or `13`, `page: 0`) keys and a `timeout_ms` between 1 and 1000. Trigger keys must use the physical pages the input path produces; keyboard page 12 is valid only as an injection target. Matching is order-independent: Ctrl then V and V then Ctrl both fire once when the final key goes down, provided every still-held chord key was pressed within `timeout_ms` of the earliest one. The boundary is inclusive: pressing the last key exactly `timeout_ms` after the first still completes the chord. Releasing any chord key ends the activation and cancels a partial attempt. Pressing a chord key again after release can fire again; kernel autorepeat samples are ignored, and `debounce_ms` guards each binding. When overlapping chords complete, the longest wins and ties use the earlier binding; extending a chord that already fired while its keys remain held waits until that chord breaks.
+
+A plain single-key binding on a chord member key is deferred until the chord can no longer complete. It fires strictly after the window (now > first press + `timeout_ms`), or at the key's release if earlier. If the chord fires, the plain binding is suppressed for that press. Keys that appear in no chord fire immediately, so ordinary typing and wheel triggers are not delayed. The window deadline follows the earliest currently-held chord key: releasing that key extends the deferral for keys still held. With `grab: false` the physical chord keys still reach the OS; `grab: true` takes them out of the OS path and injects only the macro output.
+
+```json
+{
+  "type": "customAction",
+  "id": "b-caps-tap-hold",
+  "trigger_data": {
+    "kind": "tap_hold",
+    "hidCode": 57,
+    "page": 1,
+    "type": 2,
+    "tapping_term_ms": 400,
+    "tap": { "hidCode": 41, "page": 1, "type": 2 },
+    "hold": { "hidCode": 224, "page": 1, "type": 2 }
+  },
+  "playback_options_data": { "type": 0, "num_repeat": 1, "repeat_delay": 15 }
+}
+```
+
+A tap-hold trigger owns one keyboard or mouse-button key and a `tapping_term_ms` between 1 and 5000. `tap` and `hold` each name either a key object `{hidCode, page, type}` or a macro target `{"macro_id": "m-id"}` in the same profile. Use `type: "customAction"` and omit `macro_id` on the binding; targets are declared in `trigger_data`, and target macros run once rather than using the binding's playback options.
+
+- Pressing the key emits nothing immediately. Releasing it before `tapping_term_ms` runs the tap target on release. Reaching the threshold while held runs the hold target at the threshold. A release sampled at or after the threshold counts as a hold. At 400 ms, 399 ms is a tap and 400 ms or 401 ms is a hold.
+- A tap key target emits key down then up on release; a tap macro target runs once on release.
+- A hold key target emits key down at the threshold and key up when the trigger is released. A hold macro target starts once at the threshold; releasing the trigger cancels an in-progress hold macro and releases keys it left pressed.
+- Held autorepeat, repeated press samples, and repeated tap-hold cycles emit once per physical cycle and leave no keys down. Pending taps are discarded and active hold targets release on daemon stop, disable, SIGHUP reload, or profile switch.
+- One tap-hold trigger per key. A tap-hold key cannot also be used by a chord or single-key binding in the same profile; validation names both bindings.
+
 ### Playback types
 
 `playback_options_data.type` on disk uses the client numbering. An onboard macro header uses the wire numbering. They differ by one. Mixing them is the silent bug. `type: 1` means play once in one table and repeat N times in the other.
@@ -273,7 +339,7 @@ Both are modelled by one `#[repr(u8)]` enum whose discriminants are the wire val
 
 ## Testing
 
-`cargo test` runs 193 tests in the daemon package, including `macro-mcp`, with no root and no devices. The regression suite pins bugs found by running the daemon, not by reading the spec.
+`cargo test` runs 229 tests in the daemon package, including `macro-mcp`, with no root and no devices. The regression suite pins bugs found by running the daemon, not by reading the spec.
 
 - `readme_worked_example_binds_real_keys`. The README worked example parses and resolves through the keymap, so the F9 trigger is `KEY_F9` and not `KEY_SLASH`.
 - `hotkey_is_matched_in_hid_space_not_evdev_space`. The toggle hotkey resolves in HID usage space, like every other key reference.
@@ -283,8 +349,10 @@ Both are modelled by one `#[repr(u8)]` enum whose discriminants are the wire val
 - `reload_failures_retain_previous_working_state`. Invalid daemon config, duplicate profile names, missing directories, and grab/passthrough conflicts keep the previous config, profiles, hotkey, and active selection on SIGHUP.
 - `reload_reevaluates_exact_priority_while_focus_stays_fixed`. An exact path rule beats an alphabetically earlier basename rule, and reload reselects the fixed focused app so simulated input hits the new profile on the very next trigger.
 - `cancel_mid_wait_interrupts_every_playback_mode_and_only_cleans_up`. A stop during a wait releases held keys and emits no later press in every playback mode. Daemon disable, reload, profile switch, shutdown, and trigger release use the same stop path.
+- `chord_fires_in_both_key_orders_without_firing_the_single_key_binding`. Ctrl then V and V then Ctrl each fire the chord once, suppress the lone-key binding, and respect the inclusive window and release cancellation.
+- `tap_hold_boundaries_399_taps_and_400_or_401_holds`. A 400 ms threshold taps at 399 ms and holds at 400 or 401 ms, with repeated cycles leaving no held state; hold targets release on trigger release and on lifecycle reset.
 
-The harness package carries 21 more tests and the studio 113, including Rune-driven recording, focus-loss, and trim tests. `cargo test --workspace` runs all 327. The hold-timing command and this machine's table are in [Hold timing](#hold-timing).
+The harness package carries 21 more tests and the studio 115, including Rune-driven recording, focus-loss, and trim tests. `cargo test --workspace` runs all 365. The hold-timing command and this machine's table are in [Hold timing](#hold-timing).
 
 ### Continuous integration
 
@@ -315,7 +383,7 @@ Comments in the source cite `MACRO_SPEC.md §X`. That file is the behavioural sp
 | §C.1 and §C.3 HID usage to evdev, no guessing | `keymap::Keymap`, `keymap::Keymap::resolve` |
 | §C.3 unknown usage, log and skip | `engine::Runner::warn_missing` |
 | §D.1 `bindings` row | `config::Binding` |
-| §D.2 `trigger_data` | `config::TriggerData`, `trigger::InputSample::matches` |
+| §D.2 `trigger_data` | `config::TriggerData`, `trigger::InputSample::matches`, `resolver::TriggerResolver` |
 | §D.3 binding types and transparent macros | `config::binding_types`, `main::daemon` |
 | §D.4 per-app profile by executable path | `config::ProfileSet::explain_app`, `runtime::RuntimeState`, `apprule::FocusWatcher` |
 | §B.3 onboard blob authoring | not implemented, out of scope |
