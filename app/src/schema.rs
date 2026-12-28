@@ -10,6 +10,7 @@ use macro_daemon::keymap::{Keymap, PAGE_PSEUDO};
 
 pub const KEY_EVENT_WIDTH_PX: f32 = 56.0;
 pub const MAX_INTERVAL_MS: u32 = 3_600_000;
+pub const DEFAULT_DELAY_MS: u32 = 100;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IntervalError {
@@ -121,14 +122,142 @@ pub fn set_interval_ms(
         events[index].extra_data = ms;
     }
     if !events.iter().any(|e| e.timestamp > 0) {
-        for event in events
-            .iter_mut()
-            .filter(|event| event.event_type == EventType::Delay)
-        {
-            event.extra_data = 0;
-        }
+        clear_delay_extras(events);
     }
     Ok(true)
+}
+
+fn clear_delay_extras(events: &mut [MacroEvent]) {
+    for event in events
+        .iter_mut()
+        .filter(|event| event.event_type == EventType::Delay)
+    {
+        event.extra_data = 0;
+    }
+}
+
+/// Append a keyboard press or release. Timestamped macros place it at the current end offset so
+/// it plays right after the last event; sequential macros keep timestamp 0.
+pub fn append_key_event(events: &mut Vec<MacroEvent>, code: u16, pressed: bool) -> usize {
+    let absolute = events.iter().any(|event| event.timestamp > 0);
+    let timestamp = if absolute {
+        plan_offsets(events).into_iter().max().unwrap_or(0) as u32
+    } else {
+        0
+    };
+    let mut event = MacroEvent::key(code, pressed);
+    event.timestamp = timestamp;
+    events.push(event);
+    events.len() - 1
+}
+
+/// Insert a Delay event of `ms` after `after`, or at the end when `after` is `None`.
+///
+/// Sequential macros add a `type:4` row with zero timestamps. Timestamped macros shift the event
+/// at the insertion point and every later event by `ms`, so the next event waits `ms` longer
+/// while all later gaps stay intact. Returns the new event's index.
+pub fn insert_delay_after(
+    events: &mut Vec<MacroEvent>,
+    after: Option<usize>,
+    ms: u32,
+) -> Result<usize, IntervalError> {
+    if let Some(index) = after {
+        if index >= events.len() {
+            return Err(IntervalError::MissingEvent);
+        }
+    }
+    if ms > MAX_INTERVAL_MS {
+        return Err(IntervalError::OutOfRange);
+    }
+    let index = after.map_or(events.len(), |position| position + 1);
+    let absolute = events.iter().any(|event| event.timestamp > 0);
+    if !absolute {
+        events.insert(index, MacroEvent::delay(ms));
+        return Ok(index);
+    }
+    let base = if index < events.len() {
+        events[index].timestamp
+    } else {
+        plan_offsets(events).into_iter().max().unwrap_or(0) as u32
+    };
+    let timestamp = u64::from(base) + u64::from(ms);
+    if timestamp > u64::from(u32::MAX) {
+        return Err(IntervalError::TimestampOverflow);
+    }
+    for event in &events[index..] {
+        if u64::from(event.timestamp) + u64::from(ms) > u64::from(u32::MAX) {
+            return Err(IntervalError::TimestampOverflow);
+        }
+    }
+    for event in &mut events[index..] {
+        event.timestamp += ms;
+    }
+    let mut delay = MacroEvent::delay(ms);
+    delay.timestamp = timestamp as u32;
+    events.insert(index, delay);
+    Ok(index)
+}
+
+/// Delete the event at `index`, keeping the other events' times.
+///
+/// If the removal leaves a timestamped macro with no non-zero timestamp, the macro falls back to
+/// sequential timing; ignored Delay extras are cleared so the fallback matches the plan, the
+/// same rule [`set_interval_ms`] uses.
+pub fn delete_event(events: &mut Vec<MacroEvent>, index: usize) -> Result<(), IntervalError> {
+    if index >= events.len() {
+        return Err(IntervalError::MissingEvent);
+    }
+    let was_absolute = events.iter().any(|event| event.timestamp > 0);
+    events.remove(index);
+    if was_absolute && !events.iter().any(|event| event.timestamp > 0) {
+        clear_delay_extras(events);
+    }
+    Ok(())
+}
+
+/// Move the event at `index` by `delta` positions.
+///
+/// Sequential macros swap adjacent events. Timestamped macros carry each event's preceding gap
+/// with it and rewrite timestamps cumulatively, so times stay ordered and later gaps stay
+/// intact. Returns the new index, or `None` when the move would leave the list.
+pub fn move_event(
+    events: &mut Vec<MacroEvent>,
+    index: usize,
+    delta: i64,
+) -> Result<Option<usize>, IntervalError> {
+    if index >= events.len() {
+        return Err(IntervalError::MissingEvent);
+    }
+    let target = index as i64 + delta;
+    if delta == 0 || target < 0 || target >= events.len() as i64 {
+        return Ok(None);
+    }
+    let target = target as usize;
+    let absolute = events.iter().any(|event| event.timestamp > 0);
+    if absolute {
+        let gaps: Vec<u64> = (0..events.len())
+            .map(|position| effective_gap_ms(events, position).unwrap_or(0))
+            .collect();
+        let mut items: Vec<(MacroEvent, u64)> = events.iter().copied().zip(gaps).collect();
+        let item = items.remove(index);
+        items.insert(target, item);
+        let mut running: u64 = 0;
+        let mut reordered = Vec::with_capacity(items.len());
+        for (mut event, gap) in items {
+            running = running
+                .checked_add(gap)
+                .ok_or(IntervalError::TimestampOverflow)?;
+            if running > u64::from(u32::MAX) {
+                return Err(IntervalError::TimestampOverflow);
+            }
+            event.timestamp = running as u32;
+            reordered.push(event);
+        }
+        *events = reordered;
+    } else {
+        events.swap(index, target);
+    }
+    Ok(Some(target))
 }
 
 pub struct PlaybackEntry {
@@ -170,6 +299,19 @@ fn key_display_name(evdev_name: &str) -> String {
     let Some(rest) = evdev_name.strip_prefix("KEY_") else {
         return evdev_name.to_string();
     };
+    if let Some(keypad) = rest.strip_prefix("KP") {
+        let suffix = match keypad {
+            "ENTER" => "Enter",
+            "PSLASH" => "/",
+            "ASTERISK" => "*",
+            "MINUS" => "-",
+            "PLUS" => "+",
+            "DOT" => ".",
+            "COMMA" => ",",
+            other => return format!("Keypad {other}"),
+        };
+        return format!("Keypad {suffix}");
+    }
     rest.split('_')
         .map(title_case_word)
         .collect::<Vec<_>>()

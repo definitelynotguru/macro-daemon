@@ -5,11 +5,20 @@ use macro_daemon::config::{
     ProfileFile, ProfileMeta, TriggerData,
 };
 use macro_daemon::engine::plan_offsets;
+use macro_studio::keymenu::key_choices;
 use macro_studio::schema::{
-    direction_label, effective_gap_ms, event_label, human_trigger, key_name, macro_total_ms,
-    new_macro_id, parse_interval_ms, IntervalError, MAX_INTERVAL_MS, PLAYBACK_TABLE,
+    append_key_event, delete_event, direction_label, effective_gap_ms, event_label, human_trigger,
+    insert_delay_after, key_name, macro_total_ms, move_event, new_macro_id, parse_interval_ms,
+    IntervalError, DEFAULT_DELAY_MS, MAX_INTERVAL_MS, PLAYBACK_TABLE,
 };
-use macro_studio::workspace::{Status, Workspace};
+use macro_studio::workspace::{PickerKind, Status, Workspace};
+
+fn status_text(ws: &Workspace) -> String {
+    match &ws.status {
+        Status::Info(text) | Status::Error(text) => text.clone(),
+        Status::Idle => String::new(),
+    }
+}
 
 fn sample_file() -> ProfileFile {
     ProfileFile {
@@ -142,22 +151,37 @@ fn duplicate_selects_the_copy() {
 }
 
 #[test]
-fn new_macro_gets_binding_and_default_playback() {
+fn new_draft_stays_out_of_profile_until_complete() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("profiles");
     write_profile(&dir, "sample.json", &sample_file());
     let mut ws = Workspace::new();
     ws.load_dir(&dir);
     ws.select_profile("sample.json");
+    let before = std::fs::read_to_string(dir.join("sample.json")).unwrap();
 
-    let id = new_macro_id();
-    ws.new_macro(id.clone(), macro_studio::schema::default_binding(&id));
+    assert!(ws.new_draft());
+    let id = ws.selected_draft().unwrap().id.clone();
     assert!(ws.dirty());
     assert_eq!(ws.selected_macro.as_deref(), Some(id.as_str()));
+    assert_eq!(ws.open().unwrap().file.macros.len(), 2, "draft is not a profile macro");
+    assert_eq!(ws.open().unwrap().file.bindings.len(), 1, "draft has no binding yet");
+    assert!(ws.entries().iter().all(|entry| entry.id != id));
+    assert!(ws.save_open_profile().is_err(), "incomplete draft blocks save");
+    assert_eq!(std::fs::read_to_string(dir.join("sample.json")).unwrap(), before);
+    ws.play_selected();
+    assert!(matches!(ws.status, Status::Error(_)), "draft cannot run");
+    assert_eq!(ws.open().unwrap().file.macros.len(), 2);
+
+    assert!(ws.choose_trigger(92));
+    assert!(ws.selected_draft().is_some(), "trigger alone is not complete");
+    assert!(ws.selected_binding().is_none());
+    assert!(ws.insert_key(8, true));
+    assert!(ws.selected_draft().is_none(), "trigger + event materialize the draft");
     let doc = ws.open().unwrap();
     let m = doc.file.macro_by_id(&id).unwrap();
-    assert!(m.events.is_empty());
     assert_eq!(m.name, "new-macro");
+    assert_eq!(m.events, vec![MacroEvent::key(8, true)]);
     let b = doc
         .file
         .bindings
@@ -165,8 +189,80 @@ fn new_macro_gets_binding_and_default_playback() {
         .find(|b| b.macro_id.as_deref() == Some(id.as_str()))
         .unwrap();
     assert_eq!(b.binding_type, binding_types::CUSTOM_ACTION);
+    assert_eq!(b.trigger_data, TriggerData::key(92));
     assert_eq!(b.playback_options_data, PlaybackOptions::default());
+    assert!(ws.entries().iter().any(|entry| entry.id == id));
     doc.file.validate().unwrap();
+
+    ws.save_open_profile().unwrap();
+    let saved: ProfileFile =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("sample.json")).unwrap()).unwrap();
+    saved.validate().unwrap();
+    assert_eq!(
+        saved
+            .bindings
+            .iter()
+            .find(|b| b.macro_id.as_deref() == Some(id.as_str()))
+            .unwrap()
+            .trigger_data
+            .hid_code,
+        92
+    );
+}
+
+#[test]
+fn draft_with_events_needs_trigger_and_does_not_save() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("profiles");
+    write_profile(&dir, "sample.json", &sample_file());
+    let mut ws = Workspace::new();
+    ws.load_dir(&dir);
+    ws.select_profile("sample.json");
+    let before = std::fs::read_to_string(dir.join("sample.json")).unwrap();
+
+    assert!(ws.new_draft());
+    let id = ws.selected_draft().unwrap().id.clone();
+    assert!(ws.insert_key(8, true));
+    assert!(ws.insert_delay());
+    assert_eq!(ws.selected_draft().unwrap().events.len(), 2);
+    assert_eq!(ws.set_interval_ms(&id, 1, 400), Ok(true));
+    assert!(ws.selected_draft().unwrap().events[1].extra_data == 400);
+    assert_eq!(ws.open().unwrap().file.macros.len(), 2, "still only sample macros");
+    assert!(ws.save_open_profile().is_err());
+    assert_eq!(std::fs::read_to_string(dir.join("sample.json")).unwrap(), before);
+
+    assert!(ws.choose_trigger(33));
+    assert!(ws.selected_draft().is_none());
+    let macro_def = ws.selected().unwrap();
+    assert_eq!(macro_def.events.len(), 2);
+    assert_eq!(macro_def.events[1].extra_data, 400);
+    ws.save_open_profile().unwrap();
+    let saved: ProfileFile =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("sample.json")).unwrap()).unwrap();
+    let binding = saved
+        .bindings
+        .iter()
+        .find(|b| b.macro_id.as_deref() == Some(id.as_str()))
+        .unwrap();
+    assert_eq!(binding.trigger_data.hid_code, 33, "top-row 4, not Keypad 4");
+}
+
+#[test]
+fn clearing_a_draft_event_keeps_draft_out_of_profile() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("profiles");
+    write_profile(&dir, "sample.json", &sample_file());
+    let mut ws = Workspace::new();
+    ws.load_dir(&dir);
+    ws.select_profile("sample.json");
+
+    assert!(ws.new_draft());
+    assert!(ws.insert_key(8, false));
+    ws.clear_selected_events();
+    assert!(ws.selected_draft().unwrap().events.is_empty());
+    assert_eq!(ws.open().unwrap().file.macros.len(), 2);
+    assert_eq!(ws.open().unwrap().file.bindings.len(), 1);
+    assert!(ws.save_open_profile().is_err());
 }
 
 #[test]
@@ -380,10 +476,11 @@ fn duplicate_macro_ids_are_rejected() {
     ws.load_dir(&dir);
     ws.select_profile("sample.json");
 
-    ws.new_macro(
-        "m-1".to_string(),
-        macro_studio::schema::default_binding("m-1"),
-    );
+    assert!(ws.new_draft());
+    let first_draft = ws.selected_draft().unwrap().id.clone();
+    assert!(ws.new_draft());
+    let second_draft = ws.selected_draft().unwrap().id.clone();
+    assert_ne!(first_draft, second_draft, "drafts get fresh ids");
     assert_eq!(
         ws.open()
             .unwrap()
@@ -393,10 +490,8 @@ fn duplicate_macro_ids_are_rejected() {
             .filter(|m| m.id == "m-1")
             .count(),
         1,
-        "second macro with the same id must be rejected"
+        "creating drafts never mutates the profile"
     );
-    assert_eq!(ws.selected_macro.as_deref(), None);
-
     ws.select_macro("m-1");
     ws.duplicate_macro("m-1", "m-2".to_string());
     ws.duplicate_macro("m-1", "m-2".to_string());
@@ -946,4 +1041,338 @@ fn zeroing_implicit_gap_clears_redundant_delay_at_zero_timestamp() {
         plan_offsets(&saved.macro_by_id("m-1").unwrap().events),
         vec![0, 0, 0]
     );
+}
+
+#[test]
+fn key_picker_separates_keypad_4_from_top_row_4() {
+    let keymap = macro_daemon::keymap::Keymap::load_embedded().unwrap();
+    let all = key_choices(&keymap, "");
+    let keypad4 = all.iter().find(|choice| choice.code == 92).unwrap();
+    assert_eq!(keypad4.label, "Keypad 4");
+    let top4 = all.iter().find(|choice| choice.code == 33).unwrap();
+    assert_eq!(top4.label, "4");
+    assert_eq!(all.iter().find(|choice| choice.code == 8).unwrap().label, "E");
+
+    let filtered = key_choices(&keymap, "keypad 4");
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].code, 92);
+    assert_eq!(key_choices(&keymap, "numpad 4")[0].code, 92);
+
+    let four = key_choices(&keymap, "4");
+    assert_eq!(four[0].code, 33, "exact top-row 4 ranks first");
+    assert!(four.iter().any(|choice| choice.code == 92));
+    let e = key_choices(&keymap, "e");
+    assert_eq!(e[0].code, 8, "exact E ranks first");
+}
+
+#[test]
+fn trigger_picker_updates_existing_binding_and_noop_stays_clean() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("profiles");
+    write_profile(&dir, "sample.json", &sample_file());
+    let mut ws = Workspace::new();
+    ws.load_dir(&dir);
+    ws.select_profile("sample.json");
+    ws.select_macro("m-1");
+
+    assert!(ws.begin_picker(PickerKind::Trigger));
+    assert!(ws.choose_key(92));
+    assert!(ws.picker.is_none());
+    assert!(ws.dirty());
+    let binding = ws.selected_binding().unwrap();
+    assert_eq!(
+        binding.trigger_data,
+        TriggerData {
+            hid_code: 92,
+            page: 1,
+            trigger_type: 2,
+            direction: 1,
+        }
+    );
+    assert!(status_text(&ws).contains("Keypad 4 (press)"));
+    ws.save_open_profile().unwrap();
+    assert!(!ws.dirty());
+    assert!(ws.choose_trigger(92));
+    assert!(!ws.dirty(), "picking the same trigger stays clean");
+    assert_eq!(
+        serde_json::from_str::<ProfileFile>(
+            &std::fs::read_to_string(dir.join("sample.json")).unwrap()
+        )
+        .unwrap()
+        .bindings[0]
+            .trigger_data
+            .hid_code,
+        92
+    );
+}
+
+#[test]
+fn insert_delay_between_adjacent_zero_gap_press_release_is_editable() {
+    let events = vec![MacroEvent::key(8, true), MacroEvent::key(8, false)];
+    assert_eq!(plan_offsets(&events), vec![0, 0]);
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("profiles");
+    write_profile(&dir, "hold.json", &single_macro_file(events));
+    let mut ws = loaded(&dir);
+    assert!(!ws.dirty());
+
+    ws.select_event(0);
+    assert!(ws.insert_delay());
+    assert!(ws.dirty());
+    assert_eq!(ws.selected_event, Some(1));
+    let events = ws.selected().unwrap().events.clone();
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0], MacroEvent::key(8, true));
+    assert_eq!(events[1], MacroEvent::delay(DEFAULT_DELAY_MS));
+    assert_eq!(events[2], MacroEvent::key(8, false));
+    assert_eq!(events[1].timestamp, 0);
+    assert_eq!(
+        plan_offsets(&events),
+        vec![0, DEFAULT_DELAY_MS as u64, DEFAULT_DELAY_MS as u64]
+    );
+
+    assert_eq!(ws.set_interval_ms("m-1", 1, 400), Ok(true));
+    let events = ws.selected().unwrap().events.clone();
+    assert_eq!(events[1].extra_data, 400);
+    assert_eq!(plan_offsets(&events), vec![0, 400, 400]);
+    ws.save_open_profile().unwrap();
+    let saved: ProfileFile =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("hold.json")).unwrap()).unwrap();
+    saved.validate().unwrap();
+    let saved_events = &saved.macro_by_id("m-1").unwrap().events;
+    assert_eq!(saved_events[1].extra_data, 400);
+    assert!(saved_events.iter().all(|event| event.timestamp == 0));
+    assert_eq!(plan_offsets(saved_events), vec![0, 400, 400]);
+}
+
+#[test]
+fn timestamp_only_hold_zeroed_to_zero_gap_accepts_inserted_delay() {
+    let events = vec![
+        MacroEvent::key(8, true),
+        stamped(MacroEvent::key(8, false), 400),
+    ];
+    assert_eq!(effective_gap_ms(&events, 1), Some(400));
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("profiles");
+    write_profile(&dir, "hold.json", &single_macro_file(events));
+    let mut ws = loaded(&dir);
+
+    assert_eq!(ws.set_interval_ms("m-1", 1, 0), Ok(true));
+    let collapsed = ws.selected().unwrap().events.clone();
+    assert!(collapsed.iter().all(|event| event.timestamp == 0));
+    assert!(collapsed
+        .iter()
+        .all(|event| event.event_type != EventType::Delay));
+    ws.save_open_profile().unwrap();
+
+    let mut reopened = loaded(&dir);
+    assert_eq!(plan_offsets(&reopened.selected().unwrap().events), vec![0, 0]);
+    reopened.select_event(0);
+    assert!(reopened.insert_delay());
+    assert_eq!(
+        reopened.selected().unwrap().events,
+        vec![
+            MacroEvent::key(8, true),
+            MacroEvent::delay(DEFAULT_DELAY_MS),
+            MacroEvent::key(8, false),
+        ]
+    );
+    assert_eq!(reopened.set_interval_ms("m-1", 1, 400), Ok(true));
+    let events = reopened.selected().unwrap().events.clone();
+    assert_eq!(plan_offsets(&events), vec![0, 400, 400]);
+    assert!(events.iter().all(|event| event.timestamp == 0));
+    reopened.save_open_profile().unwrap();
+    let saved: ProfileFile =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("hold.json")).unwrap()).unwrap();
+    saved.validate().unwrap();
+    let saved_events = &saved.macro_by_id("m-1").unwrap().events;
+    assert_eq!(saved_events[1].extra_data, 400);
+    assert!(saved_events.iter().all(|event| event.timestamp == 0));
+    assert_eq!(plan_offsets(saved_events), vec![0, 400, 400]);
+}
+
+#[test]
+fn insert_delay_into_timestamped_zero_gap_shifts_later_events() {
+    let events = vec![
+        stamped(MacroEvent::key(4, true), 0),
+        stamped(MacroEvent::key(8, true), 50),
+        stamped(MacroEvent::key(8, false), 50),
+        stamped(MacroEvent::key(4, false), 600),
+    ];
+    assert_eq!(plan_offsets(&events), vec![0, 50, 50, 600]);
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("profiles");
+    write_profile(&dir, "hold.json", &single_macro_file(events));
+    let mut ws = loaded(&dir);
+    ws.select_event(1);
+    assert!(ws.insert_delay());
+    let events = ws.selected().unwrap().events.clone();
+    assert_eq!(
+        events.iter().map(|event| event.timestamp).collect::<Vec<_>>(),
+        vec![0, 50, 150, 150, 700]
+    );
+    assert_eq!(events[2].event_type, EventType::Delay);
+    assert_eq!(events[2].extra_data, DEFAULT_DELAY_MS);
+    assert_eq!(plan_offsets(&events)[3] - plan_offsets(&events)[1], 100);
+    assert_eq!(plan_offsets(&events)[4] - plan_offsets(&events)[3], 550);
+
+    assert_eq!(ws.set_interval_ms("m-1", 2, 400), Ok(true));
+    let events = ws.selected().unwrap().events.clone();
+    assert_eq!(
+        events.iter().map(|event| event.timestamp).collect::<Vec<_>>(),
+        vec![0, 50, 450, 450, 1000]
+    );
+    assert_eq!(events[2].extra_data, 400);
+    assert_eq!(plan_offsets(&events)[3] - plan_offsets(&events)[1], 400);
+    assert_eq!(plan_offsets(&events)[4] - plan_offsets(&events)[3], 550);
+}
+
+#[test]
+fn move_event_reorders_sequential_and_timestamped_events() {
+    let mut events = hold_events();
+    assert_eq!(move_event(&mut events, 0, 1), Ok(Some(1)));
+    assert_eq!(events[0].event_type, EventType::Delay);
+    assert_eq!(events[1], MacroEvent::key(8, true));
+    assert_eq!(events[2], MacroEvent::key(8, false));
+    assert!(events.iter().all(|event| event.timestamp == 0));
+    assert_eq!(move_event(&mut events, 0, -1), Ok(None));
+    assert_eq!(
+        move_event(&mut events, 3, -1),
+        Err(IntervalError::MissingEvent)
+    );
+
+    let mut timestamped = vec![
+        stamped(MacroEvent::key(8, true), 0),
+        stamped(MacroEvent::key(8, false), 400),
+        stamped(MacroEvent::key(4, true), 450),
+    ];
+    assert_eq!(move_event(&mut timestamped, 2, -1), Ok(Some(1)));
+    assert_eq!(
+        timestamped
+            .iter()
+            .map(|event| event.timestamp)
+            .collect::<Vec<_>>(),
+        vec![0, 50, 450]
+    );
+    assert_eq!(timestamped[1].code, 4);
+    assert_eq!(timestamped[2].code, 8);
+    assert_eq!(timestamped[2].extra_data, 0);
+    assert_eq!(plan_offsets(&timestamped), vec![0, 50, 450]);
+}
+
+#[test]
+fn delete_event_preserves_other_timestamps_and_collapses_cleanly() {
+    let mut events = vec![
+        stamped(MacroEvent::key(4, true), 0),
+        stamped(MacroEvent::key(8, true), 50),
+        stamped(MacroEvent::key(8, false), 50),
+        stamped(MacroEvent::key(4, false), 600),
+    ];
+    assert_eq!(delete_event(&mut events, 1), Ok(()));
+    assert_eq!(
+        events.iter().map(|event| event.timestamp).collect::<Vec<_>>(),
+        vec![0, 50, 600]
+    );
+    assert_eq!(plan_offsets(&events), vec![0, 50, 600]);
+
+    let mut collapsing = vec![
+        stamped(MacroEvent::delay(500), 0),
+        MacroEvent::key(8, true),
+        stamped(MacroEvent::key(4, false), 400),
+    ];
+    assert_eq!(delete_event(&mut collapsing, 2), Ok(()));
+    assert!(collapsing.iter().all(|event| event.timestamp == 0));
+    assert_eq!(collapsing[0].extra_data, 0);
+    assert_eq!(plan_offsets(&collapsing), vec![0, 0]);
+    assert_eq!(delete_event(&mut collapsing, 5), Err(IntervalError::MissingEvent));
+}
+
+#[test]
+fn append_key_event_places_timestamped_events_at_the_end() {
+    let mut events = vec![stamped(MacroEvent::key(8, true), 0), stamped(MacroEvent::key(8, false), 400)];
+    assert_eq!(append_key_event(&mut events, 4, true), 2);
+    assert_eq!(events[2], stamped(MacroEvent::key(4, true), 400));
+    let mut sequential = hold_events();
+    assert_eq!(append_key_event(&mut sequential, 4, false), 3);
+    assert_eq!(sequential[3], MacroEvent::key(4, false));
+    assert_eq!(sequential[3].timestamp, 0);
+}
+
+#[test]
+fn insert_delay_overflow_leaves_events_unchanged() {
+    let mut events = vec![
+        stamped(MacroEvent::key(8, true), u32::MAX - 10),
+        stamped(MacroEvent::key(8, false), u32::MAX - 10),
+    ];
+    let original = events.clone();
+    assert_eq!(
+        insert_delay_after(&mut events, Some(0), 100),
+        Err(IntervalError::TimestampOverflow)
+    );
+    assert_eq!(events, original);
+}
+
+#[test]
+fn workspace_move_and_delete_selected_events_update_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("profiles");
+    write_profile(&dir, "hold.json", &single_macro_file(hold_events()));
+    let mut ws = loaded(&dir);
+
+    assert!(!ws.delete_selected_event());
+    assert!(matches!(ws.status, Status::Error(_)), "no selection is an error");
+    assert!(!ws.dirty());
+
+    ws.select_event(0);
+    assert!(ws.move_selected_event(1));
+    assert_eq!(ws.selected_event, Some(1));
+    let events = ws.selected().unwrap().events.clone();
+    assert_eq!(events[0].event_type, EventType::Delay);
+    assert_eq!(events[1], MacroEvent::key(8, true));
+    assert!(ws.dirty());
+    assert!(status_text(&ws).contains("moved event right"));
+
+    assert!(ws.move_selected_event(-1));
+    assert_eq!(ws.selected_event, Some(0));
+    assert_eq!(ws.selected().unwrap().events, hold_events());
+
+    assert!(ws.delete_selected_event());
+    assert_eq!(ws.selected_event, Some(0));
+    let events = ws.selected().unwrap().events.clone();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0], MacroEvent::delay(400));
+    assert_eq!(events[1], MacroEvent::key(8, false));
+    ws.save_open_profile().unwrap();
+    let saved: ProfileFile =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("hold.json")).unwrap()).unwrap();
+    saved.validate().unwrap();
+    assert_eq!(saved.macro_by_id("m-1").unwrap().events.len(), 2);
+
+    ws.select_event(1);
+    assert!(!ws.move_selected_event(1), "last event cannot move right");
+    assert!(status_text(&ws).contains("already at the right end"));
+    ws.select_event(0);
+    assert!(!ws.move_selected_event(-1), "first event cannot move left");
+}
+
+#[test]
+fn unknown_trigger_or_event_usage_is_rejected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("profiles");
+    write_profile(&dir, "sample.json", &sample_file());
+    let mut ws = Workspace::new();
+    ws.load_dir(&dir);
+    ws.select_profile("sample.json");
+    ws.select_macro("m-1");
+
+    assert!(!ws.choose_trigger(0), "zero usage is not a real trigger");
+    assert_eq!(ws.selected_binding().unwrap().trigger_data.hid_code, 62);
+    assert!(!ws.dirty());
+    assert!(matches!(ws.status, Status::Error(_)));
+
+    assert!(ws.new_draft());
+    assert!(!ws.choose_trigger(0));
+    assert!(!ws.insert_key(0, true));
+    assert_eq!(ws.selected_draft().unwrap().trigger, None);
+    assert!(ws.selected_draft().unwrap().events.is_empty());
 }

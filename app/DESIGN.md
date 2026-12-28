@@ -20,8 +20,16 @@ Three layers, one direction of flow:
    - `open_profile: Option<String>` (file_name key into `profiles`).
    - `selected_macro: Option<String>` (macro id within the open profile).
    - `selected_event: Option<usize>` (index into the selected macro's events).
+   - `draft: Option<MacroDraft>` — a new macro's trigger and events while either is missing.
+     Drafts are not entries in `ProfileDoc`, so they never reach saving, validation, `START`,
+     or the rail. A draft materializes into a macro plus binding once it has a trigger and at
+     least one event, so no incomplete binding or `hidCode: 0` trigger is written.
+   - `picker: Option<PickerKind>` and `picker_query: TextEdit` — the key picker's target
+     (trigger, new press, or new release) and search text. The key list is filtered from the
+     embedded keymap, keeping Keypad 4 (HID 92) and top-row 4 (HID 33) distinct.
    - `dirty: bool`, `status: Status` (idle / error(String) / info(String) with a timestamp
-     so the status bar can fade a message after a few seconds).
+     so the status bar can fade a message after a few seconds). A pending draft counts as
+     dirty so REVERT stays available to discard it.
    - `dir: PathBuf` — the profiles directory the workspace was opened from.
    `Workspace::load_dir(dir)` wraps `ProfileSet::load_dir`-style loading but keeps per-file
    documents so individual saves are possible. A load error for one file skips that file and
@@ -34,6 +42,11 @@ Three layers, one direction of flow:
      Key names come from `macro_daemon::Keymap` (`load_embedded`), which is the same table
      the daemon replays with. Unknown usages render as `usage(page, code)`, mirroring the
      daemon's skip-unknown posture.
+   - Structural edits over `Vec<MacroEvent>`: `append_key_event`, `insert_delay_after`,
+     `delete_event`, `move_event`. Sequential macros use `type:4` delay rows; timestamped
+     macros shift or rewrite timestamps so later gaps stay intact. Inserting a delay between
+     an adjacent zero-gap press and release works for both representations, including a
+     timestamp-only hold that collapsed to all-zero timestamps.
    - helpers: `macro_total_ms(events)`, `is_key_down/up`, `human_trigger(TriggerData)`.
 3. **Views** render from `Workspace` and mutate it through `&mut self` methods
    (`select_profile`, `update_event`, `save_profile`, …) that keep invariants:
@@ -47,9 +60,9 @@ No second parser anywhere: load is `serde_json::from_str::<ProfileFile>`, save i
 
 The window title is `Macro Editor`. The view is one function of `Workspace`, not a second model.
 
-- Left rail, titled MACROS. Rows are a radio and the macro name, flattened across profile files and sorted by name. The selected row is orange with a filled dot. Selecting a row sets `open_profile` and `selected_macro`.
-- Center. The macro name, then one horizontal chip strip: key down, delay (`N ms`), key up. The rest of the canvas is empty.
-- Bottom bar. Gear prints the profiles directory. CLEAR empties the selected macro's events. START plays that macro through `MockInjector` and reports injected count and planned milliseconds. Record does not write events. REVERT reloads the directory when the workspace is dirty. SAVE writes the open profile after `ProfileFile::validate`.
+- Left rail, titled MACROS. Rows are a radio and the macro name, flattened across profile files and sorted by name. The selected row is orange with a filled dot. Selecting a row sets `open_profile` and `selected_macro` and discards any incomplete draft.
+- Center. The macro name with its trigger button (and a DRAFT badge while drafting), then either the key picker or the event toolbar and one horizontal chip strip: key down, delay (`N ms`), key up. Key chips select their event; clicking a delay or gap chip also opens the inline interval editor. The toolbar appends presses and releases through the picker, inserts a delay after the selected event, and moves or deletes the selected event.
+- Bottom bar. Gear prints the profiles directory. CLEAR empties the selected macro's events. START plays that macro through `MockInjector` and reports injected count and planned milliseconds, and refuses an incomplete draft. Record does not write events. REVERT reloads the directory and discards unsaved edits and any draft. SAVE writes the open profile after `ProfileFile::validate`, and refuses while a draft is incomplete.
 
 ## Round-trip discipline
 
@@ -59,7 +72,7 @@ runs over every profile we write, and a round-trip test loads, saves, reloads, a
 
 ## Motion
 
-Selection fill uses Rune's `motion::SNAPPY`. Purpose is state indication on a control used tens of times a day, so the motion is the token spring and nothing else. Chips, buttons, and playback do not animate. Rune snaps spatial travel under reduced motion. The first frame does not animate.
+Selection fill and selected-chip borders use Rune's `motion::SNAPPY`. Purpose is state indication on controls used tens of times a day, so the motion is the token spring and nothing else. Chips, toolbar buttons, the key picker, and playback do not animate on mount or exit; the picker is keyboard-initiated and appears at once. Rune snaps spatial travel under reduced motion. The first frame does not animate.
 
 ## CLI
 

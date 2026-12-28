@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use macro_studio::editor::{select_opening, view};
 use macro_studio::workspace::{Status, Workspace};
-use macro_daemon::config::EventType;
+use macro_daemon::config::{EventType, MacroEvent};
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 
 #[test]
@@ -427,4 +427,396 @@ fn zeroed_implicit_gap_keeps_edit_control_in_rune() {
     assert_eq!(timestamps, vec![0, 400, 450, 500]);
     assert!(texts_under(&rt, "gap-2").iter().any(|t| t == "50 ms"));
     assert!(texts_under(&rt, "gap-3").iter().any(|t| t == "50 ms"));
+}
+
+const EMPTY_PROFILE: &str = r#"{
+  "version": 1,
+  "profile": { "name": "empty", "apps": [] },
+  "macros": [],
+  "bindings": []
+}"#;
+
+fn empty_profiles() -> (tempfile::TempDir, PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("profiles");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("empty.json"), EMPTY_PROFILE).unwrap();
+    (tmp, dir)
+}
+
+fn open_picker(rt: &mut Runtime<Workspace>, button_key: &str) {
+    click(rt, button_key);
+    assert!(rt.state.picker.is_some(), "picker opens from {button_key}");
+    let (_, focused) = textbox(rt, "picker-input").expect("picker search field mounts");
+    assert!(focused, "picker search takes focus");
+}
+
+fn pick_key(rt: &mut Runtime<Workspace>, button_key: &str, query: &str, code: u16) {
+    open_picker(rt, button_key);
+    type_text(rt, query);
+    assert_eq!(textbox(rt, "picker-input").unwrap().0, query);
+    let option_key = format!("key-option-{code}");
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|element| element.key.as_deref() == Some(option_key.as_str())),
+        "filtered picker must list {option_key}"
+    );
+    click(rt, &option_key);
+    assert!(rt.state.picker.is_none(), "choosing a key closes the picker");
+}
+
+#[test]
+fn full_ui_flow_builds_numpad4_e_hold_without_json() {
+    let (_tmp, dir) = empty_profiles();
+    let original = std::fs::read_to_string(dir.join("empty.json")).unwrap();
+    let mut rt = runtime_for(&dir);
+
+    click(&mut rt, "new");
+    assert!(rt.state.selected_draft().is_some());
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|element| element.text.as_deref() == Some("DRAFT")),
+        "draft is visibly marked"
+    );
+    click(&mut rt, "save");
+    assert!(
+        status_text(&rt).contains("draft is incomplete"),
+        "{}",
+        status_text(&rt)
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("empty.json")).unwrap(),
+        original,
+        "incomplete draft never reaches the profile file"
+    );
+
+    open_picker(&mut rt, "trigger");
+    type_text(&mut rt, "keypad 4");
+    assert_eq!(
+        rt.elements()
+            .iter()
+            .filter(|element| element
+                .key
+                .as_deref()
+                .is_some_and(|key| key.starts_with("key-option-")))
+            .count(),
+        1,
+        "keypad 4 query narrows to one key"
+    );
+    assert!(rt
+        .elements()
+        .iter()
+        .any(|element| element.key.as_deref() == Some("key-option-92")));
+    click(&mut rt, "key-option-92");
+    assert!(rt.state.picker.is_none());
+    assert_eq!(
+        rt.state.selected_trigger().unwrap().hid_code,
+        92,
+        "Keypad 4 is HID 92"
+    );
+    assert!(
+        texts_under(&rt, "trigger")
+            .iter()
+            .any(|text| text == "Trigger: Keypad 4 (press)"),
+        "{:?}",
+        texts_under(&rt, "trigger")
+    );
+
+    pick_key(&mut rt, "add-press", "e", 8);
+    assert!(
+        rt.state.selected_draft().is_none(),
+        "trigger plus one event materializes the macro"
+    );
+    assert_eq!(rt.state.selected().unwrap().events, vec![MacroEvent::key(8, true)]);
+    assert!(texts_under(&rt, "key-0").iter().any(|text| text == "E"));
+
+    click(&mut rt, "add-delay");
+    assert!(texts_under(&rt, "delay-1").iter().any(|text| text == "100 ms"));
+    click(&mut rt, "delay-1");
+    assert_eq!(textbox(&rt, "delay-1-input").unwrap().0, "100");
+    type_text(&mut rt, "400");
+    press_key(&mut rt, Key::Enter);
+    assert!(texts_under(&rt, "delay-1").iter().any(|text| text == "400 ms"));
+
+    pick_key(&mut rt, "add-release", "e", 8);
+    let events = rt.state.selected().unwrap().events.clone();
+    assert_eq!(
+        events,
+        vec![
+            MacroEvent::key(8, true),
+            MacroEvent::delay(400),
+            MacroEvent::key(8, false),
+        ]
+    );
+    assert!(events.iter().all(|event| event.timestamp == 0));
+
+    click(&mut rt, "start");
+    assert!(
+        status_text(&rt).contains("2 injected, 400 planned ms"),
+        "{}",
+        status_text(&rt)
+    );
+    click(&mut rt, "save");
+    assert!(status_text(&rt).contains("Saved"), "{}", status_text(&rt));
+
+    let saved_text = std::fs::read_to_string(dir.join("empty.json")).unwrap();
+    let saved: macro_daemon::config::ProfileFile = serde_json::from_str(&saved_text).unwrap();
+    saved.validate().unwrap();
+    assert_eq!(saved.macros.len(), 1);
+    assert_eq!(saved.bindings.len(), 1);
+    let binding = &saved.bindings[0];
+    assert_eq!(
+        binding.trigger_data,
+        macro_daemon::config::TriggerData::key(92)
+    );
+    assert_ne!(binding.trigger_data.hid_code, 0);
+    assert_eq!(binding.playback_options_data, macro_daemon::config::PlaybackOptions::default());
+    assert_eq!(
+        saved.macros[0].events,
+        vec![
+            MacroEvent::key(8, true),
+            MacroEvent::delay(400),
+            MacroEvent::key(8, false),
+        ]
+    );
+
+    let mut reopened = runtime_for(&dir);
+    assert!(
+        texts_under(&reopened, "trigger")
+            .iter()
+            .any(|text| text == "Trigger: Keypad 4 (press)"),
+        "{:?}",
+        texts_under(&reopened, "trigger")
+    );
+    click(&mut reopened, "start");
+    assert!(
+        status_text(&reopened).contains("2 injected, 400 planned ms"),
+        "{}",
+        status_text(&reopened)
+    );
+}
+
+#[test]
+fn top_row_4_trigger_is_not_keypad_4_in_rune() {
+    let (_tmp, dir) = empty_profiles();
+    let mut rt = runtime_for(&dir);
+    click(&mut rt, "new");
+    open_picker(&mut rt, "trigger");
+    type_text(&mut rt, "4");
+    let options: Vec<String> = rt
+        .elements()
+        .iter()
+        .filter_map(|element| element.key.clone())
+        .filter(|key| key.starts_with("key-option-"))
+        .collect();
+    assert!(options.iter().any(|key| key == "key-option-33"));
+    assert!(options.iter().any(|key| key == "key-option-92"));
+    click(&mut rt, "key-option-33");
+    assert_eq!(rt.state.selected_trigger().unwrap().hid_code, 33);
+    let trigger_text = texts_under(&rt, "trigger");
+    assert!(trigger_text.iter().any(|text| text == "Trigger: 4 (press)"), "{trigger_text:?}");
+    assert!(!trigger_text.iter().any(|text| text.contains("Keypad")));
+
+    pick_key(&mut rt, "add-press", "e", 8);
+    pick_key(&mut rt, "add-release", "e", 8);
+    click(&mut rt, "save");
+    let saved: macro_daemon::config::ProfileFile = serde_json::from_str(
+        &std::fs::read_to_string(dir.join("empty.json")).unwrap(),
+    )
+    .unwrap();
+    saved.validate().unwrap();
+    assert_eq!(saved.bindings[0].trigger_data.hid_code, 33);
+    assert_ne!(saved.bindings[0].trigger_data.hid_code, 92);
+}
+
+#[test]
+fn picker_escape_and_cancel_close_without_changing_the_trigger() {
+    let (_tmp, dir) = empty_profiles();
+    let mut rt = runtime_for(&dir);
+    click(&mut rt, "new");
+    pick_key(&mut rt, "trigger", "keypad 4", 92);
+    open_picker(&mut rt, "trigger");
+    type_text(&mut rt, "e");
+    press_key(&mut rt, Key::Escape);
+    assert!(rt.state.picker.is_none());
+    assert_eq!(rt.state.selected_trigger().unwrap().hid_code, 92);
+
+    open_picker(&mut rt, "trigger");
+    type_text(&mut rt, "f5");
+    click(&mut rt, "picker-cancel");
+    assert!(rt.state.picker.is_none());
+    assert_eq!(rt.state.selected_trigger().unwrap().hid_code, 92);
+    assert!(rt.state.profiles.iter().all(|doc| !doc.dirty));
+    assert_eq!(
+        std::fs::read_to_string(dir.join("empty.json")).unwrap(),
+        EMPTY_PROFILE,
+        "cancelling a picker leaves the profile file untouched"
+    );
+}
+
+const ZERO_GAP_EVENTS: &str = r#"
+        { "type": 2, "page": 1, "code": 8, "extraData": 1, "timestamp": 0 },
+        { "type": 2, "page": 1, "code": 8, "extraData": 0, "timestamp": 0 }
+"#;
+
+const TIMESTAMP_HOLD_EVENTS: &str = r#"
+        { "type": 2, "page": 1, "code": 8, "extraData": 1, "timestamp": 0 },
+        { "type": 2, "page": 1, "code": 8, "extraData": 0, "timestamp": 400 }
+"#;
+
+#[test]
+fn adjacent_zero_gap_press_release_accepts_delay_in_rune() {
+    let (_tmp, dir) = temp_profiles(ZERO_GAP_EVENTS);
+    let mut rt = runtime_for(&dir);
+    assert!(rt
+        .elements()
+        .iter()
+        .all(|element| !element.key.as_deref().is_some_and(|key| key.starts_with("delay-"))));
+
+    click(&mut rt, "key-0");
+    assert_eq!(rt.state.selected_event, Some(0));
+    click(&mut rt, "add-delay");
+    assert_eq!(
+        rt.state.selected().unwrap().events,
+        vec![
+            MacroEvent::key(8, true),
+            MacroEvent::delay(100),
+            MacroEvent::key(8, false),
+        ]
+    );
+    assert!(texts_under(&rt, "delay-1").iter().any(|text| text == "100 ms"));
+    click(&mut rt, "delay-1");
+    assert_eq!(textbox(&rt, "delay-1-input").unwrap().0, "100");
+    type_text(&mut rt, "400");
+    press_key(&mut rt, Key::Enter);
+    assert!(texts_under(&rt, "delay-1").iter().any(|text| text == "400 ms"));
+
+    click(&mut rt, "start");
+    assert!(
+        status_text(&rt).contains("2 injected, 400 planned ms"),
+        "{}",
+        status_text(&rt)
+    );
+    click(&mut rt, "save");
+    let saved: macro_daemon::config::ProfileFile = serde_json::from_str(
+        &std::fs::read_to_string(dir.join("hold.json")).unwrap(),
+    )
+    .unwrap();
+    saved.validate().unwrap();
+    let events = &saved.macro_by_id("m-hold").unwrap().events;
+    assert_eq!(events[1].extra_data, 400);
+    assert!(events.iter().all(|event| event.timestamp == 0));
+
+    let mut reopened = runtime_for(&dir);
+    click(&mut reopened, "start");
+    assert!(
+        status_text(&reopened).contains("2 injected, 400 planned ms"),
+        "{}",
+        status_text(&reopened)
+    );
+}
+
+#[test]
+fn timestamp_only_hold_zeroed_then_delay_inserted_in_rune() {
+    let (_tmp, dir) = temp_profiles(TIMESTAMP_HOLD_EVENTS);
+    let mut rt = runtime_for(&dir);
+    assert!(texts_under(&rt, "gap-1").iter().any(|text| text == "400 ms"));
+
+    click(&mut rt, "gap-1");
+    type_text(&mut rt, "0");
+    press_key(&mut rt, Key::Enter);
+    assert_eq!(rt.state.selected().unwrap().events[0].timestamp, 0);
+    assert_eq!(rt.state.selected().unwrap().events[1].timestamp, 0);
+    assert!(
+        rt.elements()
+            .iter()
+            .filter(|element| !element.exiting)
+            .all(|element| !element.key.as_deref().is_some_and(|key| key.starts_with("gap-") || key.starts_with("delay-"))),
+        "collapsed timestamp-only hold has no interval chip"
+    );
+    click(&mut rt, "save");
+
+    let mut reopened = runtime_for(&dir);
+    click(&mut reopened, "key-0");
+    click(&mut reopened, "add-delay");
+    assert!(texts_under(&reopened, "delay-1").iter().any(|text| text == "100 ms"));
+    click(&mut reopened, "delay-1");
+    type_text(&mut reopened, "400");
+    press_key(&mut reopened, Key::Enter);
+    assert!(texts_under(&reopened, "delay-1").iter().any(|text| text == "400 ms"));
+    click(&mut reopened, "start");
+    assert!(
+        status_text(&reopened).contains("2 injected, 400 planned ms"),
+        "{}",
+        status_text(&reopened)
+    );
+    click(&mut reopened, "save");
+
+    let saved: macro_daemon::config::ProfileFile = serde_json::from_str(
+        &std::fs::read_to_string(dir.join("hold.json")).unwrap(),
+    )
+    .unwrap();
+    saved.validate().unwrap();
+    let events = &saved.macro_by_id("m-hold").unwrap().events;
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[1].event_type, EventType::Delay);
+    assert_eq!(events[1].extra_data, 400);
+    assert!(events.iter().all(|event| event.timestamp == 0));
+
+    let mut final_open = runtime_for(&dir);
+    click(&mut final_open, "start");
+    assert!(
+        status_text(&final_open).contains("2 injected, 400 planned ms"),
+        "{}",
+        status_text(&final_open)
+    );
+}
+
+#[test]
+fn select_move_and_delete_events_in_rune() {
+    let (_tmp, dir) = temp_profiles(SEQ_EVENTS);
+    let mut rt = runtime_for(&dir);
+    assert!(texts_under(&rt, "key-0").iter().any(|text| text == "E"));
+    click(&mut rt, "key-0");
+    assert_eq!(rt.state.selected_event, Some(0));
+    click(&mut rt, "move-right");
+    assert_eq!(rt.state.selected_event, Some(1));
+    let events = rt.state.selected().unwrap().events.clone();
+    assert_eq!(events[0].event_type, EventType::Delay);
+    assert_eq!(events[1], MacroEvent::key(8, true));
+    assert_eq!(events[2], MacroEvent::key(8, false));
+    assert!(texts_under(&rt, "delay-0").iter().any(|text| text == "400 ms"));
+
+    click(&mut rt, "move-left");
+    assert_eq!(rt.state.selected_event, Some(0));
+    assert_eq!(
+        rt.state.selected().unwrap().events,
+        vec![
+            MacroEvent::key(8, true),
+            MacroEvent::delay(400),
+            MacroEvent::key(8, false),
+        ]
+    );
+    click(&mut rt, "delete-event");
+    assert_eq!(rt.state.selected_event, Some(0));
+    let events = rt.state.selected().unwrap().events.clone();
+    assert_eq!(events, vec![MacroEvent::delay(400), MacroEvent::key(8, false)]);
+    click(&mut rt, "start");
+    assert!(
+        status_text(&rt).contains("400 planned ms"),
+        "{}",
+        status_text(&rt)
+    );
+    click(&mut rt, "save");
+    let saved: macro_daemon::config::ProfileFile = serde_json::from_str(
+        &std::fs::read_to_string(dir.join("hold.json")).unwrap(),
+    )
+    .unwrap();
+    saved.validate().unwrap();
+    assert_eq!(
+        saved.macro_by_id("m-hold").unwrap().events,
+        vec![MacroEvent::delay(400), MacroEvent::key(8, false)]
+    );
 }
