@@ -241,6 +241,7 @@ The harness package carries 9 more tests and the studio 23. `cargo test --worksp
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs on every pull request on a GitHub-hosted Ubuntu 24.04 runner with a read-only `GITHUB_TOKEN`. It installs `libudev-dev`, `libxkbcommon-dev`, and `pkg-config`, installs Rust 1.99.0, and runs the locked workspace tests. It uses no secrets, input devices, or `/dev/uinput`. To reproduce the job locally:
 
 ```bash
+sudo apt-get update
 sudo apt-get install -y --no-install-recommends libudev-dev libxkbcommon-dev pkg-config
 rustup toolchain install 1.99.0 --profile minimal --no-self-update
 cargo +1.99.0 test --workspace --locked
