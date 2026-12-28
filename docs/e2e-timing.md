@@ -29,6 +29,17 @@ not prove device-level timing: the container has no `/dev/uinput`, so no real
 virtual-device emission was timed. Readback of real key events also needs an
 input node, which this environment does not have.
 
+## Browser receiver example
+
+The website from the opening question is a runnable opt-in example:
+[docs/browser-hold-example.md](browser-hold-example.md). It plays the Numpad 4
+E hold through `Runner::execute`, forwards the engine's KEY_E injector calls to
+headless Chromium over the DevTools protocol, and scores DOM keydown/keyup
+`event.timeStamp` values against the requested hold with no page timer. It uses
+one cold attempt and 30 warm holds, keeps the receiver page at
+`e2e/examples/browser-hold.html`, and is not part of this harness's pass
+condition or CI.
+
 ## How to run
 
 Human-readable table:

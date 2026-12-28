@@ -72,6 +72,8 @@ pass: yes (|median - 400| = 0.103 ms)
 
 The same binary is what `cargo run -p macro-e2e --release -- --hold-ms 400 --iters 30` runs. The median is 0.103 ms above 400, inside the 10 ms pass line. [docs/e2e-timing.md](docs/e2e-timing.md) explains that overshoot.
 
+The opt-in browser receiver example ([docs/browser-hold-example.md](docs/browser-hold-example.md)) sends the engine's KEY_E injector calls to headless Chromium and scores DOM keydown/keyup timestamps against the 400 ms hold: one cold attempt, then 30 warm holds. It needs Chromium or Chrome and is not part of CI.
+
 ## Behavior
 
 - **Recovered pacing.** Timestamp offsets and `type:4` delay events replay exactly as recorded. `jitter_ms` exists because a user may want it and ships at 0. The recovered format has no jitter field, and adding randomness makes replay less faithful.
