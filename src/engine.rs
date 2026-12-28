@@ -6,6 +6,7 @@
 //!   * repeat semantics           §B.4 table + §A.4 dual numbering
 //!   * no jitter by default       §A.3/A.4 (the format has no jitter field)
 use std::collections::HashSet;
+use std::fmt;
 use std::time::Duration;
 
 use anyhow::Result;
@@ -14,6 +15,92 @@ use crate::clock::{Jitter, Scheduler, Wait};
 use crate::config::{EventType, MacroEvent, PlaybackOptions, PlaybackType};
 use crate::inject::{Injector, WheelAxis};
 use crate::keymap::{self, Keymap};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeldInput {
+    Key(i32),
+    Button(i32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PressKind {
+    Key,
+    Button,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnmatchedPress {
+    pub kind: PressKind,
+    pub evdev: i32,
+    pub page: u8,
+    pub code: u16,
+    pub name: String,
+}
+
+impl fmt::Display for UnmatchedPress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} (evdev {}, HID page {} code 0x{:02x})",
+            self.name, self.evdev, self.page, self.code
+        )
+    }
+}
+
+/// Presses still down at the end of `events`, resolved the way `run_once` resolves them.
+///
+/// Delays, repeat markers, wheel/tilt, and unmapped usages produce no press and are ignored.
+pub fn unmatched_presses(events: &[MacroEvent], keymap: &Keymap) -> Vec<UnmatchedPress> {
+    let mut held: Vec<UnmatchedPress> = Vec::new();
+    for ev in events {
+        let press = match ev.event_type {
+            EventType::KeyboardKey => {
+                let (evdev, name) = if ev.page == keymap::PAGE_CONSUMER {
+                    match keymap::consumer_usage_to_evdev(ev.code) {
+                        Some(evdev) => (evdev, format!("consumer 0x{:04x}", ev.code)),
+                        None => continue,
+                    }
+                } else {
+                    match keymap.lookup(ev.page, ev.code) {
+                        Some(key) => (key.evdev, key.name.clone()),
+                        None => continue,
+                    }
+                };
+                UnmatchedPress {
+                    kind: PressKind::Key,
+                    evdev,
+                    page: ev.page,
+                    code: ev.code,
+                    name,
+                }
+            }
+            EventType::MouseButton | EventType::MouseExtraButton => {
+                let Some(evdev) = keymap::mouse_button_code(ev.code) else {
+                    continue;
+                };
+                UnmatchedPress {
+                    kind: PressKind::Button,
+                    evdev,
+                    page: ev.page,
+                    code: ev.code,
+                    name: format!("BTN 0x{evdev:x}"),
+                }
+            }
+            _ => continue,
+        };
+        if ev.extra_data != 0 {
+            if !held
+                .iter()
+                .any(|item| item.kind == press.kind && item.evdev == press.evdev)
+            {
+                held.push(press);
+            }
+        } else {
+            held.retain(|item| item.kind != press.kind || item.evdev != press.evdev);
+        }
+    }
+    held
+}
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct RunStats {
@@ -72,6 +159,7 @@ pub struct Runner<'a> {
     pub jitter: Jitter,
     /// Pairs already reported as unmappable, so a broken macro logs once, not once per event.
     warned: HashSet<(u8, u16)>,
+    held: Vec<HeldInput>,
     rng: u64,
 }
 
@@ -83,6 +171,7 @@ impl<'a> Runner<'a> {
             wait,
             jitter: Jitter::off(),
             warned: HashSet::new(),
+            held: Vec::new(),
             rng: crate::clock::seed_from_time(),
         }
     }
@@ -126,6 +215,7 @@ impl<'a> Runner<'a> {
         };
 
         let mut iteration: u32 = 0;
+        let mut stopped = false;
         loop {
             if iteration > 0 {
                 if let Some(total) = fixed_iterations {
@@ -133,6 +223,7 @@ impl<'a> Runner<'a> {
                         break;
                     }
                 } else if !gate(iteration) {
+                    stopped = true;
                     break;
                 }
 
@@ -148,7 +239,10 @@ impl<'a> Runner<'a> {
                 }
             }
 
-            self.run_once(events, &planned, &mut stats)?;
+            if let Err(error) = self.run_once(events, &planned, &mut stats) {
+                self.release_held();
+                return Err(error);
+            }
             iteration += 1;
             stats.iterations = iteration;
 
@@ -157,6 +251,7 @@ impl<'a> Runner<'a> {
                     "macro reached the {} iteration safety cap; stopping",
                     MAX_ITERATIONS
                 );
+                stopped = true;
                 break;
             }
             if let Some(total) = fixed_iterations {
@@ -164,6 +259,11 @@ impl<'a> Runner<'a> {
                     break;
                 }
             }
+        }
+        if stopped {
+            self.release_held();
+        } else {
+            self.held.clear();
         }
 
         Ok(stats)
@@ -192,6 +292,11 @@ impl<'a> Runner<'a> {
                         Some(code) => {
                             let pressed = ev.extra_data != 0;
                             self.injector.key(code, pressed)?;
+                            if pressed {
+                                self.hold_input(HeldInput::Key(code));
+                            } else {
+                                self.release_input(HeldInput::Key(code));
+                            }
                             self.injector.sync()?;
                             stats.injected += 1;
                         }
@@ -207,6 +312,11 @@ impl<'a> Runner<'a> {
                         Some(code) => {
                             let pressed = ev.extra_data != 0;
                             self.injector.button(code, pressed)?;
+                            if pressed {
+                                self.hold_input(HeldInput::Button(code));
+                            } else {
+                                self.release_input(HeldInput::Button(code));
+                            }
                             self.injector.sync()?;
                             stats.injected += 1;
                         }
@@ -241,6 +351,33 @@ impl<'a> Runner<'a> {
             }
         }
         Ok(())
+    }
+
+    fn hold_input(&mut self, input: HeldInput) {
+        if !self.held.contains(&input) {
+            self.held.push(input);
+        }
+    }
+
+    fn release_input(&mut self, input: HeldInput) {
+        self.held.retain(|held| *held != input);
+    }
+
+    fn release_held(&mut self) {
+        let held = std::mem::take(&mut self.held);
+        for input in held.into_iter().rev() {
+            let released = match input {
+                HeldInput::Key(code) => self.injector.key(code, false),
+                HeldInput::Button(code) => self.injector.button(code, false),
+            };
+            if let Err(error) = released {
+                tracing::warn!(?input, %error, "failed to release held input on macro exit");
+                continue;
+            }
+            if let Err(error) = self.injector.sync() {
+                tracing::warn!(?input, %error, "failed to sync held input release");
+            }
+        }
     }
 
     fn warn_missing(&mut self, page: u8, code: u16) {

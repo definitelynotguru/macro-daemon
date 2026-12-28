@@ -56,13 +56,13 @@ cargo run -p macro-e2e -- --hold-ms 400 --iters 30 --json
 
 Pass condition: the median hold stays within 10 ms of the target
 (`|median - 400| <= 10`). The `pass` JSON field and the table both carry it.
-Add `--device` to also run a device-level probe. The probe needs a real
-`/dev/uinput` and is skipped with a one-line note when the node is absent; the
-engine-level result still prints and exits 0.
+Add `--device` to also run a device-level probe. The probe needs a writable
+`/dev/uinput`; it is skipped with a one-line note when the node is absent or not
+writable, and the engine-level result still prints and exits 0.
 
 `--json` keeps stdout to one JSON object in every mode: device and preflight
 notes go to stderr. The object carries `"ok": true` on success. When the device
-node is present but cannot be opened or created, `--device` writes one error
+probe cannot create or open the virtual device, `--device` writes one error
 object to stdout and exits 1:
 
 ```json

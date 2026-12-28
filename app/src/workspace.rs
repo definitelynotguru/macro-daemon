@@ -123,11 +123,9 @@ impl Workspace {
     fn read_profile(path: &Path) -> Result<ProfileFile> {
         let text =
             std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
-        let file: ProfileFile =
-            serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
-        file.validate()
-            .with_context(|| format!("validating {}", path.display()))?;
-        Ok(file)
+        let stem = path.file_stem().and_then(|stem| stem.to_str());
+        macro_daemon::preflight::parse_profile_named(&text, stem)
+            .with_context(|| format!("validating {}", path.display()))
     }
 
     fn clear_selection(&mut self) {

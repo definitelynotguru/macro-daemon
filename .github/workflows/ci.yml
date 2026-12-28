@@ -1,0 +1,26 @@
+name: CI
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Workspace tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            libudev-dev libxkbcommon-dev pkg-config
+      - name: Install Rust 1.99.0
+        run: rustup toolchain install 1.99.0 --profile minimal --no-self-update
+      - name: Run workspace tests
+        run: cargo +1.99.0 test --workspace --locked

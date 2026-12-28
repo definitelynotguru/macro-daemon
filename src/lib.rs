@@ -18,15 +18,20 @@ pub mod config;
 pub mod engine;
 pub mod inject;
 pub mod keymap;
+pub mod preflight;
+pub mod readiness;
 pub mod trigger;
 
 pub use config::{
     Binding, DaemonConfig, EventType, Macro, MacroEvent, PlaybackOptions, PlaybackType,
     ProfileFile, ProfileSet, RecordingOptions, TransparentMacroData, TriggerData,
 };
-pub use engine::{plan_offsets, RunStats, Runner};
-pub use inject::{Injector, LockedInjector, MockInjector, UinputInjector, WheelAxis};
+pub use engine::{plan_offsets, unmatched_presses, PressKind, RunStats, Runner, UnmatchedPress};
+pub use inject::{
+    Injector, LockedInjector, MockInjector, RunInjector, SharedInjector, UinputInjector, WheelAxis,
+};
 pub use keymap::Keymap;
+pub use preflight::Finding;
 
 /// `MACRO_SPEC.md` sections this crate implements, for the README compatibility table.
 pub const SPEC_COVERAGE: &[(&str, &str)] = &[

@@ -91,7 +91,7 @@ fn describe_device(json: bool) -> bool {
     } else {
         println!("device preflight: /dev/uinput present but not writable");
     }
-    true
+    writable
 }
 
 fn open_device() -> Result<UinputInjector> {
@@ -208,9 +208,9 @@ fn run(cli: &Cli) -> Result<(), Failure> {
         if device_present {
             device_level(&keymap, cli.hold_ms, iters, cli.json)?;
         } else if cli.json {
-            eprintln!("--device given but /dev/uinput does not exist; device-level run skipped");
+            eprintln!("--device given but /dev/uinput is absent or not writable; device-level run skipped");
         } else {
-            println!("--device given but /dev/uinput does not exist; device-level run skipped");
+            println!("--device given but /dev/uinput is absent or not writable; device-level run skipped");
         }
     }
 
