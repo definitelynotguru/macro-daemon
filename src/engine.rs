@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 
-use crate::clock::{Jitter, Scheduler, Wait};
+use crate::clock::{CancelToken, Jitter, Scheduler, Wait};
 use crate::config::{EventType, MacroEvent, PlaybackOptions, PlaybackType};
 use crate::inject::{Injector, WheelAxis};
 use crate::keymap::{self, Keymap};
@@ -108,6 +108,8 @@ pub struct RunStats {
     pub injected: u32,
     pub skipped: u32,
     pub planned_ms: u64,
+    /// True when playback stopped early: cancellation, a closed loop gate, or the iteration cap.
+    pub cancelled: bool,
 }
 
 /// Turn the event list into monotonic millisecond offsets from macro start.
@@ -160,7 +162,13 @@ pub struct Runner<'a> {
     /// Pairs already reported as unmappable, so a broken macro logs once, not once per event.
     warned: HashSet<(u8, u16)>,
     held: Vec<HeldInput>,
+    cancel: CancelToken,
     rng: u64,
+}
+
+enum RunOnceOutcome {
+    Completed,
+    Cancelled,
 }
 
 impl<'a> Runner<'a> {
@@ -172,6 +180,7 @@ impl<'a> Runner<'a> {
             jitter: Jitter::off(),
             warned: HashSet::new(),
             held: Vec::new(),
+            cancel: CancelToken::new(),
             rng: crate::clock::seed_from_time(),
         }
     }
@@ -181,12 +190,20 @@ impl<'a> Runner<'a> {
         self
     }
 
+    /// Attach a stop token that interrupts waits and blocks new events in every playback mode.
+    pub fn with_cancel(mut self, cancel: CancelToken) -> Self {
+        self.cancel = cancel;
+        self
+    }
+
     /// Replay a macro according to its playback options.
     ///
     /// `gate` is consulted before every iteration after the first and only for the looping
     /// modes (`repeatWhilePressed`, `toggleRepeat`, `toggleHold`, `holdWhilePressed`). It
     /// returns whether another run should happen — for held modes that is "is the trigger key
-    /// still down", for toggle modes "has the toggle not been switched off".
+    /// still down", for toggle modes "has the toggle not been switched off". A stop request is
+    /// separate from the gate: the runner's [`CancelToken`] interrupts the current wait in
+    /// every mode and emits only cleanup releases for inputs this run still holds.
     pub fn execute(
         &mut self,
         events: &[MacroEvent],
@@ -217,6 +234,10 @@ impl<'a> Runner<'a> {
         let mut iteration: u32 = 0;
         let mut stopped = false;
         loop {
+            if self.cancel.is_cancelled() {
+                stopped = true;
+                break;
+            }
             if iteration > 0 {
                 if let Some(total) = fixed_iterations {
                     if iteration >= total {
@@ -226,22 +247,48 @@ impl<'a> Runner<'a> {
                     stopped = true;
                     break;
                 }
+                if self.cancel.is_cancelled() {
+                    stopped = true;
+                    break;
+                }
 
                 // `repeat_delay` sits *between* whole runs, and only for the three modes the
                 // recovered client enables it for (§B.4 table: repeatNTimes,
                 // repeatWhilePressed, toggleRepeat).
                 if opts.playback_type.uses_repeat_delay() {
                     let sched = Scheduler::new(self.jitter);
-                    sched.sleep_for(u64::from(opts.repeat_delay), self.wait, &mut self.rng);
+                    let cancelled = sched.sleep_for_cancellable(
+                        u64::from(opts.repeat_delay),
+                        self.wait,
+                        &mut self.rng,
+                        &self.cancel,
+                    );
+                    if cancelled {
+                        stopped = true;
+                        break;
+                    }
                     stats.planned_ms = stats
                         .planned_ms
                         .saturating_add(u64::from(opts.repeat_delay));
                 }
             }
 
-            if let Err(error) = self.run_once(events, &planned, &mut stats) {
-                self.release_held();
-                return Err(error);
+            match self.run_once(events, &planned, &mut stats) {
+                Ok(RunOnceOutcome::Completed) => {}
+                Ok(RunOnceOutcome::Cancelled) => {
+                    stopped = true;
+                    break;
+                }
+                Err(error) => {
+                    // A stop barrier can close the run's injector while an event is in flight;
+                    // that is the requested stop, not an injector failure.
+                    if self.cancel.is_cancelled() {
+                        stopped = true;
+                        break;
+                    }
+                    self.release_held();
+                    return Err(error);
+                }
             }
             iteration += 1;
             stats.iterations = iteration;
@@ -261,6 +308,7 @@ impl<'a> Runner<'a> {
             }
         }
         if stopped {
+            stats.cancelled = true;
             self.release_held();
         } else {
             self.held.clear();
@@ -274,12 +322,22 @@ impl<'a> Runner<'a> {
         events: &[MacroEvent],
         planned: &[u64],
         stats: &mut RunStats,
-    ) -> Result<()> {
+    ) -> Result<RunOnceOutcome> {
         let scheduler = Scheduler::new(self.jitter);
 
         for (idx, ev) in events.iter().enumerate() {
             let offset = planned.get(idx).copied().unwrap_or(0);
-            scheduler.sleep_until_offset(offset, self.wait, &mut self.rng);
+            if scheduler.sleep_until_offset_cancellable(
+                offset,
+                self.wait,
+                &mut self.rng,
+                &self.cancel,
+            ) {
+                return Ok(RunOnceOutcome::Cancelled);
+            }
+            if self.cancel.is_cancelled() {
+                return Ok(RunOnceOutcome::Cancelled);
+            }
 
             match ev.event_type {
                 // §A.2: page selects the usage page; page 1 keyboard, page 12 consumer.
@@ -350,7 +408,7 @@ impl<'a> Runner<'a> {
                 EventType::RepeatMarker => {}
             }
         }
-        Ok(())
+        Ok(RunOnceOutcome::Completed)
     }
 
     fn hold_input(&mut self, input: HeldInput) {

@@ -3,11 +3,96 @@
 //! The recovered engine carries timing in the data (per-event `timestamp` and explicit
 //! `type:4` delay events) rather than in a host-side timer — see MACRO_SPEC.md §B.4. This module
 //! is the only place wall-clock sleeping happens, so pacing can be unit-tested with a fake.
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
+
+/// Cooperative stop signal shared with whoever is stopping a run.
+///
+/// Cancellation is separate from the engine's loop gate: the gate only decides whether another
+/// iteration should start, while this token stops the current iteration during a wait, in every
+/// playback mode. It wakes a waiting thread through a condvar, so a stop during a long delay
+/// lands promptly instead of when the delay expires.
+#[derive(Clone, Debug, Default)]
+pub struct CancelToken {
+    state: Arc<CancelState>,
+}
+
+#[derive(Debug, Default)]
+struct CancelState {
+    cancelled: AtomicBool,
+    lock: Mutex<()>,
+    wake: Condvar,
+}
+
+impl CancelToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.state.cancelled.store(true, Ordering::SeqCst);
+        let _guard = self
+            .state
+            .lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        self.state.wake.notify_all();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.state.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// Sleep for up to `d`, returning `true` early when cancellation arrives.
+    ///
+    /// Spurious wakeups retry against the same deadline, so an uncancelled wait keeps its full
+    /// duration.
+    pub fn wait_timeout(&self, d: Duration) -> bool {
+        if self.is_cancelled() {
+            return true;
+        }
+        if d.is_zero() {
+            return false;
+        }
+        let deadline = Instant::now() + d;
+        let mut guard = self
+            .state
+            .lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            if self.is_cancelled() {
+                return true;
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            if remaining.is_zero() {
+                return false;
+            }
+            let (next_guard, _timeout) = self
+                .state
+                .wake
+                .wait_timeout(guard, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard = next_guard;
+        }
+    }
+}
 
 /// Abstraction over "sleep for a while" so tests never touch the real clock.
 pub trait Wait {
     fn wait(&mut self, d: Duration);
+
+    /// Sleep for up to `d`, returning `true` early when `cancel` is set.
+    fn wait_cancellable(&mut self, d: Duration, cancel: &CancelToken) -> bool {
+        if cancel.is_cancelled() {
+            return true;
+        }
+        self.wait(d);
+        cancel.is_cancelled()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -18,6 +103,10 @@ impl Wait for RealWait {
         if !d.is_zero() {
             std::thread::sleep(d);
         }
+    }
+
+    fn wait_cancellable(&mut self, d: Duration, cancel: &CancelToken) -> bool {
+        cancel.wait_timeout(d)
     }
 }
 
@@ -122,6 +211,44 @@ impl Scheduler {
     pub fn sleep_for(&self, ms: u64, w: &mut dyn Wait, rng: &mut u64) {
         if ms > 0 {
             w.wait(self.jitter.apply(Duration::from_millis(ms), rng));
+        }
+    }
+
+    /// Like [`Scheduler::sleep_until_offset`], but wakes early when `cancel` is set.
+    pub fn sleep_until_offset_cancellable(
+        &self,
+        offset_ms: u64,
+        w: &mut dyn Wait,
+        rng: &mut u64,
+        cancel: &CancelToken,
+    ) -> bool {
+        if cancel.is_cancelled() {
+            return true;
+        }
+        let now = self.elapsed_ms();
+        if offset_ms > now {
+            let d = Duration::from_millis(offset_ms - now);
+            w.wait_cancellable(self.jitter.apply(d, rng), cancel)
+        } else {
+            false
+        }
+    }
+
+    /// Like [`Scheduler::sleep_for`], but wakes early when `cancel` is set.
+    pub fn sleep_for_cancellable(
+        &self,
+        ms: u64,
+        w: &mut dyn Wait,
+        rng: &mut u64,
+        cancel: &CancelToken,
+    ) -> bool {
+        if cancel.is_cancelled() {
+            return true;
+        }
+        if ms > 0 {
+            w.wait_cancellable(self.jitter.apply(Duration::from_millis(ms), rng), cancel)
+        } else {
+            false
         }
     }
 }

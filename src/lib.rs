@@ -22,6 +22,7 @@ pub mod preflight;
 pub mod readiness;
 pub mod trigger;
 
+pub use clock::CancelToken;
 pub use config::{
     Binding, DaemonConfig, EventType, Macro, MacroEvent, PlaybackOptions, PlaybackType,
     ProfileFile, ProfileSet, RecordingOptions, TransparentMacroData, TriggerData,
