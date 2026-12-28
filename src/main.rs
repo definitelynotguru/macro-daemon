@@ -2126,19 +2126,6 @@ mod tests {
         );
         assert_eq!(status["held_inputs"][0]["intentional"], true);
 
-        tracker.record_cleanup_release(
-            1,
-            Instant::now(),
-            HeldInput::Key { evdev: 30 },
-        );
-        let after_cleanup = monitor.snapshot();
-        assert_eq!(after_cleanup.held_inputs.len(), 1);
-        assert_eq!(
-            after_cleanup.held_inputs[0].input,
-            HeldInput::Key { evdev: 30 }
-        );
-        assert!(after_cleanup.held_inputs[0].intentional);
-
         let observation = tracker
             .finish(
                 RunFinish {

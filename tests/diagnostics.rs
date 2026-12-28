@@ -10,7 +10,7 @@ use macro_daemon::diagnostics::{
     TimingSource, ENGINE_BOUNDARY, MAX_RETAINED_EVENTS, MAX_RETAINED_HOLDS,
 };
 use macro_daemon::engine::Runner;
-use macro_daemon::inject::{Injector, MockEvent, MockInjector, WheelAxis};
+use macro_daemon::inject::{Injector, MockEvent, MockInjector, SharedInjector, WheelAxis};
 use macro_daemon::keymap::Keymap;
 
 fn play_once() -> PlaybackOptions {
@@ -677,4 +677,142 @@ fn error_path_observation_counters_match_recorded_events() {
         }
     );
     assert_eq!(injector.keys, vec![(18, true), (18, false)]);
+}
+
+
+#[test]
+fn actual_stop_barrier_with_failed_release_keeps_stuck_key_and_skips_fake_cleanup() {
+    struct FailingReleaseDevice;
+    impl Injector for FailingReleaseDevice {
+        fn key(&mut self, evdev_code: i32, pressed: bool) -> anyhow::Result<()> {
+            if !pressed && evdev_code == 18 {
+                anyhow::bail!("simulated release failure");
+            }
+            Ok(())
+        }
+        fn button(&mut self, _evdev_code: i32, _pressed: bool) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn wheel(&mut self, _axis: WheelAxis, _delta: i32) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn sync(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn describe(&self) -> &str {
+            "failing-release"
+        }
+    }
+
+    let monitor = RunMonitor::new();
+    let keymap = Keymap::load_embedded().unwrap();
+    let shared = std::sync::Arc::new(SharedInjector::new(Box::new(FailingReleaseDevice)));
+    let cancel = CancelToken::new();
+    let tracker = monitor.start_run(run_meta("stuck", PlaybackType::PlayOnce, 500));
+    let worker_cancel = cancel.clone();
+    let worker_shared = std::sync::Arc::clone(&shared);
+    let worker_tracker = tracker.clone();
+    let handle = thread::spawn(move || {
+        let mut injection = worker_shared.run();
+        let mut wait = RealWait;
+        let mut runner = Runner::new(&mut injection, &keymap, &mut wait)
+            .with_cancel(worker_cancel)
+            .with_monitor(worker_tracker);
+        let events = hold_events(8, 2_000);
+        let stats = runner.execute(&events, &play_once(), &mut |_| false).unwrap();
+        let observation = runner.last_observation().cloned();
+        (stats, observation)
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if !monitor.snapshot().held_inputs.is_empty() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "press never appeared");
+        thread::sleep(Duration::from_millis(2));
+    }
+    cancel.cancel();
+    shared.release_all();
+    let remaining: Vec<HeldInput> = shared
+        .remaining_held()
+        .into_iter()
+        .map(HeldInput::from)
+        .collect();
+    assert_eq!(remaining, vec![HeldInput::Key { evdev: 18 }]);
+    monitor.settle_held(&remaining);
+
+    let (stats, observation) = handle.join().unwrap();
+    assert!(stats.cancelled);
+    let observation = observation.expect("cancelled observation");
+    assert_eq!(observation.held_at_end, vec![HeldInput::Key { evdev: 18 }]);
+    assert_eq!(observation.events_total, 1, "no cleanup release was emitted");
+    assert_eq!(observation.holds_total, 0);
+    assert_eq!(observation.events[0].plan_index, Some(0));
+    let live = monitor.snapshot();
+    assert!(live.active_runs.is_empty());
+    assert_eq!(live.held_inputs.len(), 1);
+    assert_eq!(live.held_inputs[0].input, HeldInput::Key { evdev: 18 });
+    assert!(live.held_inputs[0].intentional);
+}
+
+#[test]
+fn new_run_cleanup_release_after_failed_barrier_clears_held_key() {
+    let monitor = RunMonitor::new();
+    let now = Instant::now();
+    let first = monitor.start_run(run_meta("first", PlaybackType::PlayOnce, 0));
+    first.begin_iteration(1);
+    first.record_event(
+        1,
+        0,
+        0,
+        now,
+        InputAction::Key {
+            evdev: 18,
+            pressed: true,
+        },
+    );
+    monitor.settle_held(&[HeldInput::Key { evdev: 18 }]);
+    first.finish(
+        RunFinish {
+            iterations: 1,
+            injected: 1,
+            skipped: 0,
+            cancelled: true,
+        },
+        None,
+    );
+    assert!(monitor.snapshot().held_inputs[0].intentional);
+
+    let second = monitor.start_run(run_meta("second", PlaybackType::PlayOnce, 0));
+    second.begin_iteration(1);
+    second.record_event(
+        1,
+        0,
+        0,
+        now,
+        InputAction::Key {
+            evdev: 18,
+            pressed: true,
+        },
+    );
+    let held = monitor.snapshot();
+    assert_eq!(held.held_inputs[0].owner_runs, vec![second.run_id()]);
+    assert!(!held.held_inputs[0].intentional);
+
+    second.record_cleanup_release(1, now, HeldInput::Key { evdev: 18 });
+    let observation = second
+        .finish(
+            RunFinish {
+                iterations: 1,
+                injected: 1,
+                skipped: 0,
+                cancelled: true,
+            },
+            None,
+        )
+        .expect("second run finishes");
+    assert!(observation.held_at_end.is_empty());
+    assert_eq!(observation.events_total, 2);
+    assert!(monitor.snapshot().held_inputs.is_empty());
 }
