@@ -1215,7 +1215,8 @@ fn validation_warns_for_legal_trigger_overlaps_with_both_binding_identities() {
         "binding `b-long` (bindings[1])",
         "overlaps",
         "longer chord [KEY_E+KEY_LEFTCTRL+KEY_V] wins",
-        "shorter chord [KEY_LEFTCTRL+KEY_V] fires first and blocks the longer chord until a shorter-chord key is released",
+        "shorter chord [KEY_LEFTCTRL+KEY_V] that completes first fires and blocks the longer chord until a shorter-chord key is released",
+        "longer chord can fire alone after the shorter window expires",
     ] {
         assert!(warning.contains(needle), "missing {needle}: {warning}");
     }
@@ -1318,6 +1319,40 @@ fn validation_does_not_warn_for_intentional_or_disjoint_mappings() {
         warnings[0]
     );
     assert!(warnings[0].contains("matches both"), "{}", warnings[0]);
+
+    let mut dead_mouse_types = base_profile();
+    dead_mouse_types["bindings"] = json!([
+        binding_with_trigger(
+            Some("b-mouse-low"),
+            json!({"hidCode": 4, "page": 0, "type": 0, "direction": 1})
+        ),
+        binding_with_trigger(
+            Some("b-mouse-low-extra"),
+            json!({"hidCode": 4, "page": 0, "type": 13, "direction": 1})
+        ),
+    ]);
+    preflight::parse_profile(&dead_mouse_types.to_string()).expect("mouse triggers validate");
+    assert!(
+        warnings_for(&dead_mouse_types).is_empty(),
+        "type 13 on buttons 1 to 5 never matches a physical sample"
+    );
+
+    let mut dead_wheel = base_profile();
+    dead_wheel["bindings"] = json!([
+        binding_with_trigger(
+            Some("b-wheel-zero-a"),
+            json!({"hidCode": 0, "page": 0, "type": 1, "direction": 0})
+        ),
+        binding_with_trigger(
+            Some("b-wheel-zero-b"),
+            json!({"hidCode": 0, "page": 0, "type": 1, "direction": 0})
+        ),
+    ]);
+    preflight::parse_profile(&dead_wheel.to_string()).expect("wheel triggers validate");
+    assert!(
+        warnings_for(&dead_wheel).is_empty(),
+        "wheel input only emits directions -1 and 1"
+    );
 
     let mut disjoint_types = base_profile();
     disjoint_types["bindings"] = json!([

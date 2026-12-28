@@ -52,7 +52,7 @@ pub fn profile_warnings(profile_name: &str, file: &ProfileFile, keymap: &Keymap)
                     key,
                 };
                 for earlier in &plains {
-                    if plain_keys_overlap(entry.key, earlier.key) {
+                    if plain_keys_overlap(entry.key, earlier.key, keymap) {
                         warnings.push(plain_warning(profile_name, earlier, &entry, keymap));
                     }
                 }
@@ -88,23 +88,62 @@ fn trigger_key_id(key: &TriggerKey) -> KeyId {
     (key.page, key.hid_code)
 }
 
-/// Mirrors resolver/runtime matching: type 0 matches both mouse-button and extra-button
-/// samples, wheel/tilt compare direction, and every other type matches only itself.
-fn plain_keys_overlap(a: &TriggerKey, b: &TriggerKey) -> bool {
+/// Sample type and direction pairs that `trigger::normalize` emits for one physical key.
+fn physical_samples(page: u8, hid_code: u16, keymap: &Keymap) -> Vec<(u8, i8)> {
+    match (page, hid_code) {
+        (0, 1..=5) => vec![(TRIGGER_MOUSE_BUTTON, 1)],
+        (0, 6..=8) => vec![(TRIGGER_EXTRA_BUTTON, 1)],
+        (0, 0) => vec![
+            (TRIGGER_MOUSE_WHEEL, -1),
+            (TRIGGER_MOUSE_WHEEL, 1),
+            (TRIGGER_MOUSE_TILT, -1),
+            (TRIGGER_MOUSE_TILT, 1),
+        ],
+        (1, _) if keymap.lookup(1, hid_code).is_some() => vec![(TRIGGER_KEYBOARD, 1)],
+        _ => Vec::new(),
+    }
+}
+
+/// Mirrors `resolver::key_matches_sample`: type 0 accepts mouse-button and extra-button
+/// samples, wheel and tilt compare direction, and every other type matches only itself.
+fn key_matches_physical_sample(
+    key: &TriggerKey,
+    page: u8,
+    hid_code: u16,
+    sample_type: u8,
+    direction: i8,
+) -> bool {
+    if key.page != page || key.hid_code != hid_code {
+        return false;
+    }
+    let kind_ok = match key.trigger_type {
+        TRIGGER_KEYBOARD => sample_type == TRIGGER_KEYBOARD,
+        TRIGGER_MOUSE_BUTTON => {
+            sample_type == TRIGGER_MOUSE_BUTTON || sample_type == TRIGGER_EXTRA_BUTTON
+        }
+        TRIGGER_MOUSE_WHEEL => sample_type == TRIGGER_MOUSE_WHEEL,
+        TRIGGER_MOUSE_TILT => sample_type == TRIGGER_MOUSE_TILT,
+        other => sample_type == other,
+    };
+    if !kind_ok {
+        return false;
+    }
+    if matches!(key.trigger_type, TRIGGER_MOUSE_WHEEL | TRIGGER_MOUSE_TILT) {
+        return key.direction == direction;
+    }
+    true
+}
+
+fn plain_keys_overlap(a: &TriggerKey, b: &TriggerKey, keymap: &Keymap) -> bool {
     if a.page != b.page || a.hid_code != b.hid_code {
         return false;
     }
-    match (a.trigger_type, b.trigger_type) {
-        (TRIGGER_KEYBOARD, TRIGGER_KEYBOARD) => true,
-        (
-            TRIGGER_MOUSE_BUTTON | TRIGGER_EXTRA_BUTTON,
-            TRIGGER_MOUSE_BUTTON | TRIGGER_EXTRA_BUTTON,
-        ) => true,
-        (TRIGGER_MOUSE_WHEEL, TRIGGER_MOUSE_WHEEL) | (TRIGGER_MOUSE_TILT, TRIGGER_MOUSE_TILT) => {
-            a.direction == b.direction
-        }
-        _ => a.trigger_type == b.trigger_type,
-    }
+    physical_samples(a.page, a.hid_code, keymap)
+        .into_iter()
+        .any(|(sample_type, direction)| {
+            key_matches_physical_sample(a, a.page, a.hid_code, sample_type, direction)
+                && key_matches_physical_sample(b, b.page, b.hid_code, sample_type, direction)
+        })
 }
 
 fn chord_relation(earlier: &BTreeSet<KeyId>, later: &BTreeSet<KeyId>) -> Option<ChordRelation> {
@@ -226,7 +265,7 @@ fn chord_warning(
             };
             (
                 format!(
-                    "profile `{profile_name}`: {later_id} chord [{later_keys}] overlaps {earlier_id} chord [{earlier_keys}]; when both complete together the longer chord [{longer}] wins, while the shorter chord [{shorter}] fires first and blocks the longer chord until a shorter-chord key is released"
+                    "profile `{profile_name}`: {later_id} chord [{later_keys}] overlaps {earlier_id} chord [{earlier_keys}]; when both complete together within their windows the longer chord [{longer}] wins, while a shorter chord [{shorter}] that completes first fires and blocks the longer chord until a shorter-chord key is released, and the longer chord can fire alone after the shorter window expires"
                 ),
                 "keep both only if that precedence is intended, or use disjoint key combinations"
                     .to_string(),
