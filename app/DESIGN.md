@@ -58,7 +58,10 @@ Three layers, one direction of flow:
      timestamped macros shift or rewrite timestamps so later gaps stay intact. Inserting a
      delay between an adjacent zero-gap press and release works for both representations,
      including a timestamp-only hold that collapsed to all-zero timestamps. `trim_events`
-     drops leading and trailing delay rows and subtracts a leading timestamp offset.
+     drops leading and trailing delay rows and subtracts a leading timestamp offset. When
+     dropping a timestamped lead makes every timestamp zero, ignored Delay extras are cleared
+     so the sequential fallback does not activate rows that were previously ignored by
+     timestamp mode.
    - helpers: `macro_total_ms(events)`, `is_key_down/up`, `human_trigger(TriggerData)`.
 3. **Views** render from `Workspace` and mutate it through `&mut self` methods
    (`select_profile`, `update_event`, `save_profile`, …) that keep invariants:
@@ -87,8 +90,10 @@ take is dropped without touching the profile.
 STOP and focus loss keep the take; CANCEL discards it. Window blur, in-window focus loss, a 2
 minute timeout, and a 256 key-transition cap also end the take. A 100 ms poll wake keeps elapsed
 time and the timeout advancing while the window is idle. Keys still held at take end receive
-release events in reverse press order; repeats are ignored and keys outside the embedded keymap
-are skipped and counted.
+release events in reverse press order; repeats are ignored, releases without a captured press
+are ignored (so keys held before clicking record cannot leave a lone release or replace the
+macro), and keys outside
+the embedded keymap are skipped and counted.
 
 `recorder.rs` converts a kept take into the existing sequential shape: key events with `type:4`
 delay rows between them, zero timestamps, and no leading or trailing dead air. Times use Rune's

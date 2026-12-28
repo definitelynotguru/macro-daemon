@@ -3,8 +3,8 @@ use std::time::{Duration, Instant};
 
 use macro_daemon::config::{EventType, MacroEvent, ProfileFile};
 use macro_studio::editor::{select_opening, view};
-use macro_studio::recorder::{Capture, MAX_RECORD_MS, RecordTarget};
-use macro_studio::schema::{can_trim_events, trim_events};
+use macro_studio::recorder::{Capture, MAX_RECORD_MS, PushOutcome, RecordTarget};
+use macro_studio::schema::{can_trim_events, effective_gap_ms, trim_events};
 use macro_studio::workspace::{Status, Workspace};
 use rune::{Env, Key, KeyEvent, Mods, PhysicalInput, PhysicalKeyCode, Runtime, Tx};
 
@@ -532,6 +532,42 @@ fn recorded_take_respects_stale_save_conflict_and_overwrite() {
 }
 
 #[test]
+fn stray_release_without_a_captured_press_is_ignored() {
+    let (_tmp, dir) = fixture(SEQ_EVENTS);
+    let original = load_workspace(&dir).selected().unwrap().events.clone();
+    let mut rt = runtime_for(&dir);
+    click(&mut rt, "record");
+    send_key(&mut rt, PhysicalKeyCode::KeyE, false, 0.15);
+    let active = rt.state.recording.as_ref().expect("recording stays active");
+    assert_eq!(active.capture.key_count(), 0);
+    assert!(
+        status_text(&rt).contains("E release ignored (press was not captured)"),
+        "{}",
+        status_text(&rt)
+    );
+    click(&mut rt, "stop-recording");
+    assert_eq!(status_text(&rt), "nothing captured");
+    assert_eq!(rt.state.selected().unwrap().events, original);
+    assert!(!rt.state.dirty());
+
+    rt.frame(0.5);
+    click(&mut rt, "record");
+    send_key(&mut rt, PhysicalKeyCode::KeyE, true, 0.0);
+    send_key(&mut rt, PhysicalKeyCode::KeyF, false, 0.05);
+    assert_eq!(rt.state.recording.as_ref().unwrap().capture.key_count(), 1);
+    send_key(&mut rt, PhysicalKeyCode::KeyE, false, 0.2);
+    click(&mut rt, "stop-recording");
+    assert_eq!(
+        rt.state.selected().unwrap().events,
+        vec![
+            MacroEvent::key(8, true),
+            MacroEvent::delay(250),
+            MacroEvent::key(8, false),
+        ]
+    );
+}
+
+#[test]
 fn physical_keys_outside_recording_are_not_captured() {
     let (_tmp, dir) = fixture(SEQ_EVENTS);
     let original = load_workspace(&dir).selected().unwrap().events.clone();
@@ -803,6 +839,44 @@ fn trim_removes_leading_timestamp_offset() {
 }
 
 #[test]
+fn trim_timestamped_mixed_timing_does_not_enable_ignored_delay() {
+    let events = r#"
+        { "type": 2, "page": 1, "code": 8, "extraData": 1, "timestamp": 100 },
+        { "type": 4, "page": 0, "code": 0, "extraData": 400, "timestamp": 100 },
+        { "type": 2, "page": 1, "code": 8, "extraData": 0, "timestamp": 100 }
+    "#;
+    let (_tmp, dir) = fixture(events);
+    let mut rt = runtime_for(&dir);
+    assert_eq!(
+        effective_gap_ms(&rt.state.selected().unwrap().events, 2),
+        Some(0)
+    );
+    click(&mut rt, "start");
+    assert!(
+        status_text(&rt).contains("2 injected, 100 planned ms"),
+        "{}",
+        status_text(&rt)
+    );
+    click(&mut rt, "trim");
+    assert_eq!(status_text(&rt), "trimmed boundary delays");
+    let events = rt.state.selected().unwrap().events.clone();
+    assert!(events.iter().all(|event| event.timestamp == 0));
+    assert_eq!(events[1].event_type, EventType::Delay);
+    assert_eq!(
+        events[1].extra_data, 0,
+        "falling back to sequential timing must not activate ignored delay rows"
+    );
+    assert_eq!(effective_gap_ms(&events, 2), Some(0));
+    assert!(rt.state.dirty());
+    click(&mut rt, "start");
+    assert!(
+        status_text(&rt).contains("2 injected, 0 planned ms"),
+        "{}",
+        status_text(&rt)
+    );
+}
+
+#[test]
 fn trim_helpers_only_touch_leading_and_trailing_dead_air() {
     let mut empty = Vec::new();
     assert!(!trim_events(&mut empty));
@@ -822,6 +896,21 @@ fn trim_helpers_only_touch_leading_and_trailing_dead_air() {
     assert!(!can_trim_events(&tight));
     assert!(!trim_events(&mut tight));
     assert_eq!(tight, copy);
+
+    let mut press = MacroEvent::key(8, true);
+    press.timestamp = 100;
+    let mut delay = MacroEvent::delay(400);
+    delay.timestamp = 100;
+    let mut release = MacroEvent::key(8, false);
+    release.timestamp = 100;
+    let mut mixed = vec![press, delay, release];
+    assert!(can_trim_events(&mixed));
+    assert!(trim_events(&mut mixed));
+    assert!(mixed.iter().all(|event| event.timestamp == 0));
+    assert_eq!(mixed[1].event_type, EventType::Delay);
+    assert_eq!(mixed[1].extra_data, 0);
+    assert_eq!(effective_gap_ms(&mixed, 2), Some(0));
+    assert!(!can_trim_events(&mixed));
 
     let mut first = MacroEvent::key(8, true);
     first.timestamp = 120;
@@ -913,6 +1002,8 @@ fn event_cap_stops_recording_without_leaving_keys_held() {
 fn capture_uses_arrival_time_and_drops_dead_air() {
     let origin = Instant::now();
     let mut live = Capture::new(0.0, Some(origin));
+    assert_eq!(live.push_key(9, false, 10), PushOutcome::Ignored);
+    assert_eq!(live.key_count(), 0);
     assert_eq!(
         live.sample_ms(99.0, Some(origin + Duration::from_millis(250))),
         250,

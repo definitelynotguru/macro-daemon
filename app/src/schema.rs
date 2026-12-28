@@ -249,6 +249,9 @@ pub fn trim_events(events: &mut Vec<MacroEvent>) -> bool {
                 for event in events.iter_mut() {
                     event.timestamp = event.timestamp.saturating_sub(lead);
                 }
+                if !events.iter().any(|event| event.timestamp > 0) {
+                    clear_delay_extras(events);
+                }
                 changed = true;
             }
         }

@@ -32,6 +32,7 @@ pub struct CapturedKey {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PushOutcome {
     Added,
+    Ignored,
     LimitReached,
 }
 
@@ -107,13 +108,19 @@ impl Capture {
     }
 
     pub fn push_key(&mut self, code: u16, pressed: bool, at_ms: u64) -> PushOutcome {
-        if self.events.len() >= MAX_RECORD_EVENTS {
+        if !pressed && !self.held.contains(&code) {
+            return PushOutcome::Ignored;
+        }
+        let new_hold = pressed && !self.held.contains(&code);
+        if pressed
+            && self.events.len() + self.held.len() + usize::from(new_hold) + 1 > MAX_RECORD_EVENTS
+        {
             return PushOutcome::LimitReached;
         }
         let at = at_ms.max(self.last_event_ms).min(u64::from(u32::MAX)) as u32;
         self.last_event_ms = u64::from(at);
         if pressed {
-            if !self.held.contains(&code) {
+            if new_hold {
                 self.held.push(code);
             }
         } else if let Some(position) = self.held.iter().rposition(|held| *held == code) {

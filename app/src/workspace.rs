@@ -1302,6 +1302,11 @@ impl Workspace {
                             plural(count)
                         ));
                     }
+                    PushOutcome::Ignored => {
+                        self.status = Status::Info(format!(
+                            "recording: {label} release ignored (press was not captured)"
+                        ));
+                    }
                     PushOutcome::LimitReached => {
                         self.finish_recording(tx, StopReason::EventLimit, elapsed, true);
                     }
