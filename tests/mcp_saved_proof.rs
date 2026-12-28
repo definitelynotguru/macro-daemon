@@ -450,6 +450,143 @@ fn saved_proof_accepts_timestamps_and_rejects_unsupported_shapes() {
 }
 
 #[test]
+fn saved_proof_measures_consumer_key_and_rejects_unmapped_usage() {
+    let dir = tempfile::tempdir().unwrap();
+    let consumer_event = |pressed: bool| {
+        json!({
+            "type": 2,
+            "page": 12,
+            "code": 205,
+            "extraData": if pressed { 1 } else { 0 },
+            "timestamp": 0
+        })
+    };
+    let profile = json!({
+        "version": 1,
+        "profile": {"name": "consumer", "apps": []},
+        "macros": [
+            {"id": "m-playpause", "name": "hold playpause", "events": [
+                consumer_event(true), delay_event(30), consumer_event(false)
+            ]},
+            {"id": "m-unmapped", "name": "unmapped consumer", "events": [
+                {"type": 2, "page": 12, "code": 4095, "extraData": 1, "timestamp": 0},
+                delay_event(30),
+                {"type": 2, "page": 12, "code": 4095, "extraData": 0, "timestamp": 0}
+            ]}
+        ],
+        "bindings": [
+            binding("b-playpause", "m-playpause", 62, 0),
+            binding("b-unmapped", "m-unmapped", 63, 0)
+        ]
+    });
+    std::fs::write(
+        dir.path().join("consumer.json"),
+        format!("{}\n", serde_json::to_string_pretty(&profile).unwrap()),
+    )
+    .unwrap();
+    let mut rpc = Rpc::spawn();
+    let dir_text = dir.path().display().to_string();
+    let proof = rpc.tool_json(
+        "saved_hold_proof",
+        json!({
+            "profiles_dir": dir_text,
+            "profile": "consumer",
+            "macro_id": "m-playpause",
+            "iters": 1
+        }),
+    );
+    assert_eq!(proof["source"], "saved_profile");
+    assert_eq!(proof["hold_key"]["evdev_name"], "CONSUMER_0x00CD");
+    assert_eq!(proof["hold_key"]["page"], 12);
+    assert_eq!(proof["hold_key"]["hid_usage"], 205);
+    assert_eq!(proof["hold_key"]["evdev"], 164);
+    assert_eq!(proof["hold_ms_target"], 30);
+    assert_eq!(proof["within_10ms"], true, "{proof}");
+    assert_eq!(proof["stored_events"], profile["macros"][0]["events"]);
+
+    let rejected = rpc.call(
+        "saved_hold_proof",
+        json!({
+            "profiles_dir": dir_text,
+            "profile": "consumer",
+            "macro_id": "m-unmapped",
+            "iters": 1
+        }),
+    );
+    assert_eq!(rejected["isError"], true, "{rejected}");
+    assert!(
+        rejected["text"]
+            .as_str()
+            .unwrap()
+            .contains("unmapped consumer usage"),
+        "{rejected}"
+    );
+}
+
+#[test]
+fn saved_proof_checks_every_binding_and_selects_the_first_play_once_binding() {
+    let dir = tempfile::tempdir().unwrap();
+    let hold_events = || {
+        json!([
+            key_event(5, true, 0),
+            delay_event(20),
+            key_event(5, false, 0)
+        ])
+    };
+    let profile = json!({
+        "version": 1,
+        "profile": {"name": "multi", "apps": []},
+        "macros": [
+            {"id": "m-mixed", "name": "mixed bindings", "events": hold_events()},
+            {"id": "m-double", "name": "double bindings", "events": hold_events()}
+        ],
+        "bindings": [
+            binding("b-once", "m-mixed", 62, 0),
+            binding("b-repeat", "m-mixed", 63, 1),
+            binding("b-first", "m-double", 64, 0),
+            binding("b-second", "m-double", 65, 0)
+        ]
+    });
+    std::fs::write(
+        dir.path().join("multi.json"),
+        format!("{}\n", serde_json::to_string_pretty(&profile).unwrap()),
+    )
+    .unwrap();
+    let mut rpc = Rpc::spawn();
+    let dir_text = dir.path().display().to_string();
+    let rejected = rpc.call(
+        "saved_hold_proof",
+        json!({
+            "profiles_dir": dir_text,
+            "profile": "multi",
+            "macro_id": "m-mixed",
+            "iters": 1
+        }),
+    );
+    assert_eq!(rejected["isError"], true, "{rejected}");
+    assert!(
+        rejected["text"]
+            .as_str()
+            .unwrap()
+            .contains("playback `repeatNTimes`"),
+        "{rejected}"
+    );
+    let proof = rpc.tool_json(
+        "saved_hold_proof",
+        json!({
+            "profiles_dir": dir_text,
+            "profile": "multi",
+            "macro_id": "m-double",
+            "iters": 1
+        }),
+    );
+    assert_eq!(proof["binding_id"], "b-first");
+    assert_eq!(proof["hold_key"]["evdev_name"], "KEY_B");
+    assert_eq!(proof["hold_ms_target"], 20);
+    assert_eq!(proof["within_10ms"], true, "{proof}");
+}
+
+#[test]
 fn saved_proof_rejects_duplicate_profile_names_without_writing() {
     let dir = tempfile::tempdir().unwrap();
     for (file, macro_id) in [("a.json", "m-a"), ("b.json", "m-b")] {
