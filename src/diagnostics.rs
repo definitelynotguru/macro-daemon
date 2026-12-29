@@ -254,6 +254,8 @@ pub struct EngineObservation {
     pub playback: String,
     pub planned_ms: u64,
     pub elapsed_ms: f64,
+    /// Wall-clock time from run start to the first cleanup release, when one was emitted.
+    pub cleanup_release_ms: Option<f64>,
     pub iterations: u32,
     pub injected: u32,
     pub skipped: u32,
@@ -402,6 +404,7 @@ struct ActiveRunState {
     iteration_started: Instant,
     injected_live: u32,
     stopping: bool,
+    cleanup_release_ms: Option<f64>,
     sequence: usize,
     events_total: u64,
     holds_total: u64,
@@ -605,6 +608,7 @@ impl RunMonitor {
                 iteration_started: now,
                 injected_live: 0,
                 stopping: false,
+                cleanup_release_ms: None,
                 sequence: 0,
                 events_total: 0,
                 holds_total: 0,
@@ -620,6 +624,7 @@ impl RunMonitor {
         RunTracker {
             monitor: self.clone(),
             run_id,
+            started: now,
         }
     }
 
@@ -733,11 +738,16 @@ impl RunMonitor {
 pub struct RunTracker {
     monitor: RunMonitor,
     run_id: u64,
+    started: Instant,
 }
 
 impl RunTracker {
     pub fn run_id(&self) -> u64 {
         self.run_id
+    }
+
+    pub fn started_at(&self) -> Instant {
+        self.started
     }
 
     pub fn begin_iteration(&self, iteration: u32) {
@@ -804,6 +814,11 @@ impl RunTracker {
                 .is_some_and(|(input, pressed)| !pressed && failed_holds.contains(&input));
         if stale_failed_cleanup {
             return;
+        }
+        if plan_index.is_none() && run.cleanup_release_ms.is_none() {
+            run.cleanup_release_ms = Some(round3(
+                at.saturating_duration_since(run.started).as_secs_f64() * 1000.0,
+            ));
         }
         let observed_ms = round3(
             at.saturating_duration_since(run.iteration_started)
@@ -905,6 +920,7 @@ impl RunTracker {
             playback: run.meta.playback.to_string(),
             planned_ms: run.meta.planned_ms,
             elapsed_ms: round3(now.saturating_duration_since(run.started).as_secs_f64() * 1000.0),
+            cleanup_release_ms: run.cleanup_release_ms,
             iterations: finish.iterations,
             injected: finish.injected,
             skipped: finish.skipped,

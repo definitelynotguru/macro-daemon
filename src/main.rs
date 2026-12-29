@@ -535,6 +535,7 @@ fn trace_macro_inner(
             playback: opts.playback_type,
             planned_ms: plan.total_ms,
         });
+        let started = tracker.started_at();
         let cancel = CancelToken::new();
         let cancel_requested_at = Arc::new(Mutex::new(None::<Instant>));
         if let Some(ms) = cancel_after_ms {
@@ -553,27 +554,29 @@ fn trace_macro_inner(
         let mut runner = Runner::new(&mut mock, &keymap, &mut wait)
             .with_monitor(tracker)
             .with_cancel(cancel);
-        let started = Instant::now();
         runner
             .execute(&mac.events, &opts, &mut gate)
             .with_context(|| format!("observed engine execution failed for `{macro_id}`"))?;
-        let requested = {
+        let observation = runner.last_observation().cloned();
+        cancel_requested_ms = if observation.as_ref().is_some_and(|obs| obs.cancelled) {
             let slot = cancel_requested_at
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             slot.map(|at| round3(at.saturating_duration_since(started).as_secs_f64() * 1000.0))
+        } else {
+            None
         };
-        cancel_requested_ms = requested;
-        runner.last_observation().cloned()
+        observation
     } else {
         None
     };
-    let cleanup_latency_ms = match (cancel_requested_ms, engine_observation.as_ref()) {
-        (Some(requested), Some(observation)) => observation
-            .events
-            .iter()
-            .find(|event| event.plan_index.is_none())
-            .map(|event| round3((event.observed_ms - requested).max(0.0))),
+    let cleanup_latency_ms = match (
+        cancel_requested_ms,
+        engine_observation
+            .as_ref()
+            .and_then(|observation| observation.cleanup_release_ms),
+    ) {
+        (Some(requested), Some(cleanup)) => Some(round3((cleanup - requested).max(0.0))),
         _ => None,
     };
 

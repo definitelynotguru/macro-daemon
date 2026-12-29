@@ -9,6 +9,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -20,6 +21,7 @@ PROFILE_NAME = "empty"
 TOLERANCE_MS = 10.0
 KEY_E = 18
 HID_E = 8
+OUT_MARKER = ".editor-to-playback-out"
 
 
 class CheckFailure(Exception):
@@ -29,6 +31,14 @@ class CheckFailure(Exception):
 def require(condition, message):
     if not condition:
         raise CheckFailure(message)
+
+
+def is_within(path, root):
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
 
 
 def run_cmd(cmd, *, env=None, timeout=120):
@@ -445,20 +455,26 @@ def stage_stop_mid_playback(out, args, macro_id):
     require(events[1]["plan_index"] is None and events[1]["planned_offset_ms"] is None, events[1])
     require(events[1]["action"] == {"kind": "key", "evdev": KEY_E, "pressed": False}, events[1])
     cleanup_ms = events[1]["observed_ms"]
+    cleanup_run_ms = engine["cleanup_release_ms"]
+    require(isinstance(cleanup_run_ms, (int, float)), f"run-relative cleanup release missing: {engine}")
     require(
         cleanup_ms < (cancel_ms + 250) / 2,
         f"cleanup release at +{cleanup_ms} ms did not stop the 250 ms hold after a {cancel_ms} ms request",
     )
     require(
-        abs((cleanup_ms - requested_ms) - latency_ms) <= 0.05,
-        f"cleanup latency field {latency_ms} does not match observed {cleanup_ms} - requested {requested_ms}",
+        cleanup_run_ms < (cancel_ms + 250) / 2,
+        f"run-relative cleanup release at +{cleanup_run_ms} ms did not stop the hold after a {cancel_ms} ms request",
+    )
+    require(
+        abs((cleanup_run_ms - requested_ms) - latency_ms) <= 0.01,
+        f"cleanup latency field {latency_ms} does not match run-relative {cleanup_run_ms} - requested {requested_ms}",
     )
     require(not any(event["action"].get("pressed") for event in events[1:]), "new press after stop")
     require(engine["holds_total"] == 1, engine)
     hold = engine["holds"][0]
     require(hold["input"] == {"kind": "key", "evdev": KEY_E}, hold)
     require(hold["planned_hold_ms"] is None, hold)
-    require(hold["duration_ms"] < 200.0, hold)
+    require(hold["duration_ms"] < (cancel_ms + 250) / 2, hold)
     require(parsed["receiver"]["status"] == "unavailable", parsed)
     require(parsed["receiver_pass"] is None, parsed)
     return {
@@ -466,6 +482,7 @@ def stage_stop_mid_playback(out, args, macro_id):
         "cancel_after_ms": cancel_ms,
         "cancel_requested_ms": requested_ms,
         "cleanup_release_observed_ms": cleanup_ms,
+        "cleanup_release_ms": cleanup_run_ms,
         "cleanup_latency_ms": latency_ms,
         "observed_hold_ms": hold["duration_ms"],
         "elapsed_ms": engine["elapsed_ms"],
@@ -758,34 +775,51 @@ def parse_args():
 def main():
     args = parse_args()
     out = Path(args.out).resolve()
-    require(out != REPO and out != Path("/") and out != Path.home(), f"refusing unsafe --out path: {out}")
-    for path in (
-        out / "profiles",
-        out / "mcp-profiles",
-        out / "trees",
-        out / "snaps",
-        out / "logs",
-    ):
-        reset_dir(path)
-    remove_file(out / "summary.json")
-    (args.daemon, args.mcp, args.studio) = Path(args.daemon), Path(args.mcp), Path(args.studio)
-    args.browser_example = Path(args.browser_example)
-    for binary, hint in (
-        (args.studio, "cargo build --workspace --locked"),
-        (args.daemon, "cargo build --workspace --locked"),
-        (args.mcp, "cargo build --workspace --locked"),
-    ):
-        require(binary.is_file(), f"missing binary {binary}; run: {hint}")
-    if args.browser:
-        require(
-            args.browser_example.is_file(),
-            f"missing browser example {args.browser_example}; run: cargo build -p macro-e2e --release --example browser_hold --locked",
-        )
-    require(args.browser_holds >= 1, "--browser-holds must be at least 1")
-    require(args.stop_after_ms > 0 and args.stop_after_ms < 240, "--stop-after-ms must be from 1 to 239")
-
     summary = {"ok": True, "out": str(out), "git_head": git_head(REPO)}
+    prepared = False
     try:
+        target_root = (REPO / "target").resolve()
+        temp_root = Path(tempfile.gettempdir()).resolve()
+        require(
+            any(is_within(out, root) and out != root for root in (target_root, temp_root)),
+            f"--out must be a directory under {target_root} or {temp_root}: {out}",
+        )
+        if out.exists():
+            require(out.is_dir(), f"--out exists and is not a directory: {out}")
+            require(
+                (out / OUT_MARKER).is_file(),
+                f"refusing to reuse existing directory without {OUT_MARKER}: {out}",
+            )
+            prepared = True
+        (args.daemon, args.mcp, args.studio) = Path(args.daemon), Path(args.mcp), Path(args.studio)
+        args.browser_example = Path(args.browser_example)
+        for binary, hint in (
+            (args.studio, "cargo build --workspace --locked"),
+            (args.daemon, "cargo build --workspace --locked"),
+            (args.mcp, "cargo build --workspace --locked"),
+        ):
+            require(binary.is_file(), f"missing binary {binary}; run: {hint}")
+        if args.browser:
+            require(
+                args.browser_example.is_file(),
+                f"missing browser example {args.browser_example}; run: cargo build -p macro-e2e --release --example browser_hold --locked",
+            )
+        require(args.browser_holds >= 1, "--browser-holds must be at least 1")
+        require(args.stop_after_ms > 0 and args.stop_after_ms < 240, "--stop-after-ms must be from 1 to 239")
+        if not out.exists():
+            out.mkdir(parents=True, exist_ok=False)
+            (out / OUT_MARKER).write_text("editor-to-playback scenario output\n")
+            prepared = True
+        for path in (
+            out / "profiles",
+            out / "mcp-profiles",
+            out / "trees",
+            out / "snaps",
+            out / "logs",
+        ):
+            reset_dir(path)
+        remove_file(out / "summary.json")
+
         create = stage_rune_create(out, args)
         summary["rune_create_400ms"] = create
         print(f"ok: Rune created Numpad 4 -> E 400 ms and saved {create['macro_id']}")
@@ -813,7 +847,7 @@ def main():
         summary["stop_mid_playback"] = stop
         print(
             f"ok: stop requested at +{stop['cancel_requested_ms']:.3f} ms released KEY_E at "
-            f"+{stop['cleanup_release_observed_ms']:.3f} ms (latency {stop['cleanup_latency_ms']:.3f} ms); "
+            f"+{stop['cleanup_release_ms']:.3f} ms (latency {stop['cleanup_latency_ms']:.3f} ms); "
             "no new press; held_at_end empty"
         )
 
@@ -842,10 +876,11 @@ def main():
     except Exception as error:
         summary["ok"] = False
         summary["error"] = str(error)
-        try:
-            (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
-        except OSError:
-            pass
+        if prepared:
+            try:
+                (out / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
+            except OSError:
+                pass
         print(f"FAIL: {error}", file=sys.stderr)
         return 1
     return 0

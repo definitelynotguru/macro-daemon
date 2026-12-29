@@ -33,7 +33,7 @@ cargo build -p macro-e2e --release --example browser_hold --locked
 python3 scripts/editor-to-playback.py --out target/editor-to-playback --browser
 ```
 
-Each run replaces the scenario output directories under `--out`. The script does not modify repository files. Pass `--studio`, `--daemon`, `--mcp`, or `--browser-example` to use other binaries, and `--stop-after-ms` to change the stop request time for the 250 ms hold.
+The scenario writes only under the repository's `target/` directory or the system temp directory. It creates a new `--out` directory, or reuses an existing one that contains its `.editor-to-playback-out` marker; it refuses other paths before replacing anything. It validates binaries and arguments before touching the output directory. Each run replaces the profiles, logs, trees, snaps, and summary under `--out`. The script does not modify repository files. Pass `--studio`, `--daemon`, `--mcp`, or `--browser-example` to use other binaries, and `--stop-after-ms` (1 to 239) to change the stop request time for the 250 ms hold. Timings quoted in this guide come from one recorded run; reruns vary with scheduler jitter and timer wake latency, and `summary.json` records each run.
 
 The scenario uses three files in `scripts/editor-to-playback/`: `empty-profile.json` is a blank profile, `create-400ms.json` drives the Rune controls that author and save the 400 ms hold, and `reopen-edit-250ms.json` drives the reopened editor to change the delay to 250 ms and save.
 
@@ -100,7 +100,7 @@ Add `--cancel-after-ms 100` to the executed trace:
 target/debug/macro-daemon --profiles /tmp/editor-proof/profiles --trace "empty:$id" --execute --cancel-after-ms 100
 ```
 
-The stop request uses the same `CancelToken` as daemon disable, reload, profile switch, and shutdown. The timer thread runs `CancelToken::cancel` on its own schedule, so the observed request time can include timer wake jitter. JSON reports `cancel_requested_ms` and `cleanup_latency_ms` (cleanup release time minus request time) separately. In the recorded run the engine pressed KEY_E at +0.002 ms, released it in a cleanup release at +100.230 ms, observed the stop request at +100.176 ms with 0.054 ms cleanup latency, and finished with:
+The stop request uses the same `CancelToken` as daemon disable, reload, profile switch, and shutdown. The timer thread runs `CancelToken::cancel` on its own schedule, so the observed request time can include timer wake jitter. JSON reports both clocks separately: `cancel_requested_ms` and engine `cleanup_release_ms` are measured from run start, matching the engine's `elapsed_ms`, while each event's `observed_ms` is measured from its iteration start. `cleanup_latency_ms` is `cleanup_release_ms` minus `cancel_requested_ms`, so a stop that lands in a later repeat iteration still reports the release response rather than that iteration's clock. In the recorded run the engine pressed KEY_E at +0.002 ms, released it in a cleanup release at +100.230 ms, observed the stop request at +100.176 ms with 0.054 ms cleanup latency, and finished with:
 
 ```text
   hold KEY_E (18): observed 100.228 ms
@@ -108,7 +108,7 @@ The stop request uses the same `CancelToken` as daemon disable, reload, profile 
   held keys at completion: none
 ```
 
-`injected` counts only plan events, so it is 1 for this stopped hold. The JSON output has `cancel_after_ms: 100`, two observed events (the press and one cleanup release), and `held_at_end: []`. The cleanup release is not a new press. The hold record has `planned_hold_ms: null` because the planned release never ran. If a macro finishes before the requested stop time, the run completes normally.
+`injected` counts only plan events, so it is 1 for this stopped hold. The JSON output has `cancel_after_ms: 100`, two observed events (the press and one cleanup release), and `held_at_end: []`. The cleanup release is not a new press. The hold record has `planned_hold_ms: null` because the planned release never ran. If a macro finishes before the requested stop time, the run completes normally; a timer that fires after completion does not mark the run cancelled or report a cleanup latency.
 
 Rune **START** has no stop control because it is a simulated preview with `FakeWait`; the stop check runs on the daemon engine path that real playback uses.
 

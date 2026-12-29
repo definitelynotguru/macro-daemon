@@ -426,6 +426,11 @@ fn clear_held_models_stop_barrier_and_cancel_records_cleanup_release() {
             pressed: false
         }
     );
+    let cleanup_release_ms = observation
+        .cleanup_release_ms
+        .expect("cleanup release time from run start");
+    assert!(cleanup_release_ms >= 0.0);
+    assert!(cleanup_release_ms <= observation.elapsed_ms);
     assert_eq!(key_events(&injector.events), vec![(18, true), (18, false)]);
 }
 
@@ -475,6 +480,7 @@ fn bounded_retention_preserves_totals_and_caps_histories() {
         .expect("finished observation");
     assert_eq!(observation.events_total, expected_events);
     assert_eq!(observation.holds_total, expected_holds);
+    assert_eq!(observation.cleanup_release_ms, None);
     assert_eq!(observation.events.len(), MAX_RETAINED_EVENTS);
     assert_eq!(observation.holds.len(), MAX_RETAINED_HOLDS);
     assert_eq!(observation.events.first().unwrap().sequence, 0);

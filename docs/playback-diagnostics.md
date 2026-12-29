@@ -94,8 +94,10 @@ Use `--json` with `--trace` to print one object. A plan object has
 `"ok":true`, `"source":"plan"`, `"engine":null`, and `"injector":null`. An
 execution object has `"ok":true`, `"source":"observed_engine"`, and an `engine`
 object with `boundary`, `events`, `events_total`, `holds`, `holds_total`,
-`elapsed_ms`, `iterations`, `injected`, `skipped`, `cancelled`, `held_at_end`,
-and `source`. Both carry `"receiver":{"status":"unavailable",...}` and
+`elapsed_ms`, `cleanup_release_ms`, `iterations`, `injected`, `skipped`,
+`cancelled`, `held_at_end`, and `source`. `cleanup_release_ms` is the first
+cleanup release time measured from run start, or null when no cleanup release
+was emitted. Both carry `"receiver":{"status":"unavailable",...}` and
 `"receiver_pass":null`. A validation or execution error with `--json` prints
 one `{"ok":false,"error":"..."}` object on stdout and exits nonzero. In JSON
 mode, engine warnings go to stderr, so stdout stays one JSON object.
@@ -126,13 +128,18 @@ observed engine (wall clock at Injector call boundary; MockInjector, not /dev/ui
 ```
 
 The JSON object carries `"cancel_after_ms":100`, the observed time of the stop
-request (`"cancel_requested_ms"`), `"cleanup_latency_ms"` (cleanup release time
-minus stop request time), and the same engine observation. The stop request
-runs on a timer thread, so `cancel_requested_ms` includes timer wake jitter;
-`cleanup_latency_ms` is the release response after `cancel()` runs. If the macro
-finishes before the timer fires, the run completes normally with `cancelled`
-false. A cleanup release has `"plan_index":null` and `"planned_offset_ms":null`;
-its completed hold has `"planned_hold_ms":null`. `injected` counts only plan
+request (`"cancel_requested_ms"`), `"cleanup_latency_ms"`, and the same engine
+observation. `cancel_requested_ms` and the engine's `cleanup_release_ms` are
+both measured from run start; `cleanup_latency_ms` is `cleanup_release_ms` minus
+`cancel_requested_ms`. Event `observed_ms` values are measured from the start of
+their iteration, so use the run-relative fields when a stop lands in a later
+repeat iteration. The stop request runs on a timer thread, so
+`cancel_requested_ms` includes timer wake jitter; `cleanup_latency_ms` is the
+release response after `cancel()` runs. If the macro finishes before the timer
+fires, the run completes normally with `cancelled` false; a timer that fires
+after completion does not set `cancel_requested_ms` or `cleanup_latency_ms`. A
+cleanup release has `"plan_index":null` and `"planned_offset_ms":null`; its
+completed hold has `"planned_hold_ms":null`. `injected` counts only plan
 events, so it is 1 for a hold stopped before its release. The run emits no new
 press after the stop and `held_at_end` is empty when every cleanup release
 succeeds.
