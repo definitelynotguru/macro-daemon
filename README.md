@@ -30,6 +30,12 @@ The center holds the trigger button, the event toolbar, and one strip of chips. 
 
 To build the Numpad 4 to E 400 ms hold without editing JSON, start with **+ NEW**: set the trigger to **Keypad 4**, **+ PRESS** E, **+ DELAY**, click the delay chip and enter `400`, **+ RELEASE** E, **START**, then **SAVE**. Reopen the profile and **START** reports `2 injected, 400 planned ms`. That readout is labeled a simulated preview: it runs through `MockInjector` and `FakeWait`, so it carries no engine or receiver timing. A zero-gap press and release works the same way: select the press and use **+ DELAY** to open a gap between press and release, even after a timestamp-only hold collapses to zero.
 
+![The saved Numpad 4 to E 400 ms hold in Macro Editor, with the trigger reading Trigger: Keypad 4 (press), chips E press, 400 ms delay, E release, and the status line reading simulated preview of new-macro: 2 injected, 400 planned ms (MockInjector + FakeWait; engine and receiver timing not observed).](app/screenshots/editor-to-playback-400.png)
+
+![The reopened hold after editing its delay chip to 250 ms, with the status line reading simulated preview of new-macro: 2 injected, 250 planned ms (MockInjector + FakeWait; engine and receiver timing not observed).](app/screenshots/editor-to-playback-250.png)
+
+The scripted walkthrough in [docs/editor-to-playback.md](docs/editor-to-playback.md) reproduces these captures, validates and traces the saved profile, stops playback mid-hold, checks the stdio MCP hold, and optionally runs the Chromium receiver example.
+
 ### Find a macro
 
 The search field at the top of the rail filters the macro list by macro name, profile name, or profile file name, with or without the `.json` extension, ignoring case. Multiple words must all appear in the same field: `wheel burst` finds `wheel-burst`, `default` lists the `default` profile's macros, and for a profile named Design Suite, `design suite` lists only that profile's macros. The header shows the visible count, for example `3 of 300`.
@@ -116,15 +122,15 @@ The opt-in browser receiver example ([docs/browser-hold-example.md](docs/browser
 - **Per-app profiles.** Profile selection follows the focused window's executable path, never a window title. Focus comes from `hyprctl`, `swaymsg`, `xdotool`, or `xprop`, tried in that order. Exact path rules outrank basename rules; ties break by profile name, then rule order. `--explain-app PATH` prints the winning rule and every lower-ranked match.
 - **Hot-reload.** `SIGHUP` re-reads `daemon.json` and the profiles directory atomically, then re-evaluates the focused app without waiting for a focus change. Live fields are `profiles_dir`, `default_profile`, `jitter_ms`, `toggle_hotkey`, `focus_poll_ms`, and `debounce_ms`; changing `focus_poll_ms` wakes the focus watcher immediately. `devices` and `grab` are restart-only; the reload log names them when they differ. Any read, parse, semantic, or duplicate-name error logs and keeps the previous working config, profiles, hotkey, and selection. The daemon does not exit on a bad edit. CLI `--profiles` and `-d` overrides persist across reload. If startup read the implicit `./daemon.json`, removing it or leaving it dangling makes reload fail and retain the running settings.
 - **Prompt stop.** Disabling the daemon, a `SIGHUP` reload, a profile switch, and shutdown cancel every active run, including `playOnce` and `repeatNTimes`, during waits. Held keys release in reverse order, stopped runs emit no new presses, and releasing a held trigger stops a while-pressed loop, while toggle loops finish the current pass before the gate closes. An unmatched press at normal completion remains an intentional hold. In the library, `Runner::with_cancel(CancelToken)` is the stop signal, separate from the loop gate, and `RunStats::cancelled` reports a stop.
-- **Playback diagnostics.** Each timing value names its source: authored `plan`, `simulated_preview` from editor START, `observed_engine` at the injector call boundary, and `observed_receiver` from a receiver's own clock. Engine and receiver values stay separate, and a missing receiver reports `unavailable` with a null verdict instead of a pass. `--trace --execute` adds observed engine timestamps to the plan, `--status-file` tracks live active runs and held keys with ownership, and the daemon log carries observed milliseconds, holds, and held keys. The stop barrier clears released held entries and keeps failed releases visible; a bounded background writer updates the status file without blocking injection. Observations retain up to 512 events and 512 holds with exact totals. No device-level timing is claimed on this machine.
+- **Playback diagnostics.** Each timing value names its source: authored `plan`, `simulated_preview` from editor START, `observed_engine` at the injector call boundary, and `observed_receiver` from a receiver's own clock. Engine and receiver values stay separate, and a missing receiver reports `unavailable` with a null verdict instead of a pass. `--trace --execute` adds observed engine timestamps to the plan, `--trace --execute --cancel-after-ms MS` requests a stop during the run and reports the cleanup release, `--status-file` tracks live active runs and held keys with ownership, and the daemon log carries observed milliseconds, holds, and held keys. The stop barrier clears released held entries and keeps failed releases visible; a bounded background writer updates the status file without blocking injection. Observations retain up to 512 events and 512 holds with exact totals. No device-level timing is claimed on this machine.
 - **Self-exclusion.** The daemon's own virtual device is excluded from trigger discovery, so a macro that emits its own trigger key cannot retrigger itself.
-- **Tested without hardware.** 258 tests in the daemon package, including `macro-mcp`, run with no root and no input devices, so CI runs the suite anywhere. `cargo test --workspace` runs all 420.
+- **Tested without hardware.** The daemon package tests, including `macro-mcp`, run with no root and no input devices, so CI runs the suite anywhere. Run `cargo test --workspace --locked` for all workspace tests.
 
 ## Build and install
 
 ```bash
 cargo build --release          # target/release/macro-daemon, macro-mcp, and macro-studio
-cargo test                     # 258 daemon-package tests, including macro-mcp, no root, no devices
+cargo test --workspace --locked  # daemon, harness, and studio tests; no root, no devices
 ```
 
 Rust 1.99 or newer for the workspace (`macro-e2e` sets `rust-version = "1.99"`). Building on Linux needs `libudev-dev`, `libxkbcommon-dev`, and `pkg-config`. Daemon dependencies are `evdev`, `uinput`, `serde`, `serde_json`, `clap`, `anyhow`, `tracing`, `tracing-subscriber`, and `signal-hook`. The `macro-studio` app adds Rune. A windowed run on Linux needs `libxkbcommon-x11-0`. A headless `--snap` run needs a Vulkan driver. On a machine with no GPU, install `mesa-vulkan-drivers` and point `VK_ICD_FILENAMES` at lavapipe. No network calls at run time. The Rune git pin is fetched at build time.
@@ -163,12 +169,13 @@ macro-daemon --validate            # parse configs, print bindings and both play
 macro-daemon --doctor              # config validity and device readiness, exits 1 if not runnable
 macro-daemon --trace default:m-f5x2   # timed plan of one macro, exits
 macro-daemon --trace default:m-f5x2 --execute   # opt-in observed engine timing, exits
+macro-daemon --trace default:m-f5x2 --execute --cancel-after-ms 100  # observed engine timing with a stop request mid-run
 macro-daemon --status-file /tmp/macro-status.json  # live active runs and held keys
 macro-daemon --explain-app /usr/bin/code  # winning profile, rule, and matches for a path
 macro-daemon --dry-run             # real triggers, logged injections, no /dev/uinput writes
 ```
 
-`--trace` prints the authored plan and labels it as not executed. Add `--execute` to play a `playOnce` or `repeatNTimes` macro with `RealWait` and `MockInjector` and print observed engine call-boundary timestamps, holds, and elapsed time beside the plan. `--json` with `--trace` prints one JSON object with separate `plan`, `engine`, and `receiver` fields; without a receiver, `receiver.status` is `unavailable` and `receiver_pass` is `null`. `--status-file PATH` tracks active runs and held keys and buttons in an atomically replaced JSON file through a bounded background writer; startup fails if the initial snapshot cannot be written, the stop barrier clears released entries, and failed releases stay visible. See [docs/playback-diagnostics.md](docs/playback-diagnostics.md) for the source layers, status shape, and receiver rules.
+`--trace` prints the authored plan and labels it as not executed. Add `--execute` to play a `playOnce` or `repeatNTimes` macro with `RealWait` and `MockInjector` and print observed engine call-boundary timestamps, holds, and elapsed time beside the plan. Add `--cancel-after-ms MS` to `--execute` to request a stop during the run. The run reports `cancelled true`, emits only cleanup releases, and lists held keys at completion. `--json` with `--trace` prints one JSON object with separate `plan`, `engine`, and `receiver` fields; without a receiver, `receiver.status` is `unavailable` and `receiver_pass` is `null`. `--status-file PATH` tracks active runs and held keys and buttons in an atomically replaced JSON file through a bounded background writer; startup fails if the initial snapshot cannot be written, the stop barrier clears released entries, and failed releases stay visible. See [docs/playback-diagnostics.md](docs/playback-diagnostics.md) for the source layers, status shape, and receiver rules, and [docs/editor-to-playback.md](docs/editor-to-playback.md) for the cross-surface walkthrough.
 
 `--init` creates a starter `daemon.json` and `profiles/default.json` in the current directory. The profile contains one `Keypad 4` binding (HID 92) that holds `E` for 400 ms, and `--trace default:m-hold-e` prints its plan. Pass `--config` and `--profiles` to write to other paths. Paths are relative to the current directory. The command validates the generated files through the same preflight as `--validate`. If either target exists, including a dangling symlink, or if a target directory path crosses a symlink, `--init` exits nonzero and leaves every path unchanged. It also refuses when the profiles directory is not a directory or when an existing profile would collide with the starter profile. `--init` never starts the daemon or touches input devices. After it, run `macro-daemon --validate` to inspect the generated setup, or pass `--config <path>` if the config is not `./daemon.json`.
 
@@ -379,7 +386,7 @@ Both are modelled by one `#[repr(u8)]` enum whose discriminants are the wire val
 
 ## Testing
 
-`cargo test` runs 258 tests in the daemon package, including `macro-mcp`, with no root and no devices. The regression suite pins bugs found by running the daemon, not by reading the spec.
+`cargo test --workspace --locked` runs the daemon package tests, including `macro-mcp`, plus the hold-timing harness and studio tests, with no root and no devices. The regression suite pins bugs found by running the daemon, not by reading the spec.
 
 - `readme_worked_example_binds_real_keys`. The README worked example parses and resolves through the keymap, so the F9 trigger is `KEY_F9` and not `KEY_SLASH`.
 - `hotkey_is_matched_in_hid_space_not_evdev_space`. The toggle hotkey resolves in HID usage space, like every other key reference.
@@ -392,7 +399,7 @@ Both are modelled by one `#[repr(u8)]` enum whose discriminants are the wire val
 - `chord_fires_in_both_key_orders_without_firing_the_single_key_binding`. Ctrl then V and V then Ctrl each fire the chord once, suppress the lone-key binding, and respect the inclusive window and release cancellation.
 - `tap_hold_boundaries_399_taps_and_400_or_401_holds`. A 400 ms threshold taps at 399 ms and holds at 400 or 401 ms, with repeated cycles leaving no held state; hold targets release on trigger release and on lifecycle reset.
 
-The harness package carries 21 more tests and the studio 141, including Rune-driven recording, focus-loss, trim, undo/redo, and macro search tests. `cargo test --workspace` runs all 420. The hold-timing command and this machine's table are in [Hold timing](#hold-timing).
+The workspace also includes the hold-timing harness and the studio tests, including Rune-driven recording, focus-loss, trim, undo/redo, and macro search tests. Run `cargo test --workspace --locked` for all of them. The hold-timing command and this machine's table are in [Hold timing](#hold-timing). The reproducible cross-surface scenario and its commands are in [docs/editor-to-playback.md](docs/editor-to-playback.md).
 
 ### Continuous integration
 

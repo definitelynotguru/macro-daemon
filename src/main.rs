@@ -107,6 +107,10 @@ struct Cli {
     #[arg(long)]
     execute: bool,
 
+    /// With --trace --execute, request a stop after this many milliseconds.
+    #[arg(long, value_name = "MS")]
+    cancel_after_ms: Option<u64>,
+
     /// With --trace, print one JSON object on stdout instead of text.
     #[arg(long)]
     json: bool,
@@ -173,7 +177,7 @@ fn main() -> Result<()> {
     }
 
     if let Some(spec) = cli.trace {
-        return trace_macro(&profiles, &spec, cli.execute, cli.json);
+        return trace_macro(&profiles, &spec, cli.execute, cli.json, cli.cancel_after_ms);
     }
 
     if cli.validate {
@@ -199,6 +203,9 @@ fn validate_cli_flags(cli: &Cli) -> Result<()> {
     }
     if cli.status_file.is_some() && cli.trace.is_some() {
         bail!("--status-file cannot be combined with --trace");
+    }
+    if cli.cancel_after_ms.is_some() && (cli.trace.is_none() || !cli.execute) {
+        bail!("--cancel-after-ms requires --trace PROFILE:MACRO --execute");
     }
     Ok(())
 }
@@ -442,8 +449,14 @@ fn status_label(ready: bool) -> &'static str {
 // Trace mode
 // ---------------------------------------------------------------------------
 
-fn trace_macro(profiles: &ProfileSet, spec: &str, execute: bool, json: bool) -> Result<()> {
-    let result = trace_macro_inner(profiles, spec, execute, json);
+fn trace_macro(
+    profiles: &ProfileSet,
+    spec: &str,
+    execute: bool,
+    json: bool,
+    cancel_after_ms: Option<u64>,
+) -> Result<()> {
+    let result = trace_macro_inner(profiles, spec, execute, json, cancel_after_ms);
     if json {
         if let Err(error) = &result {
             let report = serde_json::json!({
@@ -456,7 +469,13 @@ fn trace_macro(profiles: &ProfileSet, spec: &str, execute: bool, json: bool) -> 
     result
 }
 
-fn trace_macro_inner(profiles: &ProfileSet, spec: &str, execute: bool, json: bool) -> Result<()> {
+fn trace_macro_inner(
+    profiles: &ProfileSet,
+    spec: &str,
+    execute: bool,
+    json: bool,
+    cancel_after_ms: Option<u64>,
+) -> Result<()> {
     let (profile_name, macro_id) = spec
         .split_once(':')
         .context("--trace expects PROFILE:MACRO_ID")?;
@@ -504,6 +523,7 @@ fn trace_macro_inner(profiles: &ProfileSet, spec: &str, execute: bool, json: boo
         );
     }
 
+    let mut cancel_requested_ms = None;
     let engine_observation = if execute {
         let monitor = RunMonitor::new();
         let tracker = monitor.start_run(RunMeta {
@@ -515,16 +535,49 @@ fn trace_macro_inner(profiles: &ProfileSet, spec: &str, execute: bool, json: boo
             playback: opts.playback_type,
             planned_ms: plan.total_ms,
         });
+        let started = tracker.started_at();
+        let cancel = CancelToken::new();
+        let cancel_requested_at = Arc::new(Mutex::new(None::<Instant>));
+        if let Some(ms) = cancel_after_ms {
+            let token = cancel.clone();
+            let slot = Arc::clone(&cancel_requested_at);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(ms));
+                let at = Instant::now();
+                *slot.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(at);
+                token.cancel();
+            });
+        }
         let mut mock = MockInjector::new();
         let mut wait = RealWait;
         let mut gate = |_iteration: u32| false;
-        let mut runner = Runner::new(&mut mock, &keymap, &mut wait).with_monitor(tracker);
+        let mut runner = Runner::new(&mut mock, &keymap, &mut wait)
+            .with_monitor(tracker)
+            .with_cancel(cancel);
         runner
             .execute(&mac.events, &opts, &mut gate)
             .with_context(|| format!("observed engine execution failed for `{macro_id}`"))?;
-        runner.last_observation().cloned()
+        let observation = runner.last_observation().cloned();
+        cancel_requested_ms = if observation.as_ref().is_some_and(|obs| obs.cancelled) {
+            let slot = cancel_requested_at
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            slot.map(|at| round3(at.saturating_duration_since(started).as_secs_f64() * 1000.0))
+        } else {
+            None
+        };
+        observation
     } else {
         None
+    };
+    let cleanup_latency_ms = match (
+        cancel_requested_ms,
+        engine_observation
+            .as_ref()
+            .and_then(|observation| observation.cleanup_release_ms),
+    ) {
+        (Some(requested), Some(cleanup)) => Some(round3((cleanup - requested).max(0.0))),
+        _ => None,
     };
 
     if json {
@@ -535,6 +588,9 @@ fn trace_macro_inner(profiles: &ProfileSet, spec: &str, execute: bool, json: boo
             "macro_name": mac.name,
             "playback": opts.playback_type.to_string(),
             "source": if execute { "observed_engine" } else { "plan" },
+            "cancel_after_ms": cancel_after_ms,
+            "cancel_requested_ms": cancel_requested_ms,
+            "cleanup_latency_ms": cleanup_latency_ms,
             "plan": plan,
             "injector": if execute {
                 Some("mock (engine call boundary; not /dev/uinput)")
@@ -565,6 +621,9 @@ fn trace_macro_inner(profiles: &ProfileSet, spec: &str, execute: bool, json: boo
         println!(
             "measurement: plan + observed engine (wall clock at Injector call boundary; MockInjector, not /dev/uinput or a receiver)"
         );
+        if let Some(ms) = cancel_after_ms {
+            println!("stop request: +{ms}ms (cancels waits and releases held inputs)");
+        }
     } else {
         println!("measurement: plan only (authored offsets; not executed)");
     }
@@ -626,6 +685,12 @@ fn trace_macro_inner(profiles: &ProfileSet, spec: &str, execute: bool, json: boo
                 ev.observed_ms,
                 ev.action.describe(&keymap)
             );
+        }
+        if let Some(requested) = cancel_requested_ms {
+            println!("  stop request observed at +{requested:.3}ms");
+            if let Some(latency) = cleanup_latency_ms {
+                println!("  cleanup release latency {latency:.3}ms after stop request");
+            }
         }
         for hold in &obs.holds {
             let planned = hold
@@ -764,6 +829,10 @@ fn signed_tiny(v: u32) -> i32 {
         255 => -1,
         other => other as i32,
     }
+}
+
+fn round3(value: f64) -> f64 {
+    (value * 1000.0).round() / 1000.0
 }
 
 // ---------------------------------------------------------------------------

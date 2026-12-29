@@ -1,0 +1,20 @@
+[
+  {"t": 0.1, "type": "tap", "key": "new"},
+  {"t": 0.3, "type": "tap", "key": "save"},
+  {"t": 0.5, "type": "tap", "key": "trigger"},
+  {"t": 0.7, "type": "type", "text": "keypad 4", "every": 0.05},
+  {"t": 1.3, "type": "tap", "key": "key-option-92"},
+  {"t": 1.5, "type": "tap", "key": "add-press"},
+  {"t": 1.7, "type": "type", "text": "e", "every": 0.05},
+  {"t": 1.9, "type": "tap", "key": "key-option-8"},
+  {"t": 2.1, "type": "tap", "key": "add-delay"},
+  {"t": 2.3, "type": "tap", "key": "delay-1"},
+  {"t": 2.45, "type": "type", "text": "400", "every": 0.05},
+  {"t": 2.75, "type": "key", "name": "Enter"},
+  {"t": 2.95, "type": "tap", "key": "add-release"},
+  {"t": 3.15, "type": "type", "text": "e", "every": 0.05},
+  {"t": 3.35, "type": "tap", "key": "key-option-8"},
+  {"t": 3.55, "type": "tap", "key": "start"},
+  {"t": 3.75, "type": "tap", "key": "save"},
+  {"t": 3.95, "type": "tap", "key": "start"}
+]

@@ -19,6 +19,25 @@ fn profile_json() -> String {
                 ]
             },
             {
+                "id": "m-stop",
+                "name": "long-hold-e",
+                "events": [
+                    { "type": 2, "page": 1, "code": 8, "extraData": 1, "timestamp": 0 },
+                    { "type": 4, "page": 0, "code": 0, "extraData": 500, "timestamp": 0 },
+                    { "type": 2, "page": 1, "code": 8, "extraData": 0, "timestamp": 0 }
+                ]
+            },
+            {
+                "id": "m-tail",
+                "name": "tail-delay-e",
+                "events": [
+                    { "type": 2, "page": 1, "code": 8, "extraData": 1, "timestamp": 0 },
+                    { "type": 4, "page": 0, "code": 0, "extraData": 20, "timestamp": 0 },
+                    { "type": 2, "page": 1, "code": 8, "extraData": 0, "timestamp": 0 },
+                    { "type": 4, "page": 0, "code": 0, "extraData": 300, "timestamp": 0 }
+                ]
+            },
+            {
                 "id": "m-repeat",
                 "name": "repeat-a",
                 "events": [
@@ -52,6 +71,20 @@ fn profile_json() -> String {
                 "id": "b-hold",
                 "macro_id": "m-hold",
                 "trigger_data": { "hidCode": 92, "page": 1, "type": 2, "direction": 1 },
+                "playback_options_data": { "type": 0, "num_repeat": 1, "repeat_delay": 0 }
+            },
+            {
+                "type": "customAction",
+                "id": "b-stop",
+                "macro_id": "m-stop",
+                "trigger_data": { "hidCode": 96, "page": 1, "type": 2, "direction": 1 },
+                "playback_options_data": { "type": 0, "num_repeat": 1, "repeat_delay": 0 }
+            },
+            {
+                "type": "customAction",
+                "id": "b-tail",
+                "macro_id": "m-tail",
+                "trigger_data": { "hidCode": 97, "page": 1, "type": 2, "direction": 1 },
                 "playback_options_data": { "type": 0, "num_repeat": 1, "repeat_delay": 0 }
             },
             {
@@ -252,6 +285,241 @@ fn trace_execute_reports_observed_engine_times_and_keeps_receiver_unavailable() 
 }
 
 #[test]
+fn trace_execute_cancels_mid_hold_and_reports_only_cleanup_release() {
+    let tmp = profiles_dir();
+    let dir = tmp.path().join("profiles");
+    let out = cli(
+        &dir,
+        &[
+            "--trace",
+            "diag:m-stop",
+            "--execute",
+            "--cancel-after-ms",
+            "50",
+            "--json",
+        ],
+    );
+    assert!(out.status.success(), "{out:?}");
+    let parsed = parse_one_json(&out);
+    assert_eq!(parsed["source"], "observed_engine");
+    assert_eq!(parsed["cancel_after_ms"], 50);
+    let requested_ms = parsed["cancel_requested_ms"].as_f64().unwrap();
+    assert!(
+        (20.0..450.0).contains(&requested_ms),
+        "stop request must occur during the 500 ms wait: {requested_ms}"
+    );
+    let latency_ms = parsed["cleanup_latency_ms"].as_f64().unwrap();
+    assert!(
+        (0.0..200.0).contains(&latency_ms),
+        "cleanup release must follow promptly: {latency_ms}"
+    );
+    let engine = &parsed["engine"];
+    assert_eq!(engine["cancelled"], true, "{engine}");
+    assert!(engine["error"].is_null(), "{engine}");
+    assert_eq!(engine["planned_ms"], 500);
+    assert_eq!(
+        engine["injected"], 1,
+        "only the initial press may be injected: {engine}"
+    );
+    assert_eq!(engine["held_at_end"], json!([]));
+    assert_eq!(engine["events_total"], 2);
+    let events = engine["events"].as_array().unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["plan_index"], 0);
+    assert_eq!(
+        events[0]["action"],
+        json!({"kind": "key", "evdev": 18, "pressed": true})
+    );
+    assert_eq!(events[1]["plan_index"], Value::Null);
+    assert_eq!(events[1]["planned_offset_ms"], Value::Null);
+    assert_eq!(
+        events[1]["action"],
+        json!({"kind": "key", "evdev": 18, "pressed": false})
+    );
+    let cleanup_ms = events[1]["observed_ms"].as_f64().unwrap();
+    assert!(
+        cleanup_ms < 450.0,
+        "stop must interrupt the 500 ms wait: {cleanup_ms}"
+    );
+    assert_eq!(engine["holds"].as_array().unwrap().len(), 1);
+    let hold = &engine["holds"][0];
+    assert_eq!(hold["input"], json!({"kind": "key", "evdev": 18}));
+    assert!(hold["planned_hold_ms"].is_null(), "{hold}");
+    assert!(hold["duration_ms"].as_f64().unwrap() < 450.0, "{hold}");
+    assert_eq!(parsed["receiver"]["status"], "unavailable");
+    assert!(parsed["receiver_pass"].is_null());
+
+    let human = cli(
+        &dir,
+        &[
+            "--trace",
+            "diag:m-stop",
+            "--execute",
+            "--cancel-after-ms",
+            "50",
+        ],
+    );
+    assert!(human.status.success(), "{human:?}");
+    let text = stdout(&human);
+    assert!(text.contains("stop request: +50ms"), "{text}");
+    assert!(text.contains("cleanup release"), "{text}");
+    assert!(text.contains("stop request observed at +"), "{text}");
+    assert!(text.contains("cleanup release latency "), "{text}");
+    assert!(text.contains("cancelled true"), "{text}");
+    assert!(text.contains("held keys at completion: none"), "{text}");
+}
+
+#[test]
+fn trace_execute_cancel_while_nothing_held_leaves_cleanup_latency_null() {
+    let tmp = profiles_dir();
+    let dir = tmp.path().join("profiles");
+    let out = cli(
+        &dir,
+        &[
+            "--trace",
+            "diag:m-tail",
+            "--execute",
+            "--cancel-after-ms",
+            "100",
+            "--json",
+        ],
+    );
+    assert!(out.status.success(), "{out:?}");
+    let parsed = parse_one_json(&out);
+    assert_eq!(parsed["source"], "observed_engine");
+    assert_eq!(parsed["cancel_after_ms"], 100);
+    let requested_ms = parsed["cancel_requested_ms"].as_f64().unwrap();
+    assert!(
+        (50.0..300.0).contains(&requested_ms),
+        "stop request must occur during the trailing 300 ms wait: {requested_ms}"
+    );
+    assert!(parsed["cleanup_latency_ms"].is_null(), "{parsed}");
+    let engine = &parsed["engine"];
+    assert_eq!(engine["cancelled"], true, "{engine}");
+    assert!(engine["cleanup_release_ms"].is_null(), "{engine}");
+    assert_eq!(engine["planned_ms"], 320);
+    assert_eq!(engine["injected"], 2, "{engine}");
+    assert_eq!(engine["events_total"], 2, "{engine}");
+    assert_eq!(engine["held_at_end"], json!([]));
+    let events = engine["events"].as_array().unwrap();
+    assert_eq!(events.len(), 2);
+    assert!(events.iter().all(|event| event["plan_index"].is_u64()));
+    assert_eq!(engine["holds_total"], 1);
+    let hold = &engine["holds"][0];
+    assert_eq!(hold["planned_hold_ms"], 20.0, "{hold}");
+
+    let human = cli(
+        &dir,
+        &[
+            "--trace",
+            "diag:m-tail",
+            "--execute",
+            "--cancel-after-ms",
+            "100",
+        ],
+    );
+    assert!(human.status.success(), "{human:?}");
+    let text = stdout(&human);
+    assert!(text.contains("stop request: +100ms"), "{text}");
+    assert!(text.contains("stop request observed at +"), "{text}");
+    assert!(
+        !text.contains("cleanup release latency"),
+        "no cleanup release means no latency line: {text}"
+    );
+    assert!(text.contains("cancelled true"), "{text}");
+    assert!(text.contains("held keys at completion: none"), "{text}");
+}
+
+#[test]
+fn trace_execute_cancel_reports_run_relative_cleanup_latency_in_a_later_repeat() {
+    let tmp = profiles_dir();
+    let dir = tmp.path().join("profiles");
+    let out = cli(
+        &dir,
+        &[
+            "--trace",
+            "diag:m-repeat",
+            "--execute",
+            "--cancel-after-ms",
+            "90",
+            "--json",
+        ],
+    );
+    assert!(out.status.success(), "{out:?}");
+    let parsed = parse_one_json(&out);
+    assert_eq!(parsed["source"], "observed_engine");
+    assert_eq!(parsed["cancel_after_ms"], 90);
+    let requested_ms = parsed["cancel_requested_ms"].as_f64().unwrap();
+    assert!(
+        (80.0..140.0).contains(&requested_ms),
+        "stop request must occur during the second 40 ms hold: {requested_ms}"
+    );
+    let engine = &parsed["engine"];
+    assert_eq!(engine["cancelled"], true, "{engine}");
+    assert_eq!(engine["planned_ms"], 110);
+    assert_eq!(engine["injected"], 3, "{engine}");
+    assert_eq!(engine["events_total"], 4, "{engine}");
+    assert_eq!(engine["holds_total"], 2, "{engine}");
+    assert_eq!(engine["held_at_end"], json!([]));
+    let cleanup_run_ms = engine["cleanup_release_ms"].as_f64().unwrap();
+    assert!(
+        cleanup_run_ms >= requested_ms - 0.001,
+        "cleanup release at +{cleanup_run_ms} ms must follow the +{requested_ms} ms request"
+    );
+    let latency_ms = parsed["cleanup_latency_ms"].as_f64().unwrap();
+    assert!(
+        (0.0..50.0).contains(&latency_ms),
+        "cleanup release must follow promptly: {latency_ms}"
+    );
+    assert!(
+        ((cleanup_run_ms - requested_ms) - latency_ms).abs() <= 0.01,
+        "latency {latency_ms} must use run-relative cleanup release {cleanup_run_ms} minus request {requested_ms}"
+    );
+    let events = engine["events"].as_array().unwrap();
+    assert_eq!(events.len(), 4, "{events:?}");
+    assert_eq!(events[3]["plan_index"], Value::Null);
+    assert_eq!(events[3]["planned_offset_ms"], Value::Null);
+    assert_eq!(
+        events[3]["action"],
+        json!({"kind": "key", "evdev": 30, "pressed": false})
+    );
+    let cleanup_event_ms = events[3]["observed_ms"].as_f64().unwrap();
+    assert!(
+        cleanup_event_ms < 45.0,
+        "cleanup event stays on the second iteration clock: {cleanup_event_ms}"
+    );
+    let holds = engine["holds"].as_array().unwrap();
+    assert_eq!(holds.len(), 2);
+    assert!(holds[1]["planned_hold_ms"].is_null(), "{holds:?}");
+    assert_eq!(parsed["receiver"]["status"], "unavailable");
+}
+
+#[test]
+fn trace_execute_completed_run_ignores_late_cancel_timer() {
+    let tmp = profiles_dir();
+    let dir = tmp.path().join("profiles");
+    let out = cli(
+        &dir,
+        &[
+            "--trace",
+            "diag:m-hold",
+            "--execute",
+            "--cancel-after-ms",
+            "1000",
+            "--json",
+        ],
+    );
+    assert!(out.status.success(), "{out:?}");
+    let parsed = parse_one_json(&out);
+    let engine = &parsed["engine"];
+    assert_eq!(engine["cancelled"], false, "{engine}");
+    assert_eq!(engine["injected"], 2, "{engine}");
+    assert!(engine["cleanup_release_ms"].is_null(), "{engine}");
+    assert!(parsed["cancel_requested_ms"].is_null(), "{parsed}");
+    assert!(parsed["cleanup_latency_ms"].is_null(), "{parsed}");
+}
+
+#[test]
 fn trace_execute_refuses_gate_driven_playback_modes() {
     let tmp = profiles_dir();
     let dir = tmp.path().join("profiles");
@@ -353,6 +621,21 @@ fn flag_validation_requires_trace_for_execute_and_json() {
     assert!(
         !status.exists(),
         "rejected flags must not create a status file"
+    );
+
+    let cancel_plan = cli(&dir, &["--trace", "diag:m-hold", "--cancel-after-ms", "30"]);
+    assert!(!cancel_plan.status.success());
+    assert!(
+        stderr(&cancel_plan).contains("--cancel-after-ms requires --trace PROFILE:MACRO --execute"),
+        "{}",
+        stderr(&cancel_plan)
+    );
+    let cancel_bare = cli(&dir, &["--cancel-after-ms", "30"]);
+    assert!(!cancel_bare.status.success());
+    assert!(
+        stderr(&cancel_bare).contains("--cancel-after-ms requires --trace PROFILE:MACRO --execute"),
+        "{}",
+        stderr(&cancel_bare)
     );
 }
 
